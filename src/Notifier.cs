@@ -1,0 +1,123 @@
+// Notifier.cs - alerts: builds and sends the Discord and ntfy messages. (The Windows pop-up itself is shown by the main window.)
+// Nothing is hard-coded: the webhook URL, ntfy server and topic all come from the settings, and empty means "off".
+using System;                                   // basic .NET types
+using System.Collections.Generic;               // lists
+using System.Net.Http;                          // sending web requests
+using System.Text;                              // UTF-8
+using System.Text.Json;                         // making the Discord message
+using System.Threading.Tasks;                   // sending in the background
+
+namespace NightShift
+{
+    /// The kinds of alert, so each can be switched on or off.
+    public enum AlertKind { JobDone, JobFailed, QueueDone, Test }
+
+    /// One web message, ready to send (or to show, for testing).
+    public class WebAlert
+    {
+        public string Service;                                          // "Discord" or "ntfy"
+        public string Url;                                              // where it goes
+        public string ContentType;                                      // the body's type
+        public string Body;                                             // what is sent
+        public Dictionary<string, string> Headers = new Dictionary<string, string>();  // extra request headers (ntfy uses these for the title)
+
+        /// The URL with the secret part hidden, for logs and previews (Discord webhook URLs work like passwords).
+        public string SafeUrl
+        {
+            get
+            {
+                if (Service != "Discord") return Url;                    // ntfy topics are shown as they are
+                int i = Url.LastIndexOf('/');                            // the token is the last part
+                return i > 0 ? Url.Substring(0, i + 1) + "<hidden>" : "<hidden>";
+            }
+        }
+    }
+
+    public static class Notifier
+    {
+        static readonly HttpClient http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };  // one shared web client
+
+        /// True if this kind of alert is switched on in the settings.
+        public static bool Wanted(Config cfg, AlertKind kind)
+        {
+            switch (kind)
+            {
+                case AlertKind.JobDone: return cfg.AlertOnJobDone;
+                case AlertKind.JobFailed: return cfg.AlertOnJobFailed;
+                case AlertKind.QueueDone: return cfg.AlertOnQueueDone;
+                default: return true;                                    // test alerts always go
+            }
+        }
+
+        /// The web messages for one alert, from the settings. Empty if no web alerts are set up.
+        public static List<WebAlert> Build(Config cfg, string title, string message)
+        {
+            var list = new List<WebAlert>();
+            string hook = (cfg.DiscordWebhook ?? "").Trim();             // the Discord webhook URL
+            if (hook != "")
+            {
+                string json = JsonSerializer.Serialize(new Dictionary<string, string>   // Discord's format: {"username": ..., "content": ...}
+                {
+                    ["username"] = "NightShift",
+                    ["content"] = "**" + title + "**\n" + message,
+                });
+                list.Add(new WebAlert { Service = "Discord", Url = hook, ContentType = "application/json", Body = json });
+            }
+            string topic = (cfg.NtfyTopic ?? "").Trim().Trim('/');       // the ntfy topic
+            if (topic != "")
+            {
+                string server = string.IsNullOrWhiteSpace(cfg.NtfyServer) ? "https://ntfy.sh" : cfg.NtfyServer.Trim().TrimEnd('/');  // the ntfy server
+                var a = new WebAlert { Service = "ntfy", Url = server + "/" + Uri.EscapeDataString(topic), ContentType = "text/plain; charset=utf-8", Body = message };
+                a.Headers["Title"] = Ascii(title);                       // ntfy reads the title from a header (headers must be plain text)
+                a.Headers["Tags"] = "crescent_moon";                     // a little moon icon on the phone
+                list.Add(a);
+            }
+            return list;
+        }
+
+        /// Sends the web messages in the background. log gets one line per message (with secrets hidden).
+        public static void Send(IEnumerable<WebAlert> alerts, Action<string> log)
+        {
+            foreach (var a in alerts)
+            {
+                var alert = a;                                           // this one (for the background task)
+                Task.Run(async () =>
+                {
+                    try
+                    {
+                        using (var req = new HttpRequestMessage(HttpMethod.Post, alert.Url))
+                        {
+                            req.Content = new StringContent(alert.Body, Encoding.UTF8);                     // the body
+                            req.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(alert.ContentType);
+                            foreach (var h in alert.Headers) req.Headers.TryAddWithoutValidation(h.Key, h.Value);  // ntfy's title etc.
+                            using (var res = await http.SendAsync(req))                                       // send it
+                                log?.Invoke(alert.Service + " alert " + (res.IsSuccessStatusCode ? "sent." : "failed: " + (int)res.StatusCode + " " + res.ReasonPhrase));
+                        }
+                    }
+                    catch (Exception ex) { log?.Invoke(alert.Service + " alert failed: " + ex.Message); }   // no internet, bad URL...
+                });
+            }
+        }
+
+        /// A readable copy of the messages, for the "Test alerts" preview. Secrets are hidden.
+        public static string Preview(IEnumerable<WebAlert> alerts)
+        {
+            var sb = new StringBuilder();
+            foreach (var a in alerts)
+            {
+                sb.AppendLine(a.Service + ":  POST " + a.SafeUrl);       // where it goes
+                foreach (var h in a.Headers) sb.AppendLine("  " + h.Key + ": " + h.Value);  // any headers
+                sb.AppendLine("  " + a.Body.Replace("\n", "\n  "));    // what it says
+                sb.AppendLine();
+            }
+            return sb.ToString().TrimEnd();
+        }
+
+        static string Ascii(string s)                                    // keep only plain characters (for a web header)
+        {
+            var sb = new StringBuilder();
+            foreach (char c in s ?? "") sb.Append(c >= 32 && c < 127 ? c : '?');
+            return sb.ToString();
+        }
+    }
+}

@@ -1,0 +1,87 @@
+{
+  "PowerShell": "pwsh.exe",
+  "Games": [
+    "FortniteClient-Win64-Shipping"
+  ],
+  "CloseBeforeJob": [],
+  "ResumeDelaySeconds": 30,
+  "KeepAwake": true,
+  "RetryOnce": true,
+  "RunHoursOn": false,
+  "RunFrom": "23:00",
+  "RunUntil": "09:00",
+  "RestAfterHours": 0,
+  "RestMinutes": 20,
+  "AlertPopup": true,
+  "DiscordWebhook": "",
+  "NtfyTopic": "",
+  "NtfyServer": "https://ntfy.sh",
+  "AlertOnJobDone": true,
+  "AlertOnJobFailed": true,
+  "AlertOnQueueDone": true,
+  "WarnGpuUsers": true,
+  "GpuUserMinMB": 1000,
+  "CloseGpuUsers": [],
+  "GpuIdleWarnMinutes": 10,
+  "GpuIdlePercent": 5,
+  "StartWithWindows": false,
+  "ResumeOnStartup": false,
+  "Templates": [
+    {
+      "Name": "Short video",
+      "Fields": [
+        "Number",
+        "Title",
+        "Music style"
+      ],
+      "Jobs": [
+        {
+          "Name": "video{Number} music",
+          "Type": "Command",
+          "Run": "C:\\VideoProject\\.venv\\Scripts\\python.exe",
+          "Arguments": "make-music.py video{Number} \"{Music style}\"",
+          "WorkingFolder": "C:\\VideoProject",
+          "DoneIfExists": "C:\\VideoProject\\video{Number}-music.mp3"
+        },
+        {
+          "Name": "video{Number} render",
+          "Type": "PowerShell",
+          "Run": "C:\\VideoProject\\render.ps1",
+          "Arguments": "-Name video{Number} -Title \"{Title}\"",
+          "WorkingFolder": "C:\\VideoProject",
+          "LogFile": "C:\\VideoProject\\video{Number}.log",
+          "ProgressRegex": "Clip (\\d+)/(\\d+)",
+          "ProgressLabel": "clip",
+          "DoneIfExists": "C:\\VideoProject\\finished\\{Title:safe}.mp4",
+          "EstimateMinutes": 110,
+          "CheckCommand": "\"C:\\VideoProject\\.venv\\Scripts\\python.exe\" check_video.py video{Number}",
+          "CheckPassPattern": "RESULT: OK"
+        }
+      ]
+    }
+  ],
+  "Jobs": [
+    {
+      "Name": "video1 music",
+      "Type": "Command",
+      "Run": "C:\\VideoProject\\.venv\\Scripts\\python.exe",
+      "Arguments": "make-music.py video1 \"calm lo-fi piano\"",
+      "WorkingFolder": "C:\\VideoProject",
+      "DoneIfExists": "C:\\VideoProject\\video1-music.mp3"
+    },
+    {
+      "Name": "video1 render",
+      "Type": "PowerShell",
+      "Run": "C:\\VideoProject\\render.ps1",
+      "Arguments": "-Name video1 -Title \"My First Video\"",
+      "WorkingFolder": "C:\\VideoProject",
+      "LogFile": "C:\\VideoProject\\video1.log",
+      "ProgressRegex": "Clip (\\d+)/(\\d+)",
+      "ProgressLabel": "clip",
+      "DoneIfExists": "C:\\VideoProject\\finished\\My_First_Video.mp4",
+      "EstimateMinutes": 110,
+      "CheckCommand": "\"C:\\VideoProject\\.venv\\Scripts\\python.exe\" check_video.py video1",
+      "CheckPassPattern": "RESULT: OK"
+    }
+  ]
+}

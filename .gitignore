@@ -1,0 +1,6 @@
+bin/
+obj/
+.vs/
+logs/
+nightshift.json
+private/

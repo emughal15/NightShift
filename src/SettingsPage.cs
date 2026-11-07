@@ -1,0 +1,297 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Windows.Forms;
+
+namespace NightShift
+{
+    sealed class SettingsPage : Panel
+    {
+        readonly Func<int, int> scale;
+        readonly Panel viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Color.White };
+        readonly TableLayoutPanel rows = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 3 };
+        readonly List<Label> descriptions = new List<Label>();
+        readonly DesktopSwitch awake = new DesktopSwitch { AccessibleName = "Keep the PC awake" };
+        readonly DesktopSwitch retry = new DesktopSwitch { AccessibleName = "Retry failed jobs" };
+        readonly TextBox powerShell = new TextBox { AccessibleName = "PowerShell program" };
+        readonly TextBox games = new TextBox { AccessibleName = "Game process names", Multiline = true, ScrollBars = ScrollBars.Vertical };
+        readonly TextBox closeBefore = new TextBox { AccessibleName = "Programs to close before jobs", Multiline = true, ScrollBars = ScrollBars.Vertical };
+        readonly NumericUpDown delay = new NumericUpDown { AccessibleName = "Resume delay in seconds", Minimum = 0, Maximum = 3600 };
+        // Run hours and GPU breaks
+        readonly DesktopSwitch hoursOn = new DesktopSwitch { AccessibleName = "Only run during set hours" };
+        readonly TextBox runFrom = new TextBox { AccessibleName = "Run from (24-hour time)" };          // e.g. 23:00
+        readonly TextBox runUntil = new TextBox { AccessibleName = "Run until (24-hour time)" };        // e.g. 09:00
+        readonly NumericUpDown restAfter = new NumericUpDown { AccessibleName = "Break after this many hours", Minimum = 0, Maximum = 48, DecimalPlaces = 1, Increment = 0.5m };
+        readonly NumericUpDown restFor = new NumericUpDown { AccessibleName = "Break length in minutes", Minimum = 1, Maximum = 600 };
+        // Alerts
+        readonly DesktopSwitch popup = new DesktopSwitch { AccessibleName = "Windows notifications" };
+        readonly DesktopSwitch onDone = new DesktopSwitch { AccessibleName = "Alert when a job finishes" };
+        readonly DesktopSwitch onFail = new DesktopSwitch { AccessibleName = "Alert when something fails" };
+        readonly DesktopSwitch onQueue = new DesktopSwitch { AccessibleName = "Alert when the queue is done or paused" };
+        readonly TextBox discord = new TextBox { AccessibleName = "Discord webhook URL" };
+        readonly TextBox ntfyTopic = new TextBox { AccessibleName = "ntfy topic" };
+        readonly TextBox ntfyServer = new TextBox { AccessibleName = "ntfy server" };
+        // The graphics card
+        readonly DesktopSwitch warnGpu = new DesktopSwitch { AccessibleName = "Warn about other GPU users" };
+        readonly NumericUpDown gpuMinMB = new NumericUpDown { AccessibleName = "Minimum GPU memory in MB", Minimum = 0, Maximum = 100000, Increment = 100 };
+        readonly TextBox closeGpu = new TextBox { AccessibleName = "GPU users to close", Multiline = true, ScrollBars = ScrollBars.Vertical };
+        readonly NumericUpDown idleMinutes = new NumericUpDown { AccessibleName = "GPU idle warning minutes", Minimum = 0, Maximum = 600 };
+        // Starting with Windows
+        readonly DesktopSwitch startup = new DesktopSwitch { AccessibleName = "Start with Windows" };
+        readonly DesktopSwitch resumeStartup = new DesktopSwitch { AccessibleName = "Resume the queue at startup" };
+
+        public event EventHandler SaveRequested;
+        public event EventHandler CancelRequested;
+        public event EventHandler TestAlertRequested;           // the "Test alerts" button (the main window shows the preview)
+
+        public SettingsPage(Func<int, int> scale)
+        {
+            this.scale = scale;
+            BackColor = Color.White;
+            rows.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(36)));
+            rows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            rows.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(126)));
+            rows.Padding = new Padding(0, S(30), 0, S(28));
+            viewport.Controls.Add(rows);
+            Controls.Add(viewport);
+
+            var intro = new Label
+            {
+                Text = "Queue preferences", AutoSize = true, ForeColor = DesktopStyle.Ink,
+                Font = new Font("Segoe UI Semibold", 15f), Margin = new Padding(0, 0, 0, S(6))
+            };
+            int introRow = AddRow();
+            rows.Controls.Add(intro, 0, introRow);
+            rows.SetColumnSpan(intro, 3);
+            var subtitle = Description("Choose how NightShift runs jobs and shares your PC with games.");
+            subtitle.Margin = new Padding(0, 0, 0, S(26));
+            rows.Controls.Add(subtitle, 0, AddRow());
+            rows.SetColumnSpan(subtitle, 3);
+
+            AddSetting("\uE7E8", "Keep the PC awake", "Prevent sleep while the queue is active.", awake);
+            AddSetting("\uE895", "Retry failed jobs", "Run a failed job one more time before moving on.", retry);
+            AddSetting("\uE823", "Resume delay", "Seconds to wait after the last game closes.", Input(delay, 32));
+            AddSetting("\uE756", "PowerShell program", "Use powershell.exe for Windows PowerShell or pwsh.exe for PowerShell 7.",
+                field: Input(powerShell, 34));
+            AddSetting("\uE7FC", "Games", "Pause when a listed process is running. Use one name or wildcard per line, such as FortniteClient*.",
+                field: Input(games, 58));
+            AddSetting("\uE711", "Close before each job", "Enter a process name, path, or command-line wildcard per line.",
+                field: Input(closeBefore, 58));
+
+            Section("Run hours and GPU breaks");                                                  // feature: quiet hours / GPU break
+            AddSetting("\uE823", "Only run during set hours", "Outside these hours a running job is paused, and it carries on when they start again. 24-hour times; 23:00 to 09:00 runs overnight.", hoursOn,
+                field: Pair("From", Input(runFrom, 32), "until", Input(runUntil, 32)));
+            AddSetting("\uE916", "GPU break", "After this many hours of jobs in a row, rest the GPU between jobs. 0 hours = never.",
+                field: Pair("Hours of jobs", Input(restAfter, 32), "then rest (minutes)", Input(restFor, 32)));
+
+            Section("Alerts");                                                                    // feature: alerts
+            AddSetting("\uEA8F", "Windows notifications", "Show a pop-up notification for the alerts switched on below.", popup);
+            AddSetting("\uE930", "When a job finishes", "Includes the check result if the job has a check command.", onDone);
+            AddSetting("\uE783", "When something fails", "A job fails, its check fails, or the GPU looks stuck.", onFail);
+            AddSetting("\uE8FD", "When the queue is done or paused", "The queue finished, or paused after a job you marked.", onQueue);
+            AddSetting("\uE8BD", "Discord webhook", "Paste a webhook URL to post alerts to a Discord channel. Leave empty for off. Keep it private: anyone with it can post.",
+                field: Input(discord, 34));
+            AddSetting("\uE8EA", "ntfy topic", "Sends alerts to the ntfy phone app. Pick a long, hard-to-guess topic name (anyone who knows it can read them). Empty = off.",
+                field: Pair("Topic", Input(ntfyTopic, 32), "server", Input(ntfyServer, 32)));
+            var test = new DesktopButton { Text = "Test alerts", AccessibleName = "Test alerts" };
+            test.Click += (s, e) => TestAlertRequested?.Invoke(this, EventArgs.Empty);
+            AddSetting("\uE9D9", "Try it", "Shows a test notification, then shows what would be posted to Discord and ntfy and asks before sending. Uses the boxes as typed here.", test);
+
+            Section("The graphics card");                                                        // feature: other GPU users + idle warning
+            AddSetting("\uE7F4", "Warn about other GPU users", "Before each job, list other programs holding a lot of GPU memory (for example a second copy of your render app left open).", warnGpu);
+            AddSetting("\uE950", "Counts as a GPU user from (MB)", "Programs holding less GPU memory than this are ignored.", Input(gpuMinMB, 32));
+            AddSetting("\uE711", "Close these GPU users", "Before each job, close programs that hold GPU memory AND match a line here (name, path or command-line wildcard, e.g. *wgp.py*). NightShift's own jobs are never closed.",
+                field: Input(closeGpu, 58));
+            AddSetting("\uE9F5", "Idle GPU warning (minutes)", "Warn if a job runs but the GPU stays under 5% this long (stuck, or still loading). 0 = off.", Input(idleMinutes, 32));
+
+            Section("Starting with Windows");                                                    // feature: start with Windows
+            AddSetting("\uE7E8", "Start with Windows", "Open NightShift minimized when you sign in.", startup);
+            AddSetting("\uE768", "Resume the queue at startup", "One minute after Windows starts it, run the queue if jobs are left.", resumeStartup);
+
+            var actions = new FlowLayoutPanel
+            {
+                AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill,
+                Margin = new Padding(0, S(6), 0, 0), WrapContents = false
+            };
+            var save = new DesktopButton { Text = "Save settings", Style = ButtonStyle.Primary, Size = new Size(S(119), S(36)), Margin = Padding.Empty };
+            var cancel = new DesktopButton { Text = "Cancel", Size = new Size(S(80), S(36)), Margin = new Padding(0, 0, S(8), 0) };
+            save.Click += (s, e) => SaveRequested?.Invoke(this, EventArgs.Empty);
+            cancel.Click += (s, e) => CancelRequested?.Invoke(this, EventArgs.Empty);
+            actions.Controls.Add(save);
+            actions.Controls.Add(cancel);
+            rows.Controls.Add(actions, 1, AddRow());
+            rows.SetColumnSpan(actions, 2);
+
+            viewport.ClientSizeChanged += (s, e) => PositionRows();
+            PositionRows();
+        }
+
+        int S(int size) => scale(size);
+
+        int AddRow()
+        {
+            rows.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            return rows.RowCount++;
+        }
+
+        Label Description(string text)
+        {
+            var label = new Label { Text = text, AutoSize = true, ForeColor = DesktopStyle.Muted, Margin = new Padding(0, S(4), 0, 0) };
+            descriptions.Add(label);
+            return label;
+        }
+
+        void AddSetting(string glyph, string title, string help, Control action = null, Control field = null)
+        {
+            int row = AddRow();
+            rows.Controls.Add(new Label
+            {
+                Text = glyph, Font = new Font("Segoe MDL2 Assets", 13f), AutoSize = true,
+                ForeColor = DesktopStyle.Ink, Margin = new Padding(0, S(2), 0, 0), AccessibleName = title
+            }, 0, row);
+            var text = new FlowLayoutPanel
+            {
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown,
+                WrapContents = false, Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, field == null ? S(18) : S(8))
+            };
+            text.Controls.Add(new Label { Text = title, AutoSize = true, ForeColor = DesktopStyle.Ink, Margin = Padding.Empty });
+            text.Controls.Add(Description(help));
+            rows.Controls.Add(text, 1, row);
+            if (action == null) rows.SetColumnSpan(text, 2);
+            else
+            {
+                action.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                action.Margin = Padding.Empty;
+                action.Size = new Size(S(action is DesktopSwitch ? 42 : 110), S(32));
+                rows.Controls.Add(action, 2, row);
+            }
+            if (field != null)
+            {
+                field.Dock = DockStyle.Fill;
+                field.Margin = new Padding(0, 0, 0, S(18));
+                rows.Controls.Add(field, 1, AddRow());
+                rows.SetColumnSpan(field, 2);
+            }
+        }
+
+        void Section(string title)                                                               // a heading between groups of settings
+        {
+            var label = new Label { Text = title, AutoSize = true, ForeColor = DesktopStyle.Ink, Font = new Font("Segoe UI Semibold", 12f), Margin = new Padding(0, S(14), 0, S(12)) };
+            int row = AddRow();
+            rows.Controls.Add(label, 0, row);
+            rows.SetColumnSpan(label, 3);
+        }
+
+        Control Pair(string label1, Control box1, string label2, Control box2)                  // two small boxes on one line, e.g. From [23:00] until [09:00]
+        {
+            var line = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Height = S(34) };
+            foreach (var part in new[] { (label1, box1), (label2, box2) })
+            {
+                line.Controls.Add(new Label { Text = part.Item1, AutoSize = true, ForeColor = DesktopStyle.Muted, Margin = new Padding(0, S(8), S(8), 0) });  // the label
+                part.Item2.Width = S(part.Item1.Length > 10 ? 110 : 150);                       // the box
+                part.Item2.Margin = new Padding(0, 0, S(18), 0);
+                line.Controls.Add(part.Item2);
+            }
+            return line;
+        }
+
+        Panel Input(Control field, int height)
+        {
+            if (field is TextBox textBox) textBox.BorderStyle = BorderStyle.None;
+            if (field is NumericUpDown numeric) numeric.BorderStyle = BorderStyle.None;
+            var frame = new Panel { Height = S(height), BackColor = DesktopStyle.Line, Padding = new Padding(1) };
+            var interior = new Panel { BackColor = Color.White, Dock = DockStyle.Fill, Padding = new Padding(S(9), S(6), S(8), S(5)) };
+            field.Dock = DockStyle.Fill;
+            interior.Controls.Add(field);
+            frame.Controls.Add(interior);
+            return frame;
+        }
+
+        void PositionRows()
+        {
+            int width = Math.Min(S(770), Math.Max(S(320), viewport.ClientSize.Width - S(64) - SystemInformation.VerticalScrollBarWidth));
+            rows.SuspendLayout();
+            rows.MinimumSize = new Size(width, 0);
+            rows.MaximumSize = new Size(width, 0);
+            foreach (var label in descriptions) label.MaximumSize = new Size(width - S(174), 0);
+            rows.Left = Math.Max(S(20), (viewport.ClientSize.Width - width) / 2);
+            rows.ResumeLayout();
+        }
+
+        public void LoadFrom(Config cfg)
+        {
+            awake.Checked = cfg.KeepAwake;
+            retry.Checked = cfg.RetryOnce;
+            delay.Value = Math.Clamp(cfg.ResumeDelaySeconds, 0, 3600);
+            powerShell.Text = cfg.PowerShell;
+            games.Lines = cfg.Games.ToArray();
+            closeBefore.Lines = cfg.CloseBeforeJob.ToArray();
+            hoursOn.Checked = cfg.RunHoursOn;                                     // run hours and breaks
+            runFrom.Text = cfg.RunFrom;
+            runUntil.Text = cfg.RunUntil;
+            restAfter.Value = (decimal)Math.Clamp(cfg.RestAfterHours, 0, 48);
+            restFor.Value = Math.Clamp(cfg.RestMinutes, 1, 600);
+            popup.Checked = cfg.AlertPopup;                                       // alerts
+            onDone.Checked = cfg.AlertOnJobDone;
+            onFail.Checked = cfg.AlertOnJobFailed;
+            onQueue.Checked = cfg.AlertOnQueueDone;
+            discord.Text = cfg.DiscordWebhook;
+            ntfyTopic.Text = cfg.NtfyTopic;
+            ntfyServer.Text = cfg.NtfyServer;
+            warnGpu.Checked = cfg.WarnGpuUsers;                                   // the graphics card
+            gpuMinMB.Value = Math.Clamp(cfg.GpuUserMinMB, 0, 100000);
+            closeGpu.Lines = cfg.CloseGpuUsers.ToArray();
+            idleMinutes.Value = Math.Clamp(cfg.GpuIdleWarnMinutes, 0, 600);
+            startup.Checked = cfg.StartWithWindows;                               // starting with Windows
+            resumeStartup.Checked = cfg.ResumeOnStartup;
+        }
+
+        /// Checks the boxes before saving. Returns a problem to show, or null if all is fine.
+        public string Problem()
+        {
+            if (hoursOn.Checked && (Config.ParseClock(runFrom.Text) == null || Config.ParseClock(runUntil.Text) == null))
+                return "Run hours need two times like 23:00 and 09:00.";
+            foreach (var url in new[] { discord.Text.Trim(), ntfyServer.Text.Trim() })
+                if (url != "" && !(Uri.TryCreate(url, UriKind.Absolute, out var u) && (u.Scheme == "https" || u.Scheme == "http")))
+                    return "This isn't a web address: " + url;
+            return null;
+        }
+
+        public void ApplyTo(Config cfg)
+        {
+            cfg.KeepAwake = awake.Checked;
+            cfg.RetryOnce = retry.Checked;
+            cfg.ResumeDelaySeconds = (int)delay.Value;
+            cfg.PowerShell = string.IsNullOrWhiteSpace(powerShell.Text) ? "powershell.exe" : powerShell.Text.Trim();
+            cfg.Games = ParseLines(games);
+            cfg.CloseBeforeJob = ParseLines(closeBefore);
+            cfg.RunHoursOn = hoursOn.Checked;                                     // run hours and breaks
+            cfg.RunFrom = runFrom.Text.Trim();
+            cfg.RunUntil = runUntil.Text.Trim();
+            cfg.RestAfterHours = (double)restAfter.Value;
+            cfg.RestMinutes = (int)restFor.Value;
+            ApplyAlertsTo(cfg);                                                   // alerts
+            cfg.WarnGpuUsers = warnGpu.Checked;                                   // the graphics card
+            cfg.GpuUserMinMB = (int)gpuMinMB.Value;
+            cfg.CloseGpuUsers = ParseLines(closeGpu);
+            cfg.GpuIdleWarnMinutes = (int)idleMinutes.Value;
+            cfg.StartWithWindows = startup.Checked;                               // starting with Windows
+            cfg.ResumeOnStartup = resumeStartup.Checked;
+        }
+
+        /// Copies just the alert boxes (the "Test alerts" button uses this on a throwaway copy of the settings).
+        public void ApplyAlertsTo(Config cfg)
+        {
+            cfg.AlertPopup = popup.Checked;
+            cfg.AlertOnJobDone = onDone.Checked;
+            cfg.AlertOnJobFailed = onFail.Checked;
+            cfg.AlertOnQueueDone = onQueue.Checked;
+            cfg.DiscordWebhook = discord.Text.Trim();
+            cfg.NtfyTopic = ntfyTopic.Text.Trim();
+            cfg.NtfyServer = string.IsNullOrWhiteSpace(ntfyServer.Text) ? "https://ntfy.sh" : ntfyServer.Text.Trim();
+        }
+
+        static List<string> ParseLines(TextBox field) => field.Lines.Select(line => line.Trim()).Where(line => line.Length > 0).ToList();
+    }
+}
