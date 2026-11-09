@@ -1,13 +1,25 @@
 // JobDialog.cs - the "Add job" / "Edit job" window.
 using System;                               // basic .NET types
+using System.Collections.Generic;           // List<>
+using System.Diagnostics;                   // starting programs
 using System.Drawing;                       // sizes and fonts
+using System.IO;                            // files
+using System.Linq;                          // Select()
+using System.Text;                          // UTF-8, StringBuilder
 using System.Text.RegularExpressions;       // checking the progress pattern
+using System.Threading;                     // ManualResetEventSlim
 using System.Windows.Forms;                 // windows and controls
 
 namespace NightShift
 {
     static class JobDialog
     {
+        /// Set by MainForm to check if the queue is active (running or waiting to run).
+        public static Func<bool> QueueIsActive = () => false;
+
+        /// Set by JobTester when a test is running.
+        public static bool TestIsRunning = false;
+
         /// Shows the window for one job. Returns true if OK was pressed (the job is then changed).
         public static bool Edit(IWin32Window owner, Job job, string title)
         {
@@ -73,9 +85,11 @@ namespace NightShift
 
                 var ok = new DesktopButton { Text = "Save job", Style = ButtonStyle.Primary, Size = new Size(S(99), S(34)) };
                 var cancel = new DesktopButton { Text = "Cancel", Size = new Size(S(80), S(34)), DialogResult = DialogResult.Cancel };
+                var test = new DesktopButton { Text = "Test Job", Size = new Size(S(99), S(34)) };
                 var row = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Dock = DockStyle.Fill };
                 row.Controls.Add(cancel);
                 row.Controls.Add(ok);
+                row.Controls.Add(test);
                 t.Controls.Add(row, 0, t.RowCount);
                 t.SetColumnSpan(row, 3);
                 t.RowCount++;
@@ -98,6 +112,77 @@ namespace NightShift
                     }
                     f.DialogResult = DialogResult.OK;                            // all fine: close
                 };
+
+                test.Click += (s, e) =>                                          // run a test of this job with current values
+                {
+                    if (JobDialog.QueueIsActive() || JobDialog.TestIsRunning)
+                    {
+                        MessageBox.Show(f, "Cannot test: the queue is running or another test is in progress.", "NightShift");
+                        return;
+                    }
+                    if (name.Text.Trim() == "") { MessageBox.Show(f, "Give the job a name.", "NightShift"); return; }
+                    if (run.Text.Trim() == "") { MessageBox.Show(f, "Choose the script or program to run.", "NightShift"); return; }
+                    if (rx.Text.Trim() != "")
+                    {
+                        try { new Regex(rx.Text.Trim()); }
+                        catch (ArgumentException ex) { MessageBox.Show(f, "The progress pattern isn't a valid regex:\n" + ex.Message, "NightShift"); return; }
+                    }
+                    if (pass.Text.Trim() != "")
+                    {
+                        try { new Regex(pass.Text.Trim()); }
+                        catch (ArgumentException ex) { MessageBox.Show(f, "The check pattern isn't a valid regex:\n" + ex.Message, "NightShift"); return; }
+                    }
+
+                    var testJob = new Job
+                    {
+                        Name = name.Text.Trim(),
+                        Type = type.SelectedIndex == 1 ? JobType.Command : JobType.PowerShell,
+                        Run = run.Text.Trim(),
+                        Arguments = args.Text.Trim(),
+                        WorkingFolder = wd.Text.Trim(),
+                        LogFile = log.Text.Trim(),
+                        ProgressRegex = rx.Text.Trim(),
+                        ProgressLabel = label.Text.Trim(),
+                        DoneIfExists = done.Text.Trim(),
+                        EstimateMinutes = (int)est.Value,
+                        CheckCommand = check.Text.Trim(),
+                        CheckPassPattern = pass.Text.Trim(),
+                        PauseAfter = pauseAfter.Checked
+                    };
+
+                    var confirm = MessageBox.Show(f,
+                        "This runs the real command with the values above.\n" +
+                        "It can create or overwrite output files.\n\n" +
+                        "Run the test now?",
+                        "Test Job", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+                    if (confirm != DialogResult.Yes) return;
+
+                    test.Enabled = false;
+                    ok.Enabled = false;
+                    cancel.Enabled = false;
+                    JobDialog.TestIsRunning = true;
+
+                    try
+                    {
+                        var result = JobTester.Run(f, testJob, S, line =>
+                        {
+                            if (f.InvokeRequired) f.BeginInvoke(new Action(() => line()));
+                            else line();
+                        });
+
+                        if (result != null)
+                            MessageBox.Show(f, result, "Test Result", MessageBoxButtons.OK, result.StartsWith("FAIL") ? MessageBoxIcon.Error : MessageBoxIcon.Information);
+                    }
+                    finally
+                    {
+                        JobDialog.TestIsRunning = false;
+                        test.Enabled = true;
+                        ok.Enabled = true;
+                        cancel.Enabled = true;
+                    }
+                };
+
+                test.Enabled = !JobDialog.QueueIsActive() && !JobDialog.TestIsRunning;
 
                 if (f.ShowDialog(owner) != DialogResult.OK) return false;       // cancelled: change nothing
                 job.Name = name.Text.Trim();                                     // copy the boxes into the job
@@ -239,6 +324,768 @@ namespace NightShift
                 foreach (var kv in boxes) values[kv.Key] = kv.Value.Text.Trim(); // what was typed
                 return cfg.Templates[pick.SelectedIndex].Make(values);          // the finished jobs
             }
+        }
+    }
+
+    /// Runs a single job as a test, showing live output and reporting the result.
+    static class JobTester
+    {
+        /// Runs the job and returns a result message, or null if the user cancelled the confirmation.
+        public static string Run(IWin32Window owner, Job job, Func<int, int> S, Action<Action> invokeOnUI)
+        {
+            string result = null;
+            var done = new ManualResetEventSlim(false);
+
+            var logForm = new Form
+            {
+                Text = "Test Job: " + job.Name,
+                Font = new Font("Segoe UI", 10f),
+                BackColor = Color.White,
+                ForeColor = DesktopStyle.Ink,
+                FormBorderStyle = FormBorderStyle.Sizable,
+                MaximizeBox = true,
+                MinimizeBox = true,
+                ShowInTaskbar = false,
+                StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(S(700), S(400))
+            };
+            try { logForm.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(S(12)) };
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, S(44)));
+            logForm.Controls.Add(layout);
+
+            var logBox = new TextBox
+            {
+                Multiline = true,
+                ReadOnly = true,
+                WordWrap = false,
+                ScrollBars = ScrollBars.Both,
+                Dock = DockStyle.Fill,
+                Font = new Font("Consolas", 9.5f),
+                BackColor = DesktopStyle.Rail,
+                ForeColor = DesktopStyle.Ink,
+                BorderStyle = BorderStyle.None
+            };
+            layout.Controls.Add(logBox, 0, 0);
+
+            var closeBtn = new DesktopButton { Text = "Close", Size = new Size(S(80), S(34)), DialogResult = DialogResult.Cancel, Enabled = false };
+            var btnPanel = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill, AutoSize = true };
+            btnPanel.Controls.Add(closeBtn);
+            layout.Controls.Add(btnPanel, 0, 1);
+
+            var logPath = Path.Combine(Path.GetTempPath(), "nightshift-test-" + Guid.NewGuid().ToString("N") + ".log");
+            var logTail = new LogTail(logPath, 0);
+
+            var thread = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    var cfg = new Config { FilePath = logPath }; // minimal config for path resolution
+                    cfg.Jobs = new List<Job>(); // not used by test
+
+                    // Build the process start info (reusing Runner's logic)
+                    var psi = new ProcessStartInfo
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8,
+                    };
+
+                    string run = job.Run;
+                    if (!Path.IsPathRooted(run))
+                    {
+                        // Try to find it next to the exe or in PATH
+                        string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+                        string local = Path.Combine(exeDir, run);
+                        run = File.Exists(local) ? local : run;
+                    }
+
+                    string args = Environment.ExpandEnvironmentVariables(job.Arguments ?? "");
+                    if (job.Type == JobType.Command)
+                    {
+                        psi.FileName = run;
+                        psi.Arguments = args;
+                    }
+                    else
+                    {
+                        psi.FileName = "powershell.exe";
+                        psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + run + "\" " + args;
+                    }
+
+                    string wd = job.WorkingFolder;
+                    if (string.IsNullOrWhiteSpace(wd))
+                    {
+                        try { wd = Path.GetDirectoryName(run); } catch { wd = ""; }
+                    }
+                    if (string.IsNullOrWhiteSpace(wd) || !Directory.Exists(wd))
+                        wd = AppDomain.CurrentDomain.BaseDirectory;
+                    psi.WorkingDirectory = wd;
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(logPath));
+                    using (var capture = new StreamWriter(new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false)) { AutoFlush = true })
+                    {
+                        capture.WriteLine("=== " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + psi.FileName + " " + psi.Arguments);
+                        capture.WriteLine("Working folder: " + wd);
+                        capture.WriteLine("---");
+
+                        var proc = new Process { StartInfo = psi };
+                        proc.OutputDataReceived += (s, e) => { if (e.Data != null) lock (capture) capture.WriteLine(e.Data); };
+                        proc.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (capture) capture.WriteLine(e.Data); };
+
+                        invokeOnUI(() => AppendLog(logBox, "Starting " + job.Name + "..."));
+                        invokeOnUI(() => AppendLog(logBox, "Command: " + psi.FileName + " " + psi.Arguments));
+                        invokeOnUI(() => AppendLog(logBox, "Folder: " + wd));
+                        invokeOnUI(() => AppendLog(logBox, "---"));
+
+                        proc.Start();
+                        proc.BeginOutputReadLine();
+                        proc.BeginErrorReadLine();
+
+                        DateTime start = DateTime.Now;
+                        while (!proc.HasExited)
+                        {
+                            System.Threading.Thread.Sleep(200);
+                            invokeOnUI(() => UpdateLog(logBox, logTail));
+                        }
+                        proc.WaitForExit();
+                        int exitCode = proc.ExitCode;
+
+                        invokeOnUI(() => UpdateLog(logBox, logTail));
+                        TimeSpan elapsed = DateTime.Now - start;
+
+                        string checkResult = "";
+                        if (exitCode == 0 && !string.IsNullOrWhiteSpace(job.CheckCommand))
+                        {
+                            invokeOnUI(() => AppendLog(logBox, "---"));
+                            invokeOnUI(() => AppendLog(logBox, "Running output check: " + job.CheckCommand));
+                            checkResult = RunCheck(job, wd, logPath, line => invokeOnUI(() => AppendLog(logBox, line)));
+                        }
+
+                        string summary = exitCode == 0 ? "PASS" : "FAIL (exit code " + exitCode + ")";
+                        if (checkResult != "") summary += "  |  Check: " + checkResult;
+
+                        invokeOnUI(() => AppendLog(logBox, "---"));
+                        invokeOnUI(() => AppendLog(logBox, "Result: " + summary + "  (" + (int)elapsed.TotalSeconds + " s)"));
+
+                        result = summary;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    result = "FAIL: " + ex.Message;
+                    invokeOnUI(() => AppendLog(logBox, "Error: " + ex.Message));
+                }
+                finally
+                {
+                    done.Set();
+                    invokeOnUI(() => { closeBtn.Text = "Close"; closeBtn.Enabled = true; });
+                }
+            }) { IsBackground = true, Name = "TestJob" };
+            thread.Start();
+
+            closeBtn.Click += (s, e) =>
+            {
+                if (!done.IsSet)
+                {
+                    var ans = MessageBox.Show(logForm, "The test is still running. Close anyway?", "Test Job", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    if (ans != DialogResult.Yes) return;
+                }
+                logForm.Close();
+            };
+
+            logForm.FormClosing += (s, e) =>
+            {
+                if (!done.IsSet)
+                {
+                    e.Cancel = true; // block X, Alt+F4, Close button while worker runs
+                }
+            };
+
+            logForm.ShowDialog(owner);
+            return result;
+        }
+
+        static void AppendLog(TextBox box, string line)
+        {
+            if (box.TextLength > 200000) box.Text = box.Text.Substring(box.TextLength - 100000);
+            box.AppendText(line + Environment.NewLine);
+            box.SelectionStart = box.TextLength;
+            box.ScrollToCaret();
+        }
+
+        static void UpdateLog(TextBox box, LogTail tail)
+        {
+            var lines = tail.ReadNew();
+            if (lines.Count > 0)
+            {
+                if (box.TextLength > 200000) box.Text = box.Text.Substring(box.TextLength - 100000);
+                box.AppendText(string.Join(Environment.NewLine, lines) + Environment.NewLine);
+                box.SelectionStart = box.TextLength;
+                box.ScrollToCaret();
+            }
+        }
+
+        static string RunCheck(Job job, string workingDir, string jobLogPath, Action<string> logLine)
+        {
+            string cmd = Environment.ExpandEnvironmentVariables(job.CheckCommand.Trim());
+            var psi = new ProcessStartInfo("cmd.exe", "/d /s /c \"" + cmd + "\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                WorkingDirectory = workingDir,
+            };
+            psi.Environment["PYTHONIOENCODING"] = "utf-8";
+
+            string checkLogPath = jobLogPath + ".check";
+            var output = new StringBuilder();
+
+            try
+            {
+                using (var checkLog = new StreamWriter(new FileStream(checkLogPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false)) { AutoFlush = true })
+                {
+                    checkLog.WriteLine("=== " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + cmd);
+
+                    var proc = new Process { StartInfo = psi };
+                    DataReceivedEventHandler grab = (s, e) =>
+                    {
+                        if (e.Data == null) return;
+                        lock (output) { output.AppendLine(e.Data); try { checkLog.WriteLine(e.Data); } catch { } logLine(e.Data); }
+                    };
+                    proc.OutputDataReceived += grab;
+                    proc.ErrorDataReceived += grab;
+
+                    proc.Start();
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+
+                    if (!proc.WaitForExit(60 * 60 * 1000)) // 60 min timeout
+                    {
+                        try { proc.Kill(); } catch { }
+                        return "FAIL (timed out after 60 min)";
+                    }
+
+                    int code = proc.ExitCode;
+                    string outText = output.ToString();
+                    bool pass = code == 0;
+
+                    string pattern = (job.CheckPassPattern ?? "").Trim();
+                    if (pass && pattern != "")
+                    {
+                        try { pass = Regex.IsMatch(outText, pattern, RegexOptions.IgnoreCase | RegexOptions.Multiline); }
+                        catch { pass = false; outText += "\n(the pass pattern isn't a valid regex)"; }
+                    }
+
+                    checkLog.WriteLine(pass ? "NightShift: PASS" : "NightShift: FAIL (exit code " + code + ")");
+                    return pass ? "PASS" : "FAIL: " + LastLine(outText);
+                }
+            }
+            catch (Exception ex)
+            {
+                return "FAIL: " + ex.Message;
+            }
+        }
+
+        static string LastLine(string output)
+        {
+            var lines = (output ?? "").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
+            return lines.Count == 0 ? "no output" : lines[lines.Count - 1];
+        }
+    }
+
+    /// Opens a dialog to trim and export a video clip using FFmpeg.
+    static class TrimExportDialog
+    {
+        /// Shows the dialog for a job. Returns true if an export was started.
+        public static bool Show(IWin32Window owner, Job job, Config cfg, Func<int, int> S)
+        {
+            // Try to find the output file from the job's DoneIfExists or CheckCommand
+            string defaultFile = "";
+            string doneFile = cfg.FullPath(job.DoneIfExists);
+            if (!string.IsNullOrWhiteSpace(doneFile) && File.Exists(doneFile))
+                defaultFile = doneFile;
+
+            using (var f = new Form())
+            {
+                f.Text = "Trim & Export: " + job.Name;
+                f.Font = new Font("Segoe UI", 10f);
+                f.BackColor = Color.White;
+                f.ForeColor = DesktopStyle.Ink;
+                f.FormBorderStyle = FormBorderStyle.FixedDialog;
+                f.MaximizeBox = false;
+                f.MinimizeBox = false;
+                f.ShowInTaskbar = false;
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.ClientSize = new Size(S(600), S(500));
+                try { f.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+                var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 10, Padding = new Padding(S(16)) };
+                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(120)));
+                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                for (int i = 0; i < 10; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                layout.RowStyles[9] = new RowStyle(SizeType.Percent, 100); // spacer
+                f.Controls.Add(layout);
+
+                // Source file
+                layout.Controls.Add(new Label { Text = "Video file:", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 4, 8, 0) }, 0, 0);
+                var srcBox = new TextBox { Text = defaultFile, Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle };
+                var srcBrowse = new DesktopButton { Text = "Browse", AutoSize = true, Padding = new Padding(7, 0, 7, 0) };
+                srcBrowse.Click += (s, e) =>
+                {
+                    using (var d = new OpenFileDialog { Filter = "MP4 files|*.mp4|All files|*.*", CheckFileExists = true })
+                        if (d.ShowDialog() == DialogResult.OK) srcBox.Text = d.FileName;
+                };
+                var srcPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false };
+                srcPanel.Controls.Add(srcBox);
+                srcPanel.Controls.Add(srcBrowse);
+                layout.Controls.Add(srcPanel, 1, 0);
+
+                // Clip preview (thumbnail + info)
+                layout.Controls.Add(new Label { Text = "Preview:", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 4, 8, 0) }, 0, 1);
+                var previewPanel = new Panel { Dock = DockStyle.Fill, Height = S(160), BorderStyle = BorderStyle.FixedSingle, BackColor = DesktopStyle.Rail };
+                var previewImg = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = DesktopStyle.Rail };
+                var previewInfo = new Label { Dock = DockStyle.Bottom, Height = S(60), TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(S(8)), ForeColor = DesktopStyle.Muted, Font = new Font("Segoe UI", 9f) };
+                previewPanel.Controls.Add(previewImg);
+                previewPanel.Controls.Add(previewInfo);
+                layout.Controls.Add(previewPanel, 1, 1);
+
+                // Duration label (will be filled after probing)
+                var durLabel = new Label { Text = "Duration: unknown", AutoSize = true, ForeColor = DesktopStyle.Muted, Anchor = AnchorStyles.Left, Padding = new Padding(0, 4, 8, 0) };
+                layout.Controls.Add(new Label(), 0, 2); // empty label cell
+                layout.Controls.Add(durLabel, 1, 2);
+
+                // Start time
+                layout.Controls.Add(new Label { Text = "Start time:", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 4, 8, 0) }, 0, 3);
+                var startBox = new TextBox { Text = "00:00:00", Width = S(100), BorderStyle = BorderStyle.FixedSingle };
+                layout.Controls.Add(startBox, 1, 3);
+
+                // End time
+                layout.Controls.Add(new Label { Text = "End time:", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 4, 8, 0) }, 0, 4);
+                var endBox = new TextBox { Text = "", Width = S(100), BorderStyle = BorderStyle.FixedSingle, PlaceholderText = "leave blank = to end" };
+                layout.Controls.Add(endBox, 1, 4);
+
+                // Output file
+                layout.Controls.Add(new Label { Text = "Save as:", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 4, 8, 0) }, 0, 5);
+                var outBox = new TextBox { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle };
+                var outBrowse = new DesktopButton { Text = "Browse", AutoSize = true, Padding = new Padding(7, 0, 7, 0) };
+                outBrowse.Click += (s, e) =>
+                {
+                    using (var d = new SaveFileDialog { Filter = "MP4 files|*.mp4", DefaultExt = "mp4", OverwritePrompt = false })
+                    {
+                        if (!string.IsNullOrWhiteSpace(srcBox.Text))
+                            d.FileName = Path.GetFileNameWithoutExtension(srcBox.Text) + "-trim.mp4";
+                        if (d.ShowDialog() == DialogResult.OK) outBox.Text = d.FileName;
+                    }
+                };
+                var outPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false };
+                outPanel.Controls.Add(outBox);
+                outPanel.Controls.Add(outBrowse);
+                layout.Controls.Add(outPanel, 1, 5);
+
+                // Re-encode checkbox
+                var reencode = new CheckBox { Text = "Re-encode (slower, exact cuts)", AutoSize = true, Checked = false };
+                layout.Controls.Add(new Label(), 0, 6);
+                layout.Controls.Add(reencode, 1, 6);
+
+                // Buttons
+                var ok = new DesktopButton { Text = "Export", Style = ButtonStyle.Primary, Size = new Size(S(99), S(34)) };
+                var cancel = new DesktopButton { Text = "Cancel", Size = new Size(S(80), S(34)), DialogResult = DialogResult.Cancel };
+                var btnRow = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Dock = DockStyle.Fill };
+                btnRow.Controls.Add(cancel);
+                btnRow.Controls.Add(ok);
+                layout.Controls.Add(btnRow, 1, 7);
+                f.AcceptButton = ok;
+                f.CancelButton = cancel;
+
+                bool exportStarted = false;
+
+                // Probe duration and preview when source file changes
+                Action<string> probeFile = (path) =>
+                {
+                    durLabel.Text = "Duration: probing...";
+                    previewInfo.Text = "Loading preview...";
+                    var probeThread = new System.Threading.Thread(() =>
+                    {
+                        string dur = ProbeDuration(cfg, path);
+                        string previewPath = ExtractPreviewFrame(cfg, path, dur);
+                        f.BeginInvoke(new Action(() =>
+                        {
+                            durLabel.Text = "Duration: " + (dur ?? "unknown");
+                            if (!string.IsNullOrEmpty(dur) && endBox.Text == "")
+                                endBox.Text = dur;
+                            if (!string.IsNullOrEmpty(previewPath))
+                            {
+                                try
+                                {
+                                    using (var fs = new FileStream(previewPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                                    {
+                                        previewImg.Image = Image.FromStream(fs);
+                                    }
+                                    previewInfo.Text = "Preview frame (start of clip)";
+                                }
+                                catch { previewInfo.Text = "Could not load preview"; }
+                            }
+                            else
+                            {
+                                previewInfo.Text = "Preview not available";
+                            }
+                        }));
+                    }) { IsBackground = true };
+                    probeThread.Start();
+                };
+
+                srcBox.TextChanged += (s, e) => { if (File.Exists(srcBox.Text)) probeFile(srcBox.Text); };
+
+                // Initial probe
+                if (!string.IsNullOrEmpty(defaultFile)) probeFile(defaultFile);
+
+                ok.Click += (s, e) =>
+                {
+                    if (!ValidateAndExport(f, job, cfg, S, srcBox.Text, startBox.Text, endBox.Text, outBox.Text, reencode.Checked, durLabel.Text))
+                        return;
+                    exportStarted = true;
+                    f.DialogResult = DialogResult.OK;
+                };
+
+                f.ShowDialog(owner);
+                return exportStarted;
+            }
+        }
+
+        static bool ValidateAndExport(Form owner, Job job, Config cfg, Func<int, int> S,
+            string src, string startStr, string endStr, string dst, bool reencode, string durLabel)
+        {
+            if (string.IsNullOrWhiteSpace(src) || !File.Exists(src))
+            { MessageBox.Show(owner, "Choose a valid source video file.", "NightShift"); return false; }
+            if (string.IsNullOrWhiteSpace(dst))
+            { MessageBox.Show(owner, "Choose a destination file.", "NightShift"); return false; }
+            if (Path.GetFullPath(src) == Path.GetFullPath(dst))
+            { MessageBox.Show(owner, "Destination must be different from the source.", "NightShift"); return false; }
+            if (File.Exists(dst))
+            { MessageBox.Show(owner, "Destination file already exists. Choose a different name.", "NightShift"); return false; }
+
+            // Parse start/end
+            TimeSpan start, end;
+            if (!TryParseTime(startStr, out start))
+            { MessageBox.Show(owner, "Start time must be HH:MM:SS or MM:SS.", "NightShift"); return false; }
+            bool hasEnd = TryParseTime(endStr, out end);
+
+            // Get duration from label or probe
+            TimeSpan duration = TimeSpan.Zero;
+            if (durLabel.StartsWith("Duration: "))
+            {
+                var durStr = durLabel.Substring("Duration: ".Length);
+                if (!TryParseTime(durStr, out duration))
+                {
+                    duration = ProbeDuration(cfg, src) != null ? TimeSpan.Parse(ProbeDuration(cfg, src)) : TimeSpan.Zero;
+                }
+            }
+
+            if (duration > TimeSpan.Zero)
+            {
+                if (start >= duration)
+                { MessageBox.Show(owner, "Start time must be before the end of the video.", "NightShift"); return false; }
+                if (hasEnd && end > duration)
+                { MessageBox.Show(owner, "End time must be within the video duration.", "NightShift"); return false; }
+            }
+            if (hasEnd && end <= start)
+            { MessageBox.Show(owner, "End time must be after start time.", "NightShift"); return false; }
+
+            // Find FFmpeg
+            string ffmpeg = FindFfmpeg(cfg);
+            if (ffmpeg == null)
+            {
+                var msg = "FFmpeg not found.\n\n" +
+                          "Install FFmpeg and add it to your PATH,\n" +
+                          "or set \"FfmpegPath\" in nightshift.json to the full path of ffmpeg.exe.\n" +
+                          "Download: https://ffmpeg.org/download.html";
+                MessageBox.Show(owner, msg, "NightShift", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
+
+            // Build FFmpeg arguments (no -y flag, so it refuses to overwrite)
+            string args = BuildFfmpegArgs(src, dst, start, hasEnd ? end : (TimeSpan?)null, reencode);
+
+            // Run export in background with progress window
+            RunExport(owner, ffmpeg, args, S);
+            return true;
+        }
+
+        static bool TryParseTime(string s, out TimeSpan t)
+        {
+            t = TimeSpan.Zero;
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            s = s.Trim();
+            var parts = s.Split(':');
+            if (parts.Length == 2) // MM:SS
+            {
+                return int.TryParse(parts[0], out int m) && int.TryParse(parts[1], out int sec) && m >= 0 && sec >= 0 && sec < 60
+                    && (t = new TimeSpan(0, m, sec)) != TimeSpan.MinValue;
+            }
+            if (parts.Length == 3) // HH:MM:SS
+            {
+                return int.TryParse(parts[0], out int h) && int.TryParse(parts[1], out int m) && int.TryParse(parts[2], out int sec)
+                    && h >= 0 && m >= 0 && m < 60 && sec >= 0 && sec < 60
+                    && (t = new TimeSpan(h, m, sec)) != TimeSpan.MinValue;
+            }
+            return false;
+        }
+
+        static string FindFfmpeg(Config cfg)
+        {
+            if (!string.IsNullOrWhiteSpace(cfg.FfmpegPath))
+            {
+                string p = cfg.ProgramPath(cfg.FfmpegPath);
+                if (File.Exists(p)) return p;
+            }
+            // Try PATH
+            string pathVar = Environment.GetEnvironmentVariable("PATH");
+            if (!string.IsNullOrEmpty(pathVar))
+            {
+                foreach (string dir in pathVar.Split(Path.PathSeparator))
+                {
+                    string p = Path.Combine(dir.Trim('"'), "ffmpeg.exe");
+                    if (File.Exists(p)) return p;
+                }
+            }
+            // Try next to exe
+            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+            string local = Path.Combine(exeDir, "ffmpeg.exe");
+            if (File.Exists(local)) return local;
+            return null;
+        }
+
+        static string FindFfprobe(Config cfg)
+        {
+            // First, check the configured ffmpeg path's directory for ffprobe
+            if (!string.IsNullOrWhiteSpace(cfg.FfmpegPath))
+            {
+                string ffmpegDir = Path.GetDirectoryName(cfg.ProgramPath(cfg.FfmpegPath));
+                if (!string.IsNullOrEmpty(ffmpegDir))
+                {
+                    string p = Path.Combine(ffmpegDir, "ffprobe.exe");
+                    if (File.Exists(p)) return p;
+                }
+            }
+            // Try PATH
+            string pathVar = Environment.GetEnvironmentVariable("PATH");
+            if (!string.IsNullOrEmpty(pathVar))
+            {
+                foreach (string dir in pathVar.Split(Path.PathSeparator))
+                {
+                    string p = Path.Combine(dir.Trim('"'), "ffprobe.exe");
+                    if (File.Exists(p)) return p;
+                }
+            }
+            // Try next to exe
+            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+            string local = Path.Combine(exeDir, "ffprobe.exe");
+            if (File.Exists(local)) return local;
+            return null;
+        }
+
+        static string ProbeDuration(Config cfg, string file)
+        {
+            // Prefer ffprobe for duration
+            string ffprobe = FindFfprobe(cfg);
+            string ffmpeg = FindFfmpeg(cfg);
+            string tool = ffprobe ?? ffmpeg;
+
+            if (tool == null) return null;
+
+            var psi = new ProcessStartInfo(tool, "-v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 \"" + file + "\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+            };
+            try
+            {
+                using (var proc = Process.Start(psi))
+                {
+                    proc.WaitForExit(10000);
+                    string output = proc.StandardOutput.ReadToEnd().Trim();
+                    if (double.TryParse(output, out double sec))
+                    {
+                        var ts = TimeSpan.FromSeconds(sec);
+                        return string.Format("{0:D2}:{1:D2}:{2:D2}", (int)ts.TotalHours, ts.Minutes, ts.Seconds);
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        static string ExtractPreviewFrame(Config cfg, string file, string durationStr)
+        {
+            string ffmpeg = FindFfmpeg(cfg);
+            if (ffmpeg == null) return null;
+
+            // Extract a frame at 1 second (or at start if duration < 1s)
+            TimeSpan seek = TimeSpan.FromSeconds(1);
+            if (!string.IsNullOrEmpty(durationStr) && TryParseTime(durationStr, out TimeSpan dur) && dur < TimeSpan.FromSeconds(1))
+                seek = TimeSpan.Zero;
+
+            string tempFile = Path.Combine(Path.GetTempPath(), "nightshift-preview-" + Guid.NewGuid().ToString("N") + ".jpg");
+            var psi = new ProcessStartInfo(ffmpeg, "-y -ss " + seek.ToString(@"hh\:mm\:ss") + " -i \"" + file + "\" -vframes 1 -q:v 2 \"" + tempFile + "\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            try
+            {
+                using (var proc = Process.Start(psi))
+                {
+                    proc.WaitForExit(10000);
+                    if (proc.ExitCode == 0 && File.Exists(tempFile))
+                        return tempFile;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        static string BuildFfmpegArgs(string src, string dst, TimeSpan start, TimeSpan? end, bool reencode)
+        {
+            var sb = new StringBuilder();
+            // No -y flag: refuse to overwrite existing file
+            if (reencode)
+            {
+                // Exact trimming: output seeking (-ss after -i) with -t for duration
+                // This decodes from start to exact frame, then encodes exact duration
+                sb.Append("-i \"").Append(src).Append("\" ");
+                sb.Append("-ss ").Append(start.ToString(@"hh\:mm\:ss")).Append(" ");
+                if (end.HasValue)
+                {
+                    TimeSpan duration = end.Value - start;
+                    sb.Append("-t ").Append(duration.ToString(@"hh\:mm\:ss")).Append(" ");
+                }
+                sb.Append("-c:v libx264 -preset medium -crf 20 -c:a aac -b:a 192k ");
+            }
+            else
+            {
+                // Fast copy mode: input seeking (keyframe-limited, as before)
+                sb.Append("-ss ").Append(start.ToString(@"hh\:mm\:ss")).Append(" ");
+                sb.Append("-i \"").Append(src).Append("\" ");
+                if (end.HasValue)
+                    sb.Append("-to ").Append(end.Value.ToString(@"hh\:mm\:ss")).Append(" ");
+                sb.Append("-c copy ");
+            }
+            sb.Append("\"").Append(dst).Append("\"");
+            return sb.ToString();
+        }
+
+        static void RunExport(IWin32Window owner, string ffmpeg, string args, Func<int, int> S)
+        {
+            var logForm = new Form
+            {
+                Text = "Exporting...",
+                Font = new Font("Segoe UI", 10f),
+                BackColor = Color.White,
+                ForeColor = DesktopStyle.Ink,
+                FormBorderStyle = FormBorderStyle.Sizable,
+                MaximizeBox = true,
+                MinimizeBox = true,
+                ShowInTaskbar = false,
+                StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(S(600), S(350))
+            };
+            try { logForm.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(S(12)) };
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, S(44)));
+            logForm.Controls.Add(layout);
+
+            var logBox = new TextBox
+            {
+                Multiline = true,
+                ReadOnly = true,
+                WordWrap = false,
+                ScrollBars = ScrollBars.Both,
+                Dock = DockStyle.Fill,
+                Font = new Font("Consolas", 9.5f),
+                BackColor = DesktopStyle.Rail,
+                ForeColor = DesktopStyle.Ink,
+                BorderStyle = BorderStyle.None
+            };
+            layout.Controls.Add(logBox, 0, 0);
+
+            var closeBtn = new DesktopButton { Text = "Close", Size = new Size(S(80), S(34)), DialogResult = DialogResult.Cancel, Enabled = false };
+            var btnPanel = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill, AutoSize = true };
+            btnPanel.Controls.Add(closeBtn);
+            layout.Controls.Add(btnPanel, 0, 1);
+
+            var done = new ManualResetEventSlim(false);
+
+            var thread = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo(ffmpeg, args)
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8,
+                    };
+                    logForm.BeginInvoke(new Action(() => AppendLog(logBox, "Running: " + ffmpeg + " " + args)));
+                    logForm.BeginInvoke(new Action(() => AppendLog(logBox, "---")));
+
+                    var proc = new Process { StartInfo = psi };
+                    proc.OutputDataReceived += (s, e) => { if (e.Data != null) logForm.BeginInvoke(new Action(() => AppendLog(logBox, e.Data))); };
+                    proc.ErrorDataReceived += (s, e) => { if (e.Data != null) logForm.BeginInvoke(new Action(() => AppendLog(logBox, e.Data))); };
+
+                    proc.Start();
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    proc.WaitForExit();
+
+                    int code = proc.ExitCode;
+                    logForm.BeginInvoke(new Action(() => AppendLog(logBox, "---")));
+                    if (code == 0)
+                        logForm.BeginInvoke(new Action(() => AppendLog(logBox, "Export completed successfully.")));
+                    else
+                        logForm.BeginInvoke(new Action(() => AppendLog(logBox, "FFmpeg exited with code " + code + ".")));
+                }
+                catch (Exception ex)
+                {
+                    logForm.BeginInvoke(new Action(() => AppendLog(logBox, "Error: " + ex.Message)));
+                }
+                finally
+                {
+                    done.Set();
+                    logForm.BeginInvoke(new Action(() => { closeBtn.Text = "Close"; closeBtn.Enabled = true; }));
+                }
+            }) { IsBackground = true, Name = "TrimExport" };
+            thread.Start();
+
+            closeBtn.Click += (s, e) => { if (done.IsSet) logForm.Close(); };
+            logForm.FormClosing += (s, e) => { if (!done.IsSet) e.Cancel = true; };
+
+            logForm.ShowDialog(owner);
+        }
+
+        static void AppendLog(TextBox box, string line)
+        {
+            if (box.TextLength > 200000) box.Text = box.Text.Substring(box.TextLength - 100000);
+            box.AppendText(line + Environment.NewLine);
+            box.SelectionStart = box.TextLength;
+            box.ScrollToCaret();
         }
     }
 }

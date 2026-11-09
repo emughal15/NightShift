@@ -230,6 +230,12 @@ namespace NightShift
             pauseAfterItem.Click += (s, e) => TogglePauseAfter();
             jobMenu.Items.Add(pauseAfterItem);
             jobMenu.Items.Add(new ToolStripSeparator());
+            var trimExportItem = new ToolStripMenuItem("Trim & Export");
+            trimExportItem.Click += (s, e) => TrimExportJob();
+            jobMenu.Items.Add(trimExportItem);
+            var openOutputItem = new ToolStripMenuItem("Open Output Folder");
+            openOutputItem.Click += (s, e) => OpenOutputFolder();
+            jobMenu.Items.Add(openOutputItem);
             jobMenu.Items.Add("Edit", null, (s, e) => EditJob());
             jobMenu.Items.Add("Reset", null, (s, e) => ResetJob());
             jobMenu.Items.Add("Remove", null, (s, e) => RemoveJob());
@@ -239,8 +245,13 @@ namespace NightShift
                 if (sel == null) { e.Cancel = true; return; }               // clicked on empty space
                 pauseAfterItem.Checked = sel.PauseAfter;
                 pauseAfterItem.Enabled = JobStatus.CanRun(sel.Status) || sel.Status == JobStatus.Running;  // only jobs still to end
+                trimExportItem.Enabled = sel.Status == JobStatus.Done;       // only completed jobs
+                bool hasOutput = sel.Status == JobStatus.Done && HasResolvableOutput(sel);
+                openOutputItem.Enabled = hasOutput;
+                if (!hasOutput) openOutputItem.ToolTipText = "No output file or folder found for this job.";
+                else openOutputItem.ToolTipText = null;
                 bool busy = sel == runner.Current;
-                jobMenu.Items[2].Enabled = jobMenu.Items[3].Enabled = jobMenu.Items[4].Enabled = !busy;  // can't edit/reset/remove the running job
+                jobMenu.Items[3].Enabled = jobMenu.Items[4].Enabled = jobMenu.Items[5].Enabled = jobMenu.Items[6].Enabled = !busy;  // can't edit/reset/remove the running job
             };
             list.MouseDown += (s, e) =>                                     // a right-click also selects the row under the mouse
             {
@@ -387,6 +398,8 @@ namespace NightShift
             runner.Alerted += (kind, title, msg) => SendAlert(cfg, title, msg);  // alerts: pop-up, Discord, ntfy
             eventsPath = Path.Combine(cfg.LogsFolder, "nightshift-events.log");
             AddEvent("Settings file: " + cfg.FilePath);
+
+            JobDialog.QueueIsActive = () => runner != null && runner.State != QueueState.Idle;
         }
 
         bool Save()
@@ -528,7 +541,8 @@ namespace NightShift
             if (cfg == null) return;
             var sel = Selected;
             bool busy = sel != null && sel == runner.Current;          // the selected job is the running one
-            startBtn.Enabled = runner.State == QueueState.Idle && cfg.Jobs.Any(j => JobStatus.CanRun(j.Status));
+            bool testRunning = JobDialog.TestIsRunning;
+            startBtn.Enabled = !testRunning && runner.State == QueueState.Idle && cfg.Jobs.Any(j => JobStatus.CanRun(j.Status));
             pauseBtn.Enabled = runner.State != QueueState.Idle && runner.State != QueueState.Paused;  // working, or waiting to work
             resumeBtn.Enabled = runner.State == QueueState.Paused;
             editBtn.Enabled = sel != null && !busy;
@@ -658,6 +672,59 @@ namespace NightShift
             Save();
             AddEvent(j.PauseAfter ? "The queue will pause after " + j.Name + "." : "No pause after " + j.Name + ".");
             RefreshAll();
+        }
+
+        void TrimExportJob()                                           // right-click > "Trim & Export"
+        {
+            var j = Selected;
+            if (j == null || j.Status != JobStatus.Done) return;
+            TrimExportDialog.Show(this, j, cfg, S);
+        }
+
+        bool HasResolvableOutput(Job job)                           // can we find an output file or folder for this job?
+        {
+            if (job == null) return false;
+            string doneFile = cfg.FullPath(job.DoneIfExists);
+            if (!string.IsNullOrWhiteSpace(doneFile) && File.Exists(doneFile)) return true;
+            if (!string.IsNullOrWhiteSpace(doneFile) && Directory.Exists(Path.GetDirectoryName(doneFile))) return true;
+            return false;
+        }
+
+        void OpenOutputFolder()                                     // right-click > "Open Output Folder"
+        {
+            var j = Selected;
+            if (j == null || j.Status != JobStatus.Done) return;
+
+            string doneFile = cfg.FullPath(j.DoneIfExists);
+            string targetPath = null;
+
+            if (!string.IsNullOrWhiteSpace(doneFile) && File.Exists(doneFile))
+            {
+                targetPath = doneFile;  // select the file
+            }
+            else if (!string.IsNullOrWhiteSpace(doneFile))
+            {
+                string dir = Path.GetDirectoryName(doneFile);
+                if (Directory.Exists(dir)) targetPath = dir;  // open the folder
+            }
+
+            if (targetPath == null)
+            {
+                MessageBox.Show(this, "Could not locate an output file or folder for this job.\n\nThe job's \"Done if this file exists\" path is not set or does not exist.", "NightShift", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            try
+            {
+                if (File.Exists(targetPath))
+                    Process.Start("explorer.exe", "/select,\"" + targetPath + "\"");
+                else
+                    Process.Start("explorer.exe", "\"" + targetPath + "\"");
+            }
+            catch (Exception ex)
+            {
+                AddEvent("Could not open output folder: " + ex.Message);
+            }
         }
 
         void SendAlert(Config settings, string title, string msg)     // one alert: a Windows pop-up and/or web messages

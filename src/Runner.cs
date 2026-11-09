@@ -39,6 +39,9 @@ namespace NightShift
         Regex progressRx;                                                // the job's progress pattern
         DateTime phaseStart;                                             // when the current "x/y" count started
         int phaseStartCount, phaseTotal = -1;                            // its first number and its total
+        DateTime? cachedFinish;                                          // last computed finish estimate (stable between updates)
+        DateTime lastProgressUpdate = DateTime.MinValue;                 // when progress last advanced (for stable ETA)
+        List<double> stepIntervals = new List<double>();                 // recent step times (seconds per step)
         DateTime lastGameCheck = DateTime.MinValue;                      // last look for games
         DateTime gameClosedAt = DateTime.MinValue;                       // when the last game closed
         DateTime retryAt = DateTime.MinValue;                            // don't start anything before this
@@ -310,6 +313,11 @@ namespace NightShift
             tail = new LogTail(LogPathFor(job), 0);                       // progress only counts lines from now on
             progressRx = MakeRegex(job);                                  // the job's progress pattern
             phaseTotal = -1;
+            phaseStartCount = 0;
+            phaseStart = DateTime.MinValue;
+            cachedFinish = null;
+            lastProgressUpdate = DateTime.MinValue;
+            stepIntervals.Clear();
             job.ProgressCurrent = job.ProgressTotal = 0;                  // no progress yet
 
             proc = new Process { StartInfo = psi };
@@ -548,7 +556,25 @@ namespace NightShift
                     phaseTotal = total;
                     phaseStart = now;
                     phaseStartCount = cur;
+                    lastProgressUpdate = DateTime.MinValue;
+                    stepIntervals.Clear();
+                    cachedFinish = null;
                 }
+                if (cur > job.ProgressCurrent)                            // counter strictly advanced
+                {
+                    if (lastProgressUpdate != DateTime.MinValue)
+                    {
+                        double interval = (now - lastProgressUpdate).TotalSeconds / (cur - job.ProgressCurrent);
+                        if (interval > 0)
+                        {
+                            stepIntervals.Add(interval);
+                            if (stepIntervals.Count > 5) stepIntervals.RemoveAt(0);  // keep last 5 intervals
+                        }
+                    }
+                    lastProgressUpdate = now;
+                    cachedFinish = null;  // invalidate cache on new progress
+                }
+                // Ignore duplicate lines (cur == job.ProgressCurrent) and rollbacks (cur < job.ProgressCurrent, handled above)
                 job.ProgressCurrent = cur;
                 job.ProgressTotal = total;
             }
@@ -559,18 +585,26 @@ namespace NightShift
         {
             var job = Current;
             if (job == null) return null;
-            DateTime now = DateTime.Now;
             DateTime? byProgress = null, byEstimate = null;
-            if (phaseTotal > 0 && job.ProgressCurrent > phaseStartCount)  // at least one step timed
+            if (phaseTotal > 0 && job.ProgressCurrent > phaseStartCount && stepIntervals.Count > 0 && lastProgressUpdate != DateTime.MinValue)  // at least one step timed
             {
-                double perStep = (now - phaseStart).TotalSeconds / (job.ProgressCurrent - phaseStartCount);  // seconds per step
-                byProgress = now.AddSeconds(perStep * (job.ProgressTotal - job.ProgressCurrent));            // steps left x time each
+                double avgPerStep = stepIntervals.Average();  // use smoothed average
+                byProgress = lastProgressUpdate.AddSeconds(avgPerStep * (job.ProgressTotal - job.ProgressCurrent));  // anchored to last progress timestamp
             }
-            if (job.EstimateMinutes > 0)                                  // the job's rough length
-                byEstimate = now.AddSeconds(Math.Max(60, job.EstimateMinutes * 60 - job.ElapsedSeconds));
-            if (byProgress == null) return byEstimate;
-            if (byEstimate == null) return byProgress;
-            return byProgress > byEstimate ? byProgress : byEstimate;     // both known: the later (safer) one
+            if (byProgress == null && job.EstimateMinutes > 0)  // only fall back to configured estimate if no progress data yet
+                byEstimate = runStart.AddSeconds(Math.Max(60, job.EstimateMinutes * 60));  // anchored to job start, not DateTime.Now
+            if (byProgress != null)
+            {
+                cachedFinish = byProgress;
+                return byProgress;
+            }
+            if (cachedFinish != null) return cachedFinish;  // return stable estimate (progress or fallback) between updates
+            if (byEstimate != null)
+            {
+                cachedFinish = byEstimate;
+                return byEstimate;
+            }
+            return null;  // Still estimating
         }
 
         Regex MakeRegex(Job job)

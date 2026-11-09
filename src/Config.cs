@@ -95,6 +95,9 @@ namespace NightShift
         public bool StartWithWindows { get; set; }                   // open NightShift (minimized) when you sign in
         public bool ResumeOnStartup { get; set; }                    // and start the queue a minute later
 
+        // FFmpeg
+        public string FfmpegPath { get; set; } = "";                 // path to ffmpeg.exe (empty = try PATH)
+
         public List<JobTemplate> Templates { get; set; } = new List<JobTemplate>();  // ready-made job sets for "Add from template"
         public List<Job> Jobs { get; set; } = new List<Job>();       // the queue, in order
 

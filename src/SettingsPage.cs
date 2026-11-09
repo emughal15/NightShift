@@ -40,6 +40,8 @@ namespace NightShift
         // Starting with Windows
         readonly DesktopSwitch startup = new DesktopSwitch { AccessibleName = "Start with Windows" };
         readonly DesktopSwitch resumeStartup = new DesktopSwitch { AccessibleName = "Resume the queue at startup" };
+        // FFmpeg
+        readonly TextBox ffmpegPath = new TextBox { AccessibleName = "FFmpeg path" };
 
         public event EventHandler SaveRequested;
         public event EventHandler CancelRequested;
@@ -108,6 +110,10 @@ namespace NightShift
             Section("Starting with Windows");                                                    // feature: start with Windows
             AddSetting("\uE7E8", "Start with Windows", "Open NightShift minimized when you sign in.", startup);
             AddSetting("\uE768", "Resume the queue at startup", "One minute after Windows starts it, run the queue if jobs are left.", resumeStartup);
+
+            Section("FFmpeg");                                                        // feature: trim & export
+            AddSetting("\uE756", "FFmpeg path", "Full path to ffmpeg.exe (leave empty to use PATH). Needed for Trim & Export.\nDownload: https://ffmpeg.org/download.html",
+                field: Input(ffmpegPath, 34));
 
             var actions = new FlowLayoutPanel
             {
@@ -245,6 +251,7 @@ namespace NightShift
             idleMinutes.Value = Math.Clamp(cfg.GpuIdleWarnMinutes, 0, 600);
             startup.Checked = cfg.StartWithWindows;                               // starting with Windows
             resumeStartup.Checked = cfg.ResumeOnStartup;
+            ffmpegPath.Text = cfg.FfmpegPath;                           // FFmpeg
         }
 
         /// Checks the boxes before saving. Returns a problem to show, or null if all is fine.
@@ -278,6 +285,7 @@ namespace NightShift
             cfg.GpuIdleWarnMinutes = (int)idleMinutes.Value;
             cfg.StartWithWindows = startup.Checked;                               // starting with Windows
             cfg.ResumeOnStartup = resumeStartup.Checked;
+            cfg.FfmpegPath = ffmpegPath.Text.Trim();                    // FFmpeg
         }
 
         /// Copies just the alert boxes (the "Test alerts" button uses this on a throwaway copy of the settings).

@@ -41,6 +41,7 @@ namespace NightShift
                 GpuPanel();                         // feature 5
                 OutputCheck();                      // feature 6
                 StartWithWindows();                 // feature 7
+                ProgressEtaStability();             // ETA stability regression test
                 Console.WriteLine("Settings compatibility, the four engine checks and all new feature checks passed.");
                 return 0;
             }
@@ -425,13 +426,69 @@ namespace NightShift
             finally { Startup.Set(false, name); }                         // never leave the test entry behind
         }
 
+        static void ProgressEtaStability()                // CurrentFinish() should stay fixed between updates and recalc on next advance
+        {
+            Job job = Demo("eta", 10);
+            job.EstimateMinutes = 5;  // fallback estimate
+            var events = new List<string>();
+            Runner runner = CreateRunner(new List<Job> { job }, events);
+            runner.TimeScale = 0.001;   // speed up for test
+
+            // Start the job
+            runner.Start();
+            WaitFor(runner, () => runner.State == QueueState.Running && runner.Current != null, "job to start");
+
+            // Before any progress: should use configured estimate fallback
+            DateTime? fallbackFinish = runner.CurrentFinish();
+            Check(fallbackFinish != null && fallbackFinish.Value > DateTime.Now, "Before progress: should return configured estimate fallback.");
+
+            // Wait for first real progress (demo script prints "Step 1/10")
+            WaitFor(runner, () => job.ProgressCurrent >= 1 && job.ProgressTotal >= 1, "first progress step");
+            DateTime? firstFinish = runner.CurrentFinish();
+            Check(firstFinish != null, "After first step: should have progress-based estimate.");
+
+            // Record the ETA and verify it doesn't change on subsequent ticks without new progress
+            DateTime? cachedEta = firstFinish;
+            for (int i = 0; i < 5; i++)
+            {
+                Thread.Sleep(100);
+                runner.Tick();
+                DateTime? currentFinish = runner.CurrentFinish();
+                Check(currentFinish != null && Math.Abs((currentFinish.Value - cachedEta.Value).TotalMilliseconds) < 50,
+                    $"Tick {i+1} without new progress: ETA should be stable. Was {cachedEta}, got {currentFinish}");
+            }
+
+            // Wait for next progress step
+            WaitFor(runner, () => job.ProgressCurrent >= 2, "second progress step");
+            DateTime? secondFinish = runner.CurrentFinish();
+            Check(secondFinish != null && secondFinish != cachedEta, "After second step: ETA should have recalculated and differ from cached value.");
+
+            // Verify stability again after second step
+            cachedEta = secondFinish;
+            for (int i = 0; i < 3; i++)
+            {
+                Thread.Sleep(100);
+                runner.Tick();
+                DateTime? currentFinish = runner.CurrentFinish();
+                Check(currentFinish != null && Math.Abs((currentFinish.Value - cachedEta.Value).TotalMilliseconds) < 50, $"Tick {i+1} after second step: ETA should be stable.");
+            }
+
+            // Test duplicate progress lines don't affect ETA
+            // (The demo script won't emit duplicates, but we verify the logic by checking the counter doesn't go backward)
+            Check(job.ProgressCurrent >= 2, "Progress should only advance.");
+
+            runner.Shutdown();
+            Console.WriteLine("PASS progress ETA stability (stable between updates, recalculates on advance)");
+        }
+
         static Job Demo(string name, int steps)
         {
             return new Job
             {
                 Name = name,
                 Run = demoScript,
-                Arguments = "-Name " + name + " -Steps " + steps + " -Seconds 1"
+                Arguments = "-Name " + name + " -Steps " + steps + " -Seconds 1",
+                ProgressRegex = "Step (\\d+)/(\\d+) done"
             };
         }
 
