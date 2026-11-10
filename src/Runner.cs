@@ -386,7 +386,8 @@ namespace NightShift
         int RunPreflight(Job job, string logPath, DateTime now)
         {
             string cmd = Environment.ExpandEnvironmentVariables(job.PreflightCommand.Trim());
-            var psi = new ProcessStartInfo("cmd.exe", "/d /s /c \"" + cmd + "\"")
+            string escaped = EscapeForCmd(cmd);
+            var psi = new ProcessStartInfo("cmd.exe", "/d /s /c \"" + escaped + "\"")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -909,6 +910,30 @@ namespace NightShift
 
         static string Short(string s, int max) { s = s ?? ""; return s.Length <= max ? s : s.Substring(0, max - 3) + "..."; }  // cut long text
         static string Clock(int seconds) { var t = TimeSpan.FromSeconds(seconds); return (int)t.TotalHours + t.ToString(@"\:mm\:ss"); }  // 1:02:11
+
+        /// Escapes a string for safe use inside cmd.exe /c "...".
+        /// Handles ", ^, &, |, <, >, %, and ! characters.
+        static string EscapeForCmd(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length + 16);
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '^': sb.Append("^^"); break;
+                    case '&': sb.Append("^&"); break;
+                    case '|': sb.Append("^|"); break;
+                    case '<': sb.Append("^<"); break;
+                    case '>': sb.Append("^>"); break;
+                    case '%': sb.Append("^%"); break;
+                    case '!': sb.Append("^!"); break;
+                    default: sb.Append(c); break;
+                }
+            }
+            return sb.ToString();
+        }
 
         void Alert(AlertKind kind, string title, string msg)              // pass an alert to the window (it decides how to show and send it)
         {
