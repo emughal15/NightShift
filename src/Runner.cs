@@ -51,6 +51,9 @@ namespace NightShift
         DateTime lastWorkTick = DateTime.MinValue;                       // the last second a job was running
         DateTime lowGpuSince = DateTime.MinValue;                        // when the GPU went (almost) idle during this job
         bool idleWarned;                                                 // already warned about it for this job
+        DateTime lastLogActivity = DateTime.MinValue;                  // when the job's log last got new lines
+        int startupFailures;                                           // quick exits on this job (<= 3 retries)
+        bool launchedAfterPause;                                       // current job was launched after Pause/Resume
         readonly List<CheckRun> checks = new List<CheckRun>();           // output checks still running
 
         class CheckRun                                                   // one output check in progress
@@ -243,11 +246,14 @@ namespace NightShift
                 pending = next;
                 int closed = Procs.StopMatching(cfg.CloseBeforeJob, Log);   // close the programs that hog the GPU
                 closed += CheckGpuUsers();                                  // warn about (or close) other programs holding GPU memory
-                launchAt = now.AddSeconds(closed > 0 ? 3 : 0);              // if any closed, give the driver 3 s to free memory
+                int settle = closed > 0 ? 3 : 0;                            // 3 s if we closed GPU users
+                if (next.Status == JobStatus.Paused) settle = Math.Max(settle, 5);  // 5 s settle for a paused job (don't double-count)
+                launchAt = now.AddSeconds(settle);
             }
             if (now < launchAt) return;                                   // still waiting those 3 s
             Job job = pending;
             pending = null;
+            launchedAfterPause = (job.Status == JobStatus.Paused);  // only true for pause/resume
             Launch(job, now);
         }
 
@@ -366,8 +372,9 @@ namespace NightShift
             ReadProgress(now);                                            // new log lines -> progress
             if (!proc.HasExited) return;                                  // still running
             int code = proc.ExitCode;                                     // 0 = it worked
+            bool quickFail = launchedAfterPause && code != 0 && (now - runStart).TotalSeconds < 3;  // startup race only after pause/resume
             Cleanup();
-            Finish(job, code, null);
+            Finish(job, code, quickFail ? "could not start (exit code " + code + " in " + (int)(now - runStart).TotalSeconds + " s)" : null);
         }
 
         void Finish(Job job, int code, string why)                        // a run ended by itself
@@ -376,6 +383,8 @@ namespace NightShift
             {
                 job.Status = JobStatus.Done;
                 job.Failures = 0;
+                startupFailures = 0;                                      // reset startup failures on success
+                launchedAfterPause = false;                               // clear pause-resume flag
                 job.Note = "finished " + DateTime.Now.ToString("ddd h:mm tt");
                 Log(job.Name + " finished.");
                 if (!string.IsNullOrWhiteSpace(job.CheckCommand)) StartCheck(job);   // check the output; its alert comes when the check ends
@@ -383,16 +392,39 @@ namespace NightShift
             }
             else                                                          // it failed
             {
-                job.Failures++;
+                bool startupFail = why != null && why.StartsWith("could not start");  // quick non-zero exit = startup race
                 string reason = why ?? "exit code " + code;
-                if (cfg.RetryOnce && job.Failures == 1)                   // first failure: one more try
+                if (startupFail)                                          // startup race: own retry budget (max 3)
                 {
-                    job.Status = JobStatus.Waiting;
-                    job.Note = reason + ", retrying";
-                    retryAt = DateTime.Now + RetryDelay;
-                    Log(job.Name + " failed (" + reason + "): retrying in " + (int)RetryDelay.TotalSeconds + " s.");
-                    Fire();
-                    return;                                               // not the end of this job yet
+                    startupFailures++;
+                    if (startupFailures <= 3)
+                    {
+                        job.Status = JobStatus.Waiting;
+                        job.Note = reason + ", retrying (startup " + startupFailures + "/3)";
+                        retryAt = DateTime.Now + RetryDelay;
+                        Log(job.Name + " " + reason + ": retrying in " + (int)RetryDelay.TotalSeconds + " s.");
+                        Fire();
+                        return;
+                    }
+                    // exceeded 3 startup retries: treat as real failure
+                    job.Failures++;
+                    startupFailures = 0;
+                    launchedAfterPause = false;                           // clear flag after exhausting startup retries
+                }
+                else                                                      // real failure: existing retry-once
+                {
+                    startupFailures = 0;                                  // reset startup counter on real failure
+                    launchedAfterPause = false;                           // clear flag on real failure
+                    job.Failures++;
+                    if (cfg.RetryOnce && job.Failures == 1)
+                    {
+                        job.Status = JobStatus.Waiting;
+                        job.Note = reason + ", retrying";
+                        retryAt = DateTime.Now + RetryDelay;
+                        Log(job.Name + " failed (" + reason + "): retrying in " + (int)RetryDelay.TotalSeconds + " s.");
+                        Fire();
+                        return;
+                    }
                 }
                 job.Status = JobStatus.Failed;                            // give up on it; the queue goes on
                 job.Note = reason;
@@ -504,11 +536,23 @@ namespace NightShift
         public void ReportGpu(double? percent, DateTime now)
         {
             if (proc == null || percent == null || cfg.GpuIdleWarnMinutes <= 0) { lowGpuSince = DateTime.MinValue; return; }  // nothing to watch
-            if (percent.Value >= cfg.GpuIdlePercent) { lowGpuSince = DateTime.MinValue; idleWarned = false; return; }        // the GPU is working
-            if (lowGpuSince == DateTime.MinValue) lowGpuSince = now;      // it just went quiet
-            if (idleWarned || (now - lowGpuSince).TotalSeconds < cfg.GpuIdleWarnMinutes * 60 * TimeScale) return;  // not long enough yet
-            idleWarned = true;                                            // warn once per quiet spell
             var job = Current;
+            if (percent.Value >= cfg.GpuIdlePercent)                          // GPU is working again
+            {
+                lowGpuSince = DateTime.MinValue;
+                idleWarned = false;
+                if (job != null && job.Note != null && job.Note.StartsWith("GPU idle")) job.Note = "";  // clear the stuck note
+                return;
+            }
+            if (lowGpuSince == DateTime.MinValue) lowGpuSince = now;          // it just went quiet
+            // log activity = liveness: if the log grew recently, the job is not stuck
+            if (lastLogActivity != DateTime.MinValue && (now - lastLogActivity).TotalSeconds < 60 * TimeScale)
+            {
+                lowGpuSince = now;                                            // reset the idle timer, don't warn
+                return;
+            }
+            if (idleWarned || (now - lowGpuSince).TotalSeconds < cfg.GpuIdleWarnMinutes * 60 * TimeScale) return;  // not long enough yet
+            idleWarned = true;                                                // warn once per quiet spell
             string msg = job.Name + " is running, but the GPU has been under " + cfg.GpuIdlePercent + "% for " + cfg.GpuIdleWarnMinutes + " min. It may be stuck, or still loading.";
             job.Note = "GPU idle " + cfg.GpuIdleWarnMinutes + "+ min: stuck or loading?";
             Log("Warning: " + msg);
@@ -531,7 +575,14 @@ namespace NightShift
         void Cleanup()                                                    // stop the job's processes and close its files
         {
             try { if (group != null) group.KillAll(); } catch { }         // stop the job and anything it left behind
-            try { if (proc != null) proc.WaitForExit(5000); } catch { }   // give Windows a moment to finish stopping it
+            DateTime killStart = DateTime.Now;                              // wait for the whole tree to actually exit
+            while (group != null)
+            {
+                var ids = group.ProcessIds();
+                if (ids.Count == 0) break;                                  // all gone
+                if ((DateTime.Now - killStart).TotalSeconds > 3) break;     // 3 s cap (TerminateJobObject is near-instant)
+                System.Threading.Thread.Sleep(100);                         // poll every 100 ms
+            }
             if (group != null) { group.Dispose(); group = null; }
             if (proc != null) { proc.Dispose(); proc = null; }
             CloseCapture();
@@ -543,6 +594,7 @@ namespace NightShift
         {
             if (tail == null) return;
             var lines = tail.ReadNew();
+            if (lines.Count > 0) lastLogActivity = now;                   // log is growing: job is alive
             if (progressRx == null) return;                               // no pattern set
             var job = Current;
             foreach (string line in lines)
