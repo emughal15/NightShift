@@ -62,6 +62,7 @@ namespace NightShift
                 AddRow(t, "Rough length (minutes)", est, null);
                 var check = Row(t, "Check command", job.CheckCommand, null);    // runs after the job succeeds
                 var pass = Row(t, "Check passes if output has", job.CheckPassPattern, null);  // regex the check's output must match
+                var preflight = Row(t, "Preflight command", job.PreflightCommand, null);  // runs before the job starts
                 var pauseAfter = new CheckBox { Text = "Pause the queue after this job", Checked = job.PauseAfter, AutoSize = true };  // one-time stop
                 AddRow(t, "", pauseAfter, null);
 
@@ -77,7 +78,8 @@ namespace NightShift
                            "Done if this file exists: the queue skips the job when that file is there (e.g. the finished video). " +
                            "Rough length: used for the finish-time guess. Jobs should be resumable: Pause stops them, Resume starts them again. " +
                            "Check command: run after the job succeeds (e.g. a script that checks the video); the job's note then says check PASS or FAIL. " +
-                           "Check passes if output has: a regex, e.g.  RESULT: OK  (blank = exit code 0 is enough)."
+                           "Check passes if output has: a regex, e.g.  RESULT: OK  (blank = exit code 0 is enough). " +
+                           "Preflight command: run before the job starts (e.g. a script that checks prerequisites); if it exits non-zero or times out after 120 s, the job is not started and the queue pauses."
                 };
                 t.Controls.Add(help, 0, t.RowCount);
                 t.SetColumnSpan(help, 3);
@@ -147,6 +149,7 @@ namespace NightShift
                         EstimateMinutes = (int)est.Value,
                         CheckCommand = check.Text.Trim(),
                         CheckPassPattern = pass.Text.Trim(),
+                        PreflightCommand = preflight.Text.Trim(),
                         PauseAfter = pauseAfter.Checked
                     };
 
@@ -197,6 +200,7 @@ namespace NightShift
                 job.EstimateMinutes = (int)est.Value;
                 job.CheckCommand = check.Text.Trim();
                 job.CheckPassPattern = pass.Text.Trim();
+                job.PreflightCommand = preflight.Text.Trim();
                 job.PauseAfter = pauseAfter.Checked;
                 return true;
             }

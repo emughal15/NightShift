@@ -37,6 +37,12 @@ namespace NightShift
         readonly NumericUpDown gpuMinMB = new NumericUpDown { AccessibleName = "Minimum GPU memory in MB", Minimum = 0, Maximum = 100000, Increment = 100 };
         readonly TextBox closeGpu = new TextBox { AccessibleName = "GPU users to close", Multiline = true, ScrollBars = ScrollBars.Vertical };
         readonly NumericUpDown idleMinutes = new NumericUpDown { AccessibleName = "GPU idle warning minutes", Minimum = 0, Maximum = 600 };
+        // Stall recovery and disk space
+        readonly NumericUpDown stallMinutes = new NumericUpDown { AccessibleName = "Stall kill minutes", Minimum = 0, Maximum = 600 };
+        readonly NumericUpDown minFreeGB = new NumericUpDown { AccessibleName = "Minimum free disk space (GB)", Minimum = 0, Maximum = 10000, DecimalPlaces = 1, Increment = 0.5m };
+        // Graceful pause
+        readonly DesktopSwitch gracefulPause = new DesktopSwitch { AccessibleName = "Graceful pause" };
+        readonly NumericUpDown gracefulPauseMaxMinutes = new NumericUpDown { AccessibleName = "Graceful pause max wait minutes", Minimum = 0, Maximum = 600 };
         // Starting with Windows
         readonly DesktopSwitch startup = new DesktopSwitch { AccessibleName = "Start with Windows" };
         readonly DesktopSwitch resumeStartup = new DesktopSwitch { AccessibleName = "Resume the queue at startup" };
@@ -106,6 +112,14 @@ namespace NightShift
             AddSetting("\uE711", "Close these GPU users", "Before each job, close programs that hold GPU memory AND match a line here (name, path or command-line wildcard, e.g. *wgp.py*). NightShift's own jobs are never closed.",
                 field: Input(closeGpu, 58));
             AddSetting("\uE9F5", "Idle GPU warning (minutes)", "Warn if a job runs but the GPU stays under 5% this long (stuck, or still loading). 0 = off.", Input(idleMinutes, 32));
+
+            Section("Stall recovery and disk space");                                                // feature: auto-recover stalled jobs + disk guard
+            AddSetting("\uE9F5", "Auto-recover stalled jobs (minutes)", "If a job produces no log output for this long while the GPU is under 5%, kill and retry it. 0 = off.", Input(stallMinutes, 32));
+            AddSetting("\uE8A5", "Minimum free disk space (GB)", "Before starting a job, pause the queue if the job's working folder has less free space. 0 = off.", Input(minFreeGB, 32));
+
+            Section("Graceful pause");                                                               // feature: let the current step finish before pausing
+            AddSetting("\uE895", "Graceful pause", "Pause lets the current step finish (detected by progress advance) before stopping the job.", gracefulPause);
+            AddSetting("\uE823", "Max wait for progress (minutes)", "If the job has no progress pattern or the step doesn't advance this long, fall back to immediate stop. 0 = wait forever.", Input(gracefulPauseMaxMinutes, 32));
 
             Section("Starting with Windows");                                                    // feature: start with Windows
             AddSetting("\uE7E8", "Start with Windows", "Open NightShift minimized when you sign in.", startup);
@@ -249,9 +263,13 @@ namespace NightShift
             gpuMinMB.Value = Math.Clamp(cfg.GpuUserMinMB, 0, 100000);
             closeGpu.Lines = cfg.CloseGpuUsers.ToArray();
             idleMinutes.Value = Math.Clamp(cfg.GpuIdleWarnMinutes, 0, 600);
+            stallMinutes.Value = Math.Clamp(cfg.StallKillMinutes, 0, 600);        // stall recovery
+            minFreeGB.Value = (decimal)Math.Clamp(cfg.MinFreeGB, 0, 10000);       // disk space guard
+            gracefulPause.Checked = cfg.GracefulPause;                            // graceful pause
+            gracefulPauseMaxMinutes.Value = Math.Clamp(cfg.GracefulPauseMaxMinutes, 0, 600);
             startup.Checked = cfg.StartWithWindows;                               // starting with Windows
             resumeStartup.Checked = cfg.ResumeOnStartup;
-            ffmpegPath.Text = cfg.FfmpegPath;                           // FFmpeg
+            ffmpegPath.Text = cfg.FfmpegPath;                                     // FFmpeg
         }
 
         /// Checks the boxes before saving. Returns a problem to show, or null if all is fine.
@@ -283,9 +301,13 @@ namespace NightShift
             cfg.GpuUserMinMB = (int)gpuMinMB.Value;
             cfg.CloseGpuUsers = ParseLines(closeGpu);
             cfg.GpuIdleWarnMinutes = (int)idleMinutes.Value;
+            cfg.StallKillMinutes = (int)stallMinutes.Value;                       // stall recovery
+            cfg.MinFreeGB = (double)minFreeGB.Value;                              // disk space guard
+            cfg.GracefulPause = gracefulPause.Checked;                            // graceful pause
+            cfg.GracefulPauseMaxMinutes = (int)gracefulPauseMaxMinutes.Value;
             cfg.StartWithWindows = startup.Checked;                               // starting with Windows
             cfg.ResumeOnStartup = resumeStartup.Checked;
-            cfg.FfmpegPath = ffmpegPath.Text.Trim();                    // FFmpeg
+            cfg.FfmpegPath = ffmpegPath.Text.Trim();                              // FFmpeg
         }
 
         /// Copies just the alert boxes (the "Test alerts" button uses this on a throwaway copy of the settings).

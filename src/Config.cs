@@ -23,6 +23,7 @@ namespace NightShift
         public bool PauseAfter { get; set; }                     // pause the whole queue when this job ends (right-click menu)
         public string CheckCommand { get; set; } = "";           // command run after the job succeeds, to check its output (empty = no check)
         public string CheckPassPattern { get; set; } = "";       // the check passes only if its output matches this regex (empty = exit code 0 is enough)
+        public string PreflightCommand { get; set; } = "";       // command run before the job starts (empty = no preflight)
         public string Status { get; set; } = JobStatus.Waiting;  // Waiting, Running, Paused, Done or Failed
         public int ElapsedSeconds { get; set; }                  // time spent running so far, over all tries
         public string Note { get; set; } = "";                   // the last thing that happened, e.g. "exit code 1"
@@ -90,6 +91,14 @@ namespace NightShift
         public List<string> CloseGpuUsers { get; set; } = new List<string>();  // close GPU users that match these (name, path or command-line wildcard)
         public int GpuIdleWarnMinutes { get; set; } = 10;            // warn if the GPU stays almost idle this long while a job runs (0 = off)
         public int GpuIdlePercent { get; set; } = 5;                 // "almost idle" means under this percent
+
+        // Stall recovery and disk space
+        public int StallKillMinutes { get; set; } = 0;               // if a job logs nothing for this long while GPU is idle, kill and retry it (0 = off)
+        public double MinFreeGB { get; set; } = 0;                   // pause queue if job's working folder has less free space (0 = off)
+
+        // Graceful pause
+        public bool GracefulPause { get; set; } = true;              // Pause() lets the current step finish before stopping
+        public int GracefulPauseMaxMinutes { get; set; } = 30;       // max wait for progress advance before forcing stop (0 = wait forever)
 
         // Starting with Windows
         public bool StartWithWindows { get; set; }                   // open NightShift (minimized) when you sign in

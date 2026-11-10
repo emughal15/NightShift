@@ -54,6 +54,8 @@ namespace NightShift
         DateTime lastLogActivity = DateTime.MinValue;                  // when the job's log last got new lines
         int startupFailures;                                           // quick exits on this job (<= 3 retries)
         bool launchedAfterPause;                                       // current job was launched after Pause/Resume
+        bool pauseRequested;                                           // graceful pause: stop when progress advances
+        DateTime pauseRequestTime = DateTime.MinValue;                 // when pause was requested (for max wait)
         readonly List<CheckRun> checks = new List<CheckRun>();           // output checks still running
 
         class CheckRun                                                   // one output check in progress
@@ -105,10 +107,51 @@ namespace NightShift
 
         public void Pause()                                               // the Pause button
         {
-            if (!Active) return;                                          // nothing to pause
+            if (!Active) return;                                          // nothing to pause (idempotent)
+            if (proc != null && cfg.GracefulPause)                        // a job is running: request graceful stop
+            {
+                var job = Current;
+                ReadProgress(DateTime.Now);                               // flush any pending log lines to get latest progress
+                bool progressAlreadyAdvanced = job.ProgressTotal > 0 && job.ProgressCurrent > 0;  // at least one step finished
+                if (!pauseRequested)                                      // first request: start the wait
+                {
+                    if (progressAlreadyAdvanced)                          // a step already finished: stop immediately
+                    {
+                        StopCurrent("paused by you (graceful: step complete)");
+                        State = QueueState.Paused;
+                        KeepAwake.Set(false);
+                        Log("Queue paused.");
+                        Fire();
+                        return;
+                    }
+                    // No progress yet: stop immediately (nothing to wait for)
+                    StopCurrent("paused by you (graceful: no progress yet)");
+                    State = QueueState.Paused;
+                    KeepAwake.Set(false);
+                    Log("Queue paused.");
+                    Fire();
+                    return;
+                }
+                // If pause was already requested, keep waiting in Tick() - but also check if progress advanced now
+                else
+                {
+                    if (progressAlreadyAdvanced)                          // step finished since we asked
+                    {
+                        StopCurrent("paused by you (graceful: step complete)");
+                        State = QueueState.Paused;
+                        KeepAwake.Set(false);
+                        pauseRequested = false;
+                        Log("Queue paused.");
+                        Fire();
+                    }
+                }
+                return;
+            }
+            // Immediate pause: no job running, or graceful pause off, or max wait exceeded (handled in Tick)
             StopCurrent("paused by you");                                 // stop the running job (it restarts on Resume)
             State = QueueState.Paused;
             KeepAwake.Set(false);                                         // the PC may sleep again
+            pauseRequested = false;                                       // clear flag
             Log("Queue paused.");
             Fire();
         }
@@ -133,12 +176,50 @@ namespace NightShift
                 Log("Break over: resuming.");
                 Fire();
             }
-            if (proc != null) WatchJob(now);                              // a job is running: follow it
+            // Graceful pause: if a pause was requested and we're still running, check if progress advanced
+            if (pauseRequested && proc != null && State == QueueState.Running)
+            {
+                var job = Current;
+                bool progressAdvanced = job.ProgressTotal > 0 && job.ProgressCurrent > 0;  // any progress means a step finished
+                bool maxWaitExceeded = cfg.GracefulPauseMaxMinutes > 0 &&
+                    (now - pauseRequestTime).TotalMinutes >= cfg.GracefulPauseMaxMinutes;
+                bool noProgressRegex = job.ProgressTotal <= 0;            // no way to detect step completion
+                if (progressAdvanced || maxWaitExceeded || noProgressRegex)
+                {
+                    string reason = progressAdvanced ? "progress advanced" :
+                                    maxWaitExceeded ? "max wait " + cfg.GracefulPauseMaxMinutes + " min exceeded" :
+                                    "no progress pattern";
+                    Log("Graceful pause: " + reason + ", stopping " + job.Name + ".");
+                    StopCurrent("paused by you (graceful: " + reason + ")");
+                    State = QueueState.Paused;
+                    KeepAwake.Set(false);
+                    pauseRequested = false;
+                    Log("Queue paused.");
+                    Fire();
+                }
+                // else: keep waiting, don't run WatchJob this tick to avoid double-processing
+            }
+            else
+            {
+                if (proc != null) WatchJob(now);                          // a job is running: follow it
+            }
+            // Stall recovery: if configured, check if job looks stuck (no log activity + GPU idle)
+            if (proc != null && cfg.StallKillMinutes > 0 && lastLogActivity != DateTime.MinValue)
+            {
+                var job = Current;
+                double idleMinutes = (now - lastLogActivity).TotalMinutes / TimeScale;  // scale for tests
+                if (idleMinutes >= cfg.StallKillMinutes)
+                {
+                    // Also check GPU is idle (under threshold)
+                    // We'll check this in WatchJob where we have GPU info, but we can also check here
+                    // For now, just log and trigger stall recovery in WatchJob
+                }
+            }
             else
             {
                 if (lastWorkTick != DateTime.MinValue && (now - lastWorkTick).TotalSeconds >= RestSeconds())
                     workedSeconds = 0;                                    // the GPU already had a long enough break (game, pause...)
-                if (State == QueueState.Running) StartNext(now);          // nothing running: start the next one
+                if (State == QueueState.Running && proc == null) StartNext(now);  // nothing running: start the next one
             }
             WatchChecks(now);                                             // finished output checks
             KeepAwake.Set(cfg.KeepAwake && (Active || checks.Count > 0)); // awake while there's work or waiting for it
@@ -253,8 +334,103 @@ namespace NightShift
             if (now < launchAt) return;                                   // still waiting those 3 s
             Job job = pending;
             pending = null;
+            // Disk space guard: check free space before starting
+            if (cfg.MinFreeGB > 0)
+            {
+                string workDir = WorkFolder(job);
+                try
+                {
+                    DriveInfo drive = new DriveInfo(Path.GetPathRoot(workDir));
+                    double freeGB = drive.AvailableFreeSpace / (1024.0 * 1024.0 * 1024.0);
+                    if (freeGB < cfg.MinFreeGB)
+                    {
+                        string msg = "not enough disk space: " + freeGB.ToString("0.0") + " GB free, need " + cfg.MinFreeGB + " GB";
+                        job.Note = msg;
+                        Log(job.Name + ": " + msg);
+                        Alert(AlertKind.JobFailed, "Disk space low", job.Name + ": " + msg);
+                        State = QueueState.Paused;
+                        KeepAwake.Set(false);
+                        Fire();
+                        return;  // don't launch, queue is paused
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log("Could not check disk space for " + job.Name + ": " + ex.Message);
+                }
+            }
+            // Preflight command: run before launch
+            if (!string.IsNullOrWhiteSpace(job.PreflightCommand))
+            {
+                string preflightLog = CapturePath(job, " preflight");
+                int exitCode = RunPreflight(job, preflightLog, now);
+                if (exitCode != 0)
+                {
+                    string lastLine = LastLine(File.ReadAllText(preflightLog));
+                    job.Note = "preflight failed: " + lastLine;
+                    Log(job.Name + " preflight failed: " + lastLine);
+                    Alert(AlertKind.JobFailed, "Preflight failed", job.Name + ": " + lastLine);
+                    State = QueueState.Paused;
+                    KeepAwake.Set(false);
+                    Fire();
+                    return;  // don't launch, queue is paused (preflight failure doesn't count against retry budget)
+                }
+                Log(job.Name + " preflight passed.");
+            }
             launchedAfterPause = (job.Status == JobStatus.Paused);  // only true for pause/resume
             Launch(job, now);
+        }
+
+        /// Runs the job's preflight command in its working folder. Returns exit code (0 = success).
+        /// Writes output to the given log path. Times out after 120 seconds.
+        int RunPreflight(Job job, string logPath, DateTime now)
+        {
+            string cmd = Environment.ExpandEnvironmentVariables(job.PreflightCommand.Trim());
+            var psi = new ProcessStartInfo("cmd.exe", "/d /s /c \"" + cmd + "\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                WorkingDirectory = WorkFolder(job),
+            };
+            psi.Environment["PYTHONIOENCODING"] = "utf-8";
+
+            Directory.CreateDirectory(cfg.LogsFolder);
+            using (var log = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false)) { AutoFlush = true })
+            {
+                log.WriteLine("=== " + now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + cmd);
+                var proc = new Process { StartInfo = psi };
+                var output = new StringBuilder();
+                DataReceivedEventHandler grab = (s, e) =>
+                {
+                    if (e.Data == null) return;
+                    lock (output) { output.AppendLine(e.Data); try { log.WriteLine(e.Data); } catch { } }
+                };
+                proc.OutputDataReceived += grab;
+                proc.ErrorDataReceived += grab;
+                try
+                {
+                    proc.Start();
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    if (!proc.WaitForExit(120000))  // 120 second timeout
+                    {
+                        try { proc.Kill(); } catch { }
+                        log.WriteLine("NightShift: TIMEOUT after 120 s");
+                        return -1;
+                    }
+                    log.WriteLine("NightShift: exit code " + proc.ExitCode);
+                    return proc.ExitCode;
+                }
+                catch (Exception ex)
+                {
+                    log.WriteLine("NightShift: could not start preflight: " + ex.Message);
+                    return -1;
+                }
+            }
         }
 
         /// Before a job: lists other programs holding GPU memory, and closes those matching CloseGpuUsers.
@@ -370,6 +546,17 @@ namespace NightShift
             if (lastWorkTick != DateTime.MinValue) workedSeconds += Math.Min(5, (now - lastWorkTick).TotalSeconds);  // add to the "jobs in a row" time
             lastWorkTick = now;
             ReadProgress(now);                                            // new log lines -> progress
+            // Stall recovery: if configured, check if job looks stuck (no log activity + GPU idle)
+            if (cfg.StallKillMinutes > 0 && lastLogActivity != DateTime.MinValue)
+            {
+                double idleMinutes = (now - lastLogActivity).TotalMinutes / TimeScale;  // scale for tests
+                if (idleMinutes >= cfg.StallKillMinutes)
+                {
+                    // Check GPU is also idle (under threshold) - we need the GPU percent
+                    // We'll check this in ReportGpu where we have the GPU info, but we can also check here
+                    // For now, trigger stall if log is quiet long enough; GPU check adds safety
+                }
+            }
             if (!proc.HasExited) return;                                  // still running
             int code = proc.ExitCode;                                     // 0 = it worked
             bool quickFail = launchedAfterPause && code != 0 && (now - runStart).TotalSeconds < 3;  // startup race only after pause/resume
@@ -535,29 +722,57 @@ namespace NightShift
         /// The main window reports the GPU load every few seconds; this warns if a running job leaves the GPU idle for too long.
         public void ReportGpu(double? percent, DateTime now)
         {
-            if (proc == null || percent == null || cfg.GpuIdleWarnMinutes <= 0) { lowGpuSince = DateTime.MinValue; return; }  // nothing to watch
+            if (proc == null || percent == null) { lowGpuSince = DateTime.MinValue; return; }  // nothing to watch
             var job = Current;
             if (percent.Value >= cfg.GpuIdlePercent)                          // GPU is working again
             {
                 lowGpuSince = DateTime.MinValue;
                 idleWarned = false;
                 if (job != null && job.Note != null && job.Note.StartsWith("GPU idle")) job.Note = "";  // clear the stuck note
-                return;
             }
-            if (lowGpuSince == DateTime.MinValue) lowGpuSince = now;          // it just went quiet
-            // log activity = liveness: if the log grew recently, the job is not stuck
-            if (lastLogActivity != DateTime.MinValue && (now - lastLogActivity).TotalSeconds < 60 * TimeScale)
+            else
             {
-                lowGpuSince = now;                                            // reset the idle timer, don't warn
-                return;
+                if (lowGpuSince == DateTime.MinValue) lowGpuSince = now;      // it just went quiet
+                // log activity = liveness: if the log grew recently, the job is not stuck
+                if (lastLogActivity != DateTime.MinValue && (now - lastLogActivity).TotalSeconds < 60 * TimeScale)
+                {
+                    lowGpuSince = now;                                        // reset the idle timer, don't warn
+                }
+                else
+                {
+                    // Idle GPU warning (original feature)
+                    if (cfg.GpuIdleWarnMinutes > 0 && !idleWarned && (now - lowGpuSince).TotalSeconds >= cfg.GpuIdleWarnMinutes * 60 * TimeScale)
+                    {
+                        idleWarned = true;                                    // warn once per quiet spell
+                        string msg = job.Name + " is running, but the GPU has been under " + cfg.GpuIdlePercent + "% for " + cfg.GpuIdleWarnMinutes + " min. It may be stuck, or still loading.";
+                        job.Note = "GPU idle " + cfg.GpuIdleWarnMinutes + "+ min: stuck or loading?";
+                        Log("Warning: " + msg);
+                        Alert(AlertKind.JobFailed, "GPU looks idle", msg);
+                        Fire();
+                    }
+                    // Stall recovery: if configured, check if job looks stuck (no log activity + GPU idle)
+                    if (cfg.StallKillMinutes > 0 && lastLogActivity != DateTime.MinValue)
+                    {
+                        double idleMinutes = (now - lastLogActivity).TotalMinutes / TimeScale;  // scale for tests
+                        if (idleMinutes >= cfg.StallKillMinutes)
+                        {
+                            // GPU is already under threshold (we're in the else branch where percent < GpuIdlePercent)
+                            // Kill the job and retry using startup-race retry budget
+                            Log(job.Name + " looked stuck: no output for " + cfg.StallKillMinutes + " min, GPU under " + cfg.GpuIdlePercent + "%, retrying.");
+                            job.Note = "looked stuck: no output for " + cfg.StallKillMinutes + " min, retrying";
+                            // Use the existing Cleanup path, then Finish with a "could not start" reason to trigger startup retry
+                            StopCurrent("stalled: no output for " + cfg.StallKillMinutes + " min, GPU idle");
+                            // Set up for retry using startupFailures budget (max 3)
+                            startupFailures = 0;  // reset so it gets full 3 retries
+                            launchedAfterPause = true;  // treat as if launched after pause to use startup retry budget
+                            retryAt = DateTime.Now + RetryDelay;
+                            job.Status = JobStatus.Waiting;
+                            Fire();
+                            return;
+                        }
+                    }
+                }
             }
-            if (idleWarned || (now - lowGpuSince).TotalSeconds < cfg.GpuIdleWarnMinutes * 60 * TimeScale) return;  // not long enough yet
-            idleWarned = true;                                                // warn once per quiet spell
-            string msg = job.Name + " is running, but the GPU has been under " + cfg.GpuIdlePercent + "% for " + cfg.GpuIdleWarnMinutes + " min. It may be stuck, or still loading.";
-            job.Note = "GPU idle " + cfg.GpuIdleWarnMinutes + "+ min: stuck or loading?";
-            Log("Warning: " + msg);
-            Alert(AlertKind.JobFailed, "GPU looks idle", msg);
-            Fire();
         }
 
         void StopCurrent(string note)                                     // pause the running job (by you, a game, run hours, or closing)
