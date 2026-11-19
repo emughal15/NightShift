@@ -4,31 +4,54 @@ using System.Diagnostics;           // opening folders
 using System.Drawing;               // colours, fonts, sizes
 using System.IO;                    // files
 using System.Linq;                  // Any()
+using System.Runtime.InteropServices; // P/Invoke for SetWindowTheme
 using System.Windows.Forms;         // windows and controls
 
 namespace NightShift
 {
+    // Custom colour table for ContextMenuStrip theming
+    sealed class MenuColorTable : ProfessionalColorTable
+    {
+        readonly DesktopStyle.Palette p;
+        public MenuColorTable(DesktopStyle.Palette palette) { p = palette; }
+        public override Color MenuItemSelected => p.Selected;
+        public override Color MenuItemSelectedGradientBegin => p.Selected;
+        public override Color MenuItemSelectedGradientEnd => p.Selected;
+        public override Color MenuItemBorder => p.Line;
+        public override Color MenuBorder => p.Line;
+        public override Color ToolStripDropDownBackground => p.Surface;
+        public override Color ImageMarginGradientBegin => p.Rail;
+        public override Color ImageMarginGradientMiddle => p.Rail;
+        public override Color ImageMarginGradientEnd => p.Rail;
+        public override Color MenuItemPressedGradientBegin => p.PrimaryFill;
+        public override Color MenuItemPressedGradientMiddle => p.PrimaryFill;
+        public override Color MenuItemPressedGradientEnd => p.PrimaryFill;
+        public override Color SeparatorDark => p.Line;
+        public override Color SeparatorLight => p.Line;
+    }
+
     public class MainForm : Form
     {
         Config cfg;                                                   // settings and jobs
         Runner runner;                                                // the queue engine
         float k = 1;                                                  // screen scale (1 = 100%, 1.5 = 150%)
-        readonly ListView list = new ListView();                      // the job list
+        readonly ThemedListView list = new ThemedListView();          // the job list
         readonly DesktopButton startBtn = new DesktopButton(), pauseBtn = new DesktopButton(), resumeBtn = new DesktopButton();
         readonly DesktopButton addBtn = new DesktopButton { Style = ButtonStyle.Primary }, editBtn = new DesktopButton(), removeBtn = new DesktopButton();
         readonly DesktopButton upBtn = new DesktopButton(), downBtn = new DesktopButton(), resetBtn = new DesktopButton();
         readonly DesktopButton queueNav = new DesktopButton(), settingsNav = new DesktopButton();
-        readonly Panel queuePage = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
+        readonly Panel queuePage = new Panel { Dock = DockStyle.Fill };
         readonly Label pageTitle = new Label();
         readonly Label emptyQueue = new Label();
         readonly ToolTip buttonTips = new ToolTip();
         SettingsPage settingsPage;
         readonly Label progressText = new Label();                   // "short14: 10/19, 1:02:11 elapsed..."
-        readonly ProgressBar bar = new ProgressBar();                 // the bar
+        readonly DesktopProgress bar = new DesktopProgress();         // the bar (drawn by us so it follows the theme)
         readonly TextBox jobLog = new TextBox(), events = new TextBox();  // the two log views
         readonly SplitContainer split = new SplitContainer();         // list on top, logs below
         readonly ToolStripStatusLabel status = new ToolStripStatusLabel();  // the line at the bottom
         readonly ToolStripStatusLabel awakeLabel = new ToolStripStatusLabel();  // "PC kept awake"
+        readonly ToolStripStatusLabel reportLabel = new ToolStripStatusLabel();  // "Last report" link
         readonly Timer timer = new Timer();                           // ticks once a second
         LogTail viewTail;                                             // follows the log being shown
         Job viewJob;                                                  // the job whose log is shown
@@ -53,8 +76,9 @@ namespace NightShift
             this.startedByWindows = startedByWindows;
             Text = "NightShift";                                      // window title
             Font = new Font("Segoe UI", 10f);
-            BackColor = Color.White;
-            ForeColor = DesktopStyle.Ink;
+            var p = DesktopStyle.Current;
+            BackColor = p.Surface;
+            ForeColor = p.Ink;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }  // the moon icon from the exe
             using (var g = CreateGraphics()) k = g.DpiX / 96f;        // how much the screen is scaled
             StartPosition = FormStartPosition.CenterScreen;           // open in the middle
@@ -66,12 +90,19 @@ namespace NightShift
             timer.Interval = 1000;                                    // once a second...
             timer.Tick += (s, e) => OnTimer();                        // ...run OnTimer
             timer.Start();
-            Shown += (s, e) => { PlaceSplitter(); RefreshAll(); };
+            Shown += (s, e) => { PlaceSplitter(); RefreshAll(); ApplyTheme(); };
             Resize += (s, e) => { if (!splitterPlaced) PlaceSplitter(); };  // started minimized: place it the first time the window opens up
+
+            // Subscribe to theme changes
+            DesktopStyle.ThemeChanged += OnThemeChanged;
 
             alertIcon.Icon = Icon ?? SystemIcons.Information;         // the pop-up shows NightShift's icon
             alertIcon.Text = "NightShift";
-            alertIcon.BalloonTipClicked += (s, e) => ShowFromAlert(); // clicking the pop-up brings the window back
+            alertIcon.BalloonTipClicked += (s, e) =>                  // clicking the pop-up brings the window back
+            {
+                ShowFromAlert();
+                if (popupReport != null) OpenReport(popupReport);      // a morning report pop-up opens the report
+            };
             alertIconTimer.Tick += (s, e) => { alertIcon.Visible = false; alertIconTimer.Stop(); };  // tidy the icon away again
 
             var gpuThread = new System.Threading.Thread(() =>         // reads the GPU every 2 s without slowing the window down
@@ -107,15 +138,16 @@ namespace NightShift
 
         void BuildLayout()
         {
-            var shell = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
+            var p = DesktopStyle.Current;
+            var shell = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty, BackColor = p.Surface };
             shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(178)));
             shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 1));
             shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             shell.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             shell.Controls.Add(BuildSidebar(), 0, 0);
-            shell.Controls.Add(new Panel { BackColor = DesktopStyle.Line, Dock = DockStyle.Fill, Margin = Padding.Empty }, 1, 0);
+            shell.Controls.Add(new Panel { BackColor = p.Line, Dock = DockStyle.Fill, Margin = Padding.Empty }, 1, 0);
 
-            var main = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
+            var main = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty, BackColor = p.Surface };
             main.RowStyles.Add(new RowStyle(SizeType.Absolute, S(66)));
             main.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             pageTitle.Text = "Queue";
@@ -124,6 +156,7 @@ namespace NightShift
             pageTitle.Padding = new Padding(S(30), 0, 0, 0);
             pageTitle.Margin = Padding.Empty;
             pageTitle.Font = new Font("Segoe UI Semibold", 13f);
+            pageTitle.ForeColor = p.Ink;
             main.Controls.Add(pageTitle, 0, 0);
 
             BuildQueuePage();
@@ -145,7 +178,7 @@ namespace NightShift
             settingsPage.TestAlertRequested += (s, e) => TestAlerts();
             settingsPage.CancelRequested += (s, e) => ShowQueue();
 
-            var pages = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var pages = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = p.Surface };
             pages.Controls.Add(settingsPage);
             pages.Controls.Add(queuePage);
             main.Controls.Add(pages, 0, 1);
@@ -155,16 +188,18 @@ namespace NightShift
 
         Control BuildSidebar()
         {
-            var sidebar = new Panel { BackColor = DesktopStyle.Rail, Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(S(11)) };
+            var p = DesktopStyle.Current;
+            var sidebar = new Panel { BackColor = p.Rail, Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(S(11)) };
             var nav = new FlowLayoutPanel
             {
-                BackColor = DesktopStyle.Rail, Dock = DockStyle.Top, AutoSize = true,
+                BackColor = p.Rail, Dock = DockStyle.Top, AutoSize = true,
                 FlowDirection = FlowDirection.TopDown, WrapContents = false
             };
             var brand = new Label
             {
                 Text = "NightShift", Font = new Font("Segoe UI Semibold", 14f), TextAlign = ContentAlignment.MiddleLeft,
-                Padding = new Padding(S(12), 0, 0, 0), Size = new Size(S(154), S(45)), Margin = new Padding(0, 0, 0, S(9))
+                Padding = new Padding(S(12), 0, 0, 0), Size = new Size(S(154), S(45)), Margin = new Padding(0, 0, 0, S(9)),
+                ForeColor = p.Ink
             };
             nav.Controls.Add(brand);
             ConfigureNav(queueNav, "Queue", "\uE8FD", (s, e) => ShowQueue());
@@ -226,6 +261,14 @@ namespace NightShift
                 list.Columns[5].Width = S(165) + extra - extra / 2;
             };
             list.DoubleClick += (s, e) => EditJob();
+            list.HandleCreated += (s, e) => ApplyListViewTheme();  // theme headers and scrollbars when handle is ready
+            typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                ?.SetValue(list, true);                             // no flicker while rows update every second
+            list.OwnerDraw = true;                                  // rows and headers drawn with the current palette
+            list.DrawColumnHeader += DrawListHeader;
+            list.DrawItem += (s, e) => { };                         // each cell is drawn in DrawSubItem
+            list.DrawSubItem += DrawListCell;
+            list.MouseMove += (s, e) => { var it = list.GetItemAt(e.X, e.Y); if (it != null) list.Invalidate(it.Bounds); };  // owner-draw hover fix
             var pauseAfterItem = new ToolStripMenuItem("Pause the queue after this one");  // the one-time stop
             pauseAfterItem.Click += (s, e) => TogglePauseAfter();
             jobMenu.Items.Add(pauseAfterItem);
@@ -262,14 +305,16 @@ namespace NightShift
             list.ContextMenuStrip = jobMenu;
             list.SelectedIndexChanged += (s, e) => { if (Selected != null) ShowLogFor(Selected); RefreshButtons(); };
 
+            var p = DesktopStyle.Current;
+
             emptyQueue.Dock = DockStyle.Fill;
             emptyQueue.Text = "Your queue is empty\r\n\r\nSelect Add job to schedule a script or program.";
             emptyQueue.TextAlign = ContentAlignment.MiddleCenter;
-            emptyQueue.ForeColor = DesktopStyle.Muted;
-            emptyQueue.BackColor = DesktopStyle.Rail;
+            emptyQueue.ForeColor = p.Muted;
+            emptyQueue.BackColor = p.Rail;
 
             progressText.AutoSize = true;
-            progressText.ForeColor = DesktopStyle.Muted;
+            progressText.ForeColor = p.Muted;
             progressText.Padding = new Padding(0, S(8), 0, S(5));
             bar.Dock = DockStyle.Fill;
             bar.Maximum = 1000;
@@ -284,14 +329,14 @@ namespace NightShift
                 box.ScrollBars = ScrollBars.Both;
                 box.Dock = DockStyle.Fill;
                 box.Font = mono;
-                box.BackColor = DesktopStyle.Rail;
-                box.ForeColor = DesktopStyle.Ink;
+                box.BackColor = p.TextBoxBack;
+                box.ForeColor = p.TextBoxFore;
                 box.BorderStyle = BorderStyle.None;
             }
             jobLog.AccessibleName = "Job log";
             events.AccessibleName = "NightShift events";
 
-            var logArea = new Panel { Dock = DockStyle.Fill, BackColor = DesktopStyle.Rail, Padding = new Padding(S(10)) };
+            var logArea = new Panel { Dock = DockStyle.Fill, BackColor = p.Rail, Padding = new Padding(S(10)) };
             logArea.Controls.Add(events);
             logArea.Controls.Add(jobLog);
             var logButtons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(0, S(5), 0, S(4)) };
@@ -312,12 +357,12 @@ namespace NightShift
             SelectLog(true);
 
             gpuText.AutoSize = true;                                        // the GPU line
-            gpuText.ForeColor = DesktopStyle.Muted;
+            gpuText.ForeColor = p.Muted;
             gpuText.Padding = new Padding(0, S(8), 0, 0);
             gpuText.Text = "GPU: reading...";
             gpuText.AccessibleName = "Graphics card";
 
-            var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Margin = Padding.Empty };
+            var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Margin = Padding.Empty, BackColor = p.Surface };
             bottom.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             bottom.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, S(13)));
@@ -332,18 +377,28 @@ namespace NightShift
             split.Dock = DockStyle.Fill;
             split.Orientation = Orientation.Horizontal;
             split.SplitterWidth = S(5);
-            split.BackColor = DesktopStyle.Rail;
-            split.Panel1.BackColor = Color.White;
-            split.Panel2.BackColor = Color.White;
+            split.BackColor = p.Rail;
+            split.Panel1.BackColor = p.Surface;
+            split.Panel2.BackColor = p.Surface;
+            split.Panel2.BackColor = p.Surface;
             split.Panel1.Controls.Add(list);
             split.Panel1.Controls.Add(emptyQueue);
             split.Panel2.Controls.Add(bottom);
 
-            var strip = new StatusStrip { BackColor = Color.White, ForeColor = DesktopStyle.Muted, SizingGrip = false };
+            var strip = new StatusStrip { BackColor = p.StatusStripBack, ForeColor = p.StatusStripFore, SizingGrip = false };
             status.Spring = true;
             status.TextAlign = ContentAlignment.MiddleLeft;
             strip.Items.Add(status);
             strip.Items.Add(awakeLabel);
+            reportLabel.Spring = false;
+            reportLabel.TextAlign = ContentAlignment.MiddleRight;
+            reportLabel.LinkBehavior = LinkBehavior.HoverUnderline;
+            reportLabel.LinkColor = p.PrimaryFill;
+            reportLabel.VisitedLinkColor = p.PrimaryFill;
+            reportLabel.ActiveLinkColor = p.PrimaryFill;
+            reportLabel.Click += (s, e) => ShowMorningReport();
+            reportLabel.Text = "Last report: never";
+            strip.Items.Add(reportLabel);
 
             queuePage.Controls.Add(split);
             queuePage.Controls.Add(buttons);
@@ -364,6 +419,7 @@ namespace NightShift
 
         void ShowQueue()
         {
+            ApplyConfiguredTheme();                                    // undo an unsaved theme preview from Settings
             settingsPage.Visible = false;
             queuePage.Visible = true;
             queueNav.Selected = true;
@@ -392,10 +448,16 @@ namespace NightShift
                     "\n\nFix the file (or delete it to start fresh) and open NightShift again.", "NightShift", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 Environment.Exit(1);                                   // can't go on without settings
             }
+            ApplyConfiguredTheme();                                     // apply theme from config (System/Light/Dark)
             runner = new Runner(cfg);                                  // the engine
             runner.Logged += AddEvent;                                 // its messages go to the events tab
             runner.Changed += () => { Save(); RefreshAll(); };         // any change: save the file and redraw
-            runner.Alerted += (kind, title, msg) => SendAlert(cfg, title, msg);  // alerts: pop-up, Discord, ntfy
+            runner.Alerted += (kind, title, msg) =>                    // alerts: pop-up, Discord, ntfy
+            {
+                popupReport = kind == AlertKind.MorningReport ? lastReportPath : null;  // what clicking this pop-up opens
+                SendAlert(cfg, title, msg);
+            };
+            runner.MorningReportReady += (shortText, html) => ShowMorningReportInWindow(shortText, html);  // morning report
             eventsPath = Path.Combine(cfg.LogsFolder, "nightshift-events.log");
             AddEvent("Settings file: " + cfg.FilePath);
 
@@ -427,10 +489,11 @@ namespace NightShift
             if (g != null)
             {
                 runner.ReportGpu(g.Percent, DateTime.Now);             // lets the engine warn about an idle GPU
+                runner.ReportTemp(g.TempC, DateTime.Now);              // and pause while the GPU is too hot (thermal guard)
                 string words = GpuWords(g);
                 if (gpuText.Text != words) gpuText.Text = words;
             }
-            runner.Tick();                                             // let the engine work
+            runner.Tick();                                             // let the engine work (includes morning report check)
             if (runner.JobRunning && (DateTime.Now - lastSave).TotalSeconds >= 60) Save();  // save the elapsed time every minute
             UpdateLogView();                                           // new log lines
             RefreshAll();                                              // redraw
@@ -444,21 +507,65 @@ namespace NightShift
             list.SelectedIndices.Clear();
             list.Items[i].Selected = true;
             list.Items[i].Focused = true;
-            list.EnsureVisible(i);
+            // Only call EnsureVisible if not in BeginUpdate to avoid layout issues
+            if (!_refreshAllInProgress)
+            {
+                list.EnsureVisible(i);
+            }
+            else
+            {
+                _revealRow = i;  // remember to scroll after BeginUpdate ends
+            }
         }
+
+        // Guard to prevent re-entrant RefreshAll calls
+        bool _refreshAllInProgress = false;
+        int _revealRow = -1;                    // row to scroll into view after BeginUpdate ends
 
         void RefreshAll()
         {
             if (cfg == null) return;
-            emptyQueue.Visible = cfg.Jobs.Count == 0;
-            list.Visible = cfg.Jobs.Count > 0;
-            if (list.Items.Count != cfg.Jobs.Count)                    // jobs added or removed: rebuild the rows
+
+            // Ensure we're on the UI thread - if not, marshal and return
+            if (InvokeRequired)
             {
-                list.BeginUpdate();
-                list.Items.Clear();
-                foreach (var j in cfg.Jobs) list.Items.Add(new ListViewItem(new[] { "", "", "", "", "", "" }));
-                list.EndUpdate();
+                BeginInvoke(new Action(RefreshAll));
+                return;
             }
+
+            // Self-heal: if items exist but none visible (TopItem == null), force re-layout
+            if (list.Items.Count > 0 && list.TopItem == null && list.IsHandleCreated)
+            {
+                list.Refresh();  // Force native control to re-layout
+            }
+
+            // Guard against re-entrancy
+            if (_refreshAllInProgress)
+            {
+                return;
+            }
+            _refreshAllInProgress = true;
+
+            try
+            {
+                emptyQueue.Visible = cfg.Jobs.Count == 0;
+                list.Visible = cfg.Jobs.Count > 0;
+                if (list.Items.Count != cfg.Jobs.Count)                    // jobs added or removed: rebuild the rows
+                {
+                    list.BeginUpdate();
+                    try
+                    {
+                        list.Items.Clear();
+                        foreach (var j in cfg.Jobs) list.Items.Add(new ListViewItem(new[] { "", "", "", "", "", "" }));
+                    }
+                    finally
+                    {
+                        list.EndUpdate();
+                    }
+                    // Invalidate the entire ListView area to clear any stray tooltip fragments or stale paint
+                    if (list.IsHandleCreated) list.Invalidate(true);
+                }
+
             bool running = runner.State == QueueState.Running;         // finish times only make sense while running
             DateTime? cursor = DateTime.Now;                           // when the jobs so far are expected to end
             for (int i = 0; i < cfg.Jobs.Count; i++)
@@ -486,8 +593,9 @@ namespace NightShift
                 SetText(item, 3, j.ElapsedSeconds > 0 ? Clock(j.ElapsedSeconds) : "");
                 SetText(item, 4, eta);
                 SetText(item, 5, j.Note);
-                Color c = j.Status == JobStatus.Running ? Color.RoyalBlue : j.Status == JobStatus.Failed ? Color.Firebrick :
-                          j.Status == JobStatus.Paused ? Color.DarkOrange : j.Status == JobStatus.Done ? Color.SeaGreen : SystemColors.WindowText;
+                var p = DesktopStyle.Current;
+                Color c = j.Status == JobStatus.Running ? p.StatusRunning : j.Status == JobStatus.Failed ? p.StatusFailed :
+                          j.Status == JobStatus.Paused ? p.StatusPaused : j.Status == JobStatus.Done ? p.StatusDone : p.Ink;
                 if (item.ForeColor != c) item.ForeColor = c;           // colour by status
             }
 
@@ -520,6 +628,9 @@ namespace NightShift
                         progressText.Text = "Outside run hours: starts again at " + When(cfg.NextRunStart(DateTime.Now)) + ". Jobs left: " + left + "."; break;
                     case QueueState.Resting:
                         progressText.Text = "GPU break until " + When(runner.RestUntil) + ". Jobs left: " + left + "."; break;
+                    case QueueState.CoolingDown:
+                        progressText.Text = "Cooling down: " + (runner.LastTempC.HasValue ? runner.LastTempC.Value.ToString("0") + " °C" : "temperature n/a") +
+                            ", resumes at " + cfg.ThermalResumeC + " °C. Jobs left: " + left + "."; break;
                     case QueueState.Running:
                         progressText.Text = runner.ChecksRunning > 0 && left == 0 ? "Waiting for the output check to finish..." : "Starting the next job..."; break;
                     default:
@@ -530,11 +641,23 @@ namespace NightShift
             string state = runner.State == QueueState.WaitingForGame ? "waiting for game"
                          : runner.State == QueueState.WaitingForHours ? "outside run hours"
                          : runner.State == QueueState.Resting ? "GPU break"
+                         : runner.State == QueueState.CoolingDown ? "cooling down"
                          : runner.State.ToString().ToLowerInvariant();
             string title = "NightShift - " + state;
             if (Text != title) Text = title;
             RefreshButtons();
         }
+        finally
+        {
+            _refreshAllInProgress = false;
+        }
+        // Scroll to the running job after BeginUpdate/EndUpdate is fully complete
+        if (_revealRow >= 0 && list.IsHandleCreated)
+        {
+            list.EnsureVisible(_revealRow);
+            _revealRow = -1;
+        }
+    }
 
         void RefreshButtons()
         {
@@ -553,6 +676,200 @@ namespace NightShift
             string awake = KeepAwake.IsOn ? "PC kept awake" : "";      // show when we're keeping the PC awake
             if (awakeLabel.Text != awake) awakeLabel.Text = awake;
         }
+
+        void OnThemeChanged()                                           // theme changed: re-apply colours to all controls
+        {
+            if (InvokeRequired) { BeginInvoke(new Action(OnThemeChanged)); return; }
+            ApplyTheme();
+        }
+
+        void ApplyTheme()                                               // walk the control tree and apply current palette
+        {
+            var p = DesktopStyle.Current;
+            BackColor = p.Surface;
+            ForeColor = p.Ink;
+            queuePage.BackColor = p.Surface;
+            pageTitle.ForeColor = p.Ink;
+            if (pageTitle.Parent != null) pageTitle.Parent.BackColor = p.Surface;                  // the title strip
+            if (pageTitle.Parent?.Parent != null) pageTitle.Parent.Parent.BackColor = p.Surface;    // the window shell
+            if (queuePage.Parent != null) queuePage.Parent.BackColor = p.Surface;                  // the page holder
+            reportLabel.LinkColor = reportLabel.VisitedLinkColor = reportLabel.ActiveLinkColor = p.PrimaryFill;
+            bar.Invalidate();
+
+            // Sidebar
+            if (Controls.Count > 0 && Controls[0] is TableLayoutPanel shell)
+            {
+                if (shell.Controls.Count > 0 && shell.Controls[0] is Panel sidebar)
+                {
+                    sidebar.BackColor = p.Rail;
+                    foreach (Control c in sidebar.Controls)
+                    {
+                        if (c is FlowLayoutPanel nav)
+                        {
+                            nav.BackColor = p.Rail;
+                            foreach (Control nc in nav.Controls)
+                            {
+                                if (nc is Label lbl) lbl.ForeColor = p.Ink;
+                            }
+                        }
+                    }
+                }
+                // Vertical divider
+                if (shell.Controls.Count > 1 && shell.Controls[1] is Panel divider)
+                    divider.BackColor = p.Line;
+            }
+
+            // Split container
+            split.BackColor = p.Rail;
+            split.Panel1.BackColor = p.Surface;
+            split.Panel2.BackColor = p.Surface;
+
+            // ListView
+            list.BackColor = p.Surface;
+            list.ForeColor = p.Ink;
+
+            // Empty queue label
+            emptyQueue.ForeColor = p.Muted;
+            emptyQueue.BackColor = p.Rail;
+
+            // Progress text
+            progressText.ForeColor = p.Muted;
+            gpuText.ForeColor = p.Muted;
+
+            // Log area
+            foreach (var box in new[] { jobLog, events })
+            {
+                box.BackColor = p.TextBoxBack;
+                box.ForeColor = p.TextBoxFore;
+            }
+
+            // Log area panel
+            foreach (Control c in split.Panel2.Controls)
+            {
+                if (c is TableLayoutPanel bottom)
+                {
+                    bottom.BackColor = p.Surface;
+                    foreach (Control bc in bottom.Controls)
+                    {
+                        if (bc is Panel logArea) logArea.BackColor = p.Rail;
+                        if (bc is FlowLayoutPanel logBtns)
+                        {
+                            foreach (Control lc in logBtns.Controls)
+                                if (lc is DesktopButton db) db.Invalidate();
+                        }
+                    }
+                }
+            }
+
+            // Status strip
+            if (queuePage.Controls.Count > 0)
+            {
+                foreach (Control c in queuePage.Controls)
+                    if (c is StatusStrip strip)
+                    {
+                        strip.BackColor = p.StatusStripBack;
+                        strip.ForeColor = p.StatusStripFore;
+                    }
+            }
+
+            // Context menu (jobMenu)
+            jobMenu.BackColor = p.Surface;
+            jobMenu.ForeColor = p.Ink;
+            jobMenu.Renderer = new ToolStripProfessionalRenderer(new MenuColorTable(p));
+
+            // Native scrollbars and header, then list item colours (status colours)
+            ApplyListViewTheme();
+            RefreshAll();
+            list.Invalidate();
+
+            // Dark title bar
+            if (IsHandleCreated)
+                DarkTitleBar.Set(Handle, DesktopStyle.CurrentMode == ThemeMode.Dark);
+        }
+
+        void DrawListHeader(object sender, DrawListViewColumnHeaderEventArgs e)  // a column header in the current palette
+        {
+            var p = DesktopStyle.Current;
+            using (var back = new SolidBrush(p.ListViewHeaderBack)) e.Graphics.FillRectangle(back, e.Bounds);
+            using (var line = new Pen(p.Line))
+            {
+                e.Graphics.DrawLine(line, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                if (e.ColumnIndex < list.Columns.Count - 1)
+                    e.Graphics.DrawLine(line, e.Bounds.Right - 1, e.Bounds.Top + S(6), e.Bounds.Right - 1, e.Bounds.Bottom - S(6));
+            }
+            var text = Rectangle.Inflate(e.Bounds, -S(6), 0);
+            TextRenderer.DrawText(e.Graphics, e.Header.Text, list.Font, text, p.Muted,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+
+        void DrawListCell(object sender, DrawListViewSubItemEventArgs e)  // one cell: palette background, status-coloured text
+        {
+            var p = DesktopStyle.Current;
+            var bounds = e.Bounds;
+            if (e.ColumnIndex == 0) bounds.Width = list.Columns[0].Width;   // the first cell's bounds cover the whole row
+            using (var back = new SolidBrush(e.Item.Selected ? p.Selected : p.Surface)) e.Graphics.FillRectangle(back, bounds);
+            var text = Rectangle.Inflate(bounds, -S(6), 0);
+            TextRenderer.DrawText(e.Graphics, e.SubItem.Text, list.Font, text, e.Item.ForeColor,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+        }
+
+        const int LVM_GETHEADER = 0x101F;
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        void ApplyListViewTheme()                                      // dark or light scrollbars and header area for the native parts
+        {
+            bool dark = DesktopStyle.CurrentMode == ThemeMode.Dark;
+            if (list.IsHandleCreated)
+            {
+                SetWindowTheme(list.Handle, dark ? "DarkMode_Explorer" : "Explorer", null);  // dark scrollbars (ThemedListView clears the column lines it draws)
+                IntPtr header = SendMessage(list.Handle, LVM_GETHEADER, IntPtr.Zero, IntPtr.Zero);
+                if (header != IntPtr.Zero) SetWindowTheme(header, dark ? "DarkMode_ItemsView" : "ItemsView", null);  // the empty part right of the last column
+                list.Invalidate(true);
+            }
+            foreach (var box in new[] { jobLog, events })
+                if (box.IsHandleCreated) SetWindowTheme(box.Handle, dark ? "DarkMode_Explorer" : "Explorer", null);
+        }
+
+        // Read system theme from Windows registry (HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme)
+        static bool IsSystemLightTheme() { return DesktopStyle.IsSystemLight(); }
+
+        // Get effective theme mode based on config (System/Light/Dark)
+        ThemeMode GetEffectiveThemeMode()
+        {
+            if (cfg.Theme != ThemeMode.System)
+                return cfg.Theme;
+            return IsSystemLightTheme() ? ThemeMode.Light : ThemeMode.Dark;
+        }
+
+        // Apply theme on startup and when config changes
+        void ApplyConfiguredTheme()
+        {
+            var mode = GetEffectiveThemeMode();
+            DesktopStyle.SetTheme(mode);
+            // ApplyListViewTheme is called from ApplyTheme which is triggered by ThemeChanged event
+        }
+
+        // Handle system theme change messages (WM_SETTINGCHANGE / WM_THEMECHANGED)
+        const int WM_SETTINGCHANGE = 0x001A;
+        const int WM_THEMECHANGED = 0x031A;
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if ((m.Msg == WM_SETTINGCHANGE || m.Msg == WM_THEMECHANGED) && cfg?.Theme == ThemeMode.System)
+            {
+                // System theme may have changed; re-evaluate
+                var newMode = IsSystemLightTheme() ? ThemeMode.Light : ThemeMode.Dark;
+                if (newMode != DesktopStyle.CurrentMode)
+                {
+                    DesktopStyle.SetTheme(newMode);
+                }
+            }
+        }
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
 
         static void SetText(ListViewItem item, int col, string text)  // change a cell only if it differs (no flicker)
         {
@@ -776,9 +1093,55 @@ namespace NightShift
             try { Process.Start("explorer.exe", "\"" + cfg.Folder + "\""); } catch (Exception ex) { AddEvent("Could not open the folder: " + ex.Message); }
         }
 
+        string lastReportPath;                                         // the newest morning report file
+        string popupReport;                                            // the report the current pop-up opens (null = none)
+
+        /// The "Last report" link: opens the newest saved report (it never rebuilds one).
+        void ShowMorningReport()
+        {
+            string path = lastReportPath;
+            if (path == null || !File.Exists(path))                    // e.g. after a restart: find the newest on disk
+            {
+                try
+                {
+                    path = new DirectoryInfo(cfg.LogsFolder).GetFiles("*report-*.html")
+                        .OrderByDescending(f => f.LastWriteTime).Select(f => f.FullName).FirstOrDefault();
+                }
+                catch { path = null; }
+            }
+            if (path == null) { MessageBox.Show(this, "No morning report has been made yet.", "NightShift"); return; }
+            OpenReport(path);
+        }
+
+        void OpenReport(string path)
+        {
+            try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
+            catch (Exception ex) { AddEvent("Could not open the report: " + ex.Message); }
+        }
+
+        /// The runner made a morning report: save it (the alert that follows carries the pop-up). It isn't opened by itself.
+        void ShowMorningReportInWindow(string shortText, string html)
+        {
+            try
+            {
+                Directory.CreateDirectory(cfg.LogsFolder);
+                string path = Path.Combine(cfg.LogsFolder, "report-" + DateTime.Now.ToString("yyyy-MM-dd-HHmm") + ".html");  // one file per report
+                File.WriteAllText(path, html);
+                lastReportPath = path;
+                AddEvent("Morning report saved: " + path);
+                reportLabel.Text = "Last report: " + DateTime.Now.ToString("ddd HH:mm");
+            }
+            catch (Exception ex) { AddEvent("Could not save the morning report: " + ex.Message); }
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (runner != null && runner.JobRunning && e.CloseReason == CloseReason.UserClosing)  // a job is running: ask first
+            // During a crash-induced shutdown, suppress the "job running" prompt and proceed directly
+            if (Program._crashShutdown)
+            {
+                // fall through to normal shutdown
+            }
+            else if (runner != null && runner.JobRunning && e.CloseReason == CloseReason.UserClosing)  // a job is running: ask first
             {
                 var answer = MessageBox.Show(this, "A job is running. Closing NightShift stops it (it starts again next time you press Start).\n\nClose anyway?",
                     "NightShift", MessageBoxButtons.YesNo, MessageBoxIcon.Question);

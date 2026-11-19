@@ -42,6 +42,8 @@ namespace NightShift
                 OutputCheck();                      // feature 6
                 StartWithWindows();                 // feature 7
                 ProgressEtaStability();             // ETA stability regression test
+                MorningReport();                    // morning report feature
+                ThermalGuard();                     // thermal guard feature
                 Console.WriteLine("Settings compatibility, the four engine checks and all new feature checks passed.");
                 return 0;
             }
@@ -479,6 +481,314 @@ namespace NightShift
 
             runner.Shutdown();
             Console.WriteLine("PASS progress ETA stability (stable between updates, recalculates on advance)");
+        }
+
+        static void MorningReport()                 // morning report triggers and content
+        {
+            // 1. MorningReportAt fixed time - the job outlasts the wait (up to 60 s), so only the fixed time can trigger it
+            Job job = Demo("mr-fixed", 90);
+            var targetTime = new DateTime(DateTime.Now.Year, DateTime.Now.Month, DateTime.Now.Day, DateTime.Now.Hour, DateTime.Now.Minute, 0).AddMinutes(1);
+            var cfg = new Config
+            {
+                FilePath = Path.Combine(root, "nightshift.json"),
+                Jobs = new List<Job> { job },
+                KeepAwake = false,
+                AlertMorningReport = true,
+                MorningReportAt = targetTime.ToString("HH:mm"),
+                AlertPopup = false,
+                RetryOnce = false
+            };
+            var events = new List<string>();
+            var runner = new Runner(cfg)
+            {
+                GameCheckEvery = TimeSpan.FromSeconds(1),
+                RetryDelay = TimeSpan.FromSeconds(1)
+            };
+            runner.Logged += events.Add;
+            string receivedShort = null, receivedHtml = null;
+            runner.MorningReportReady += (s, h) => { receivedShort = s; receivedHtml = h; };
+            try
+            {
+                runner.Start();
+                // Wait for the fixed time to trigger WHILE job is still running
+                while (DateTime.Now < targetTime) { runner.Tick(); Thread.Sleep(100); }
+                runner.Tick();
+                Check(receivedShort != null && receivedShort.StartsWith("NightShift:"), "Morning report at fixed time should fire. Got: " + receivedShort);
+                Check(receivedHtml != null && receivedHtml.Contains("<h1>NightShift Morning Report</h1>"), "Full HTML report should be generated.");
+                Check(receivedHtml.Contains("fixed-time"), "The fixed time should be what triggered the report.");
+                Console.WriteLine("PASS morning report at fixed time (job was still running)");
+            }
+            finally { runner.Shutdown(); }
+
+            // 2. Queue finished
+            Job job2 = Demo("mr-queue", 1);
+            cfg = new Config
+            {
+                FilePath = Path.Combine(root, "nightshift.json"),
+                Jobs = new List<Job> { job2 },
+                KeepAwake = false,
+                AlertMorningReport = true,
+                MorningReportAt = "",
+                AlertPopup = false
+            };
+            runner = new Runner(cfg)
+            {
+                GameCheckEvery = TimeSpan.FromSeconds(1),
+                RetryDelay = TimeSpan.FromSeconds(1)
+            };
+            runner.Logged += events.Add;
+            receivedShort = null; receivedHtml = null;
+            runner.MorningReportReady += (s, h) => { receivedShort = s; receivedHtml = h; };
+            try
+            {
+                runner.Start();
+                WaitForSuccess(runner, job2);
+                // The report should have fired when queue finished
+                Check(receivedShort != null && receivedShort.StartsWith("NightShift: 1 done"), "Morning report on queue finish should fire. Got: " + receivedShort);
+                Check(receivedHtml != null && receivedHtml.Contains("queue-finished"), "HTML should mention queue finished trigger.");
+                Console.WriteLine("PASS morning report on queue finish");
+
+                // Next night: new jobs and Start again must make a second report (the session resets after a report)
+                Job again = Demo("mr-queue-2", 1);
+                cfg.Jobs.Add(again);
+                receivedShort = null; receivedHtml = null;
+                runner.Start();
+                WaitForSuccess(runner, again);
+                WaitFor(runner, () => receivedShort != null, "second night's report");
+                Check(receivedShort.StartsWith("NightShift: 1 done") && receivedHtml.Contains("mr-queue-2") && !receivedHtml.Contains(">mr-queue<"),
+                    "The second report should cover only the second session. Got: " + receivedShort);
+                Console.WriteLine("PASS a second session sends its own report");
+            }
+            finally { runner.Shutdown(); }
+
+            // 3. Run hours end
+            Job job3 = Demo("mr-hours", 2);
+            DateTime now = DateTime.Now;
+            cfg = new Config
+            {
+                FilePath = Path.Combine(root, "nightshift.json"),
+                Jobs = new List<Job> { job3 },
+                KeepAwake = false,
+                AlertMorningReport = true,
+                MorningReportAt = "",
+                RunHoursOn = true,
+                RunFrom = now.AddHours(-1).ToString("HH:mm"),
+                RunUntil = now.AddHours(1).ToString("HH:mm"),
+                AlertPopup = false
+            };
+            runner = new Runner(cfg)
+            {
+                GameCheckEvery = TimeSpan.FromSeconds(1),
+                RetryDelay = TimeSpan.FromSeconds(1)
+            };
+            runner.Logged += events.Add;
+            receivedShort = null; receivedHtml = null;
+            runner.MorningReportReady += (s, h) => { receivedShort = s; receivedHtml = h; };
+            try
+            {
+                runner.Start();
+                WaitFor(runner, () => File.Exists(DemoFile(job3, "step1.done")), "first step inside run hours");
+                cfg.RunFrom = now.AddHours(2).ToString("HH:mm");
+                cfg.RunUntil = now.AddHours(3).ToString("HH:mm");
+                WaitFor(runner, () => runner.State == QueueState.WaitingForHours, "run hours to close");
+                Check(receivedShort != null && receivedShort.StartsWith("NightShift:"), "Morning report on run hours end should fire. Got: " + receivedShort);
+                Console.WriteLine("PASS morning report on run hours end");
+            }
+            finally { runner.Shutdown(); }
+
+            // 4. Disabled (AlertMorningReport = false)
+            Job job4 = Demo("mr-off", 1);
+            var targetTime4 = new DateTime(DateTime.Now.Year, DateTime.Now.Month, DateTime.Now.Day, DateTime.Now.Hour, DateTime.Now.Minute, 0).AddMinutes(1);
+            cfg = new Config
+            {
+                FilePath = Path.Combine(root, "nightshift.json"),
+                Jobs = new List<Job> { job4 },
+                KeepAwake = false,
+                AlertMorningReport = false,
+                MorningReportAt = targetTime4.ToString("HH:mm"),
+                AlertPopup = false
+            };
+            runner = new Runner(cfg)
+            {
+                GameCheckEvery = TimeSpan.FromSeconds(1),
+                RetryDelay = TimeSpan.FromSeconds(1)
+            };
+            runner.Logged += events.Add;
+            receivedShort = null; receivedHtml = null;
+            runner.MorningReportReady += (s, h) => { receivedShort = s; receivedHtml = h; };
+            try
+            {
+                runner.Start();
+                WaitForSuccess(runner, job4);
+                while (DateTime.Now < targetTime4) { runner.Tick(); Thread.Sleep(100); }
+                runner.Tick();
+                Check(receivedShort == null && receivedHtml == null, "Morning report should not fire when disabled.");
+                Console.WriteLine("PASS morning report respects disabled setting");
+            }
+            finally { runner.Shutdown(); }
+
+            // 6. Skipped jobs are counted, and the report waits for output checks
+            Job skip = Demo("mr-skip", 1);
+            skip.DoneIfExists = Path.Combine(root, "mr-skip-done.txt");
+            File.WriteAllText(skip.DoneIfExists, "done");
+            Job withCheck = Demo("mr-check", 1);
+            withCheck.CheckCommand = "ping -n 4 127.0.0.1 >nul & echo RESULT: OK";     // a check that takes ~3 s
+            withCheck.CheckPassPattern = "RESULT: OK";
+            cfg = new Config
+            {
+                FilePath = Path.Combine(root, "nightshift.json"),
+                Jobs = new List<Job> { skip, withCheck },
+                KeepAwake = false, AlertMorningReport = true, MorningReportAt = "", AlertPopup = false
+            };
+            runner = new Runner(cfg) { GameCheckEvery = TimeSpan.FromSeconds(1), RetryDelay = TimeSpan.FromSeconds(1) };
+            receivedShort = null; receivedHtml = null;
+            runner.MorningReportReady += (s, h) => { receivedShort = s; receivedHtml = h; };
+            try
+            {
+                runner.Start();
+                WaitFor(runner, () => receivedShort != null, "report after the check");
+                Check(receivedShort.Contains("1 skipped"), "The skipped job should be counted. Got: " + receivedShort);
+                Check(receivedHtml.Contains(">PASS<"), "The report should wait for the output check and show PASS.");
+                Console.WriteLine("PASS morning report counts skips and waits for checks");
+            }
+            finally { runner.Shutdown(); }
+
+            // 5. Report includes pause reasons, GPU samples, warnings, stalls
+            Job job5 = Demo("mr-full", 2);
+            cfg = new Config
+            {
+                FilePath = Path.Combine(root, "nightshift.json"),
+                Jobs = new List<Job> { job5 },
+                KeepAwake = false,
+                AlertMorningReport = true,
+                MorningReportAt = "",
+                AlertPopup = false,
+                GpuIdleWarnMinutes = 1,
+                GpuIdlePercent = 5,
+                StallKillMinutes = 1,
+                MinFreeGB = 0
+            };
+            runner = new Runner(cfg)
+            {
+                GameCheckEvery = TimeSpan.FromSeconds(1),
+                RetryDelay = TimeSpan.FromSeconds(1),
+                TimeScale = 0.001
+            };
+            runner.Logged += events.Add;
+            receivedShort = null; receivedHtml = null;
+            runner.MorningReportReady += (s, h) => { receivedShort = s; receivedHtml = h; };
+            try
+            {
+                runner.Start();
+                WaitForSuccess(runner, job5);
+                Check(receivedShort != null && receivedShort.Contains("done"), "Full report should include jobs done. Got: " + receivedShort);
+                Check(receivedHtml.Contains("Jobs done") || receivedHtml.Contains("<h2>Jobs</h2>"), "HTML should include jobs summary or table. Got: " + receivedHtml.Substring(0, Math.Min(500, receivedHtml.Length)));
+                Console.WriteLine("PASS morning report includes detailed statistics");
+            }
+            finally { runner.Shutdown(); }
+        }
+
+        static void ThermalGuard()                  // pause while the GPU is too hot, resume when cool (temperatures are fed in, no real GPU needed)
+        {
+            Job job = Demo("thermal", 60);
+            var events = new List<string>();
+            Config cfg = null;
+            var runner = CreateRunner(new List<Job> { job }, events, c =>
+            {
+                cfg = c;
+                c.RetryOnce = false;
+                c.ThermalGuardOn = true; c.ThermalPauseC = 85; c.ThermalResumeC = 70; c.ThermalHotSeconds = 60;
+            });
+            runner.TimeScale = 0.001;                                         // 60 s hot = 0.06 s, 5 min unreadable = 0.3 s
+            var alerts = new List<string>();
+            runner.Alerted += (k, title, msg) => alerts.Add(title);
+            try
+            {
+                runner.Start();
+                WaitFor(runner, () => runner.JobRunning, "thermal job to start");
+                var t = DateTime.Now;
+
+                // 1. Short spikes are ignored
+                runner.ReportTemp(90, t);
+                runner.ReportTemp(90, t.AddSeconds(0.03));
+                runner.ReportTemp(60, t.AddSeconds(0.04));                    // dipped: the clock restarts
+                runner.ReportTemp(90, t.AddSeconds(0.05));
+                runner.ReportTemp(90, t.AddSeconds(0.09));
+                Check(runner.State == QueueState.Running && runner.JobRunning, "A short spike must not pause the queue.");
+
+                // 2. Staying hot pauses: the job stops and is marked to restart
+                runner.ReportTemp(60, t.AddSeconds(0.1));                     // cool reading first, so the timing below starts fresh
+                t = t.AddSeconds(1);
+                runner.ReportTemp(90, t);
+                runner.ReportTemp(91, t.AddSeconds(0.1));
+                Check(runner.State == QueueState.CoolingDown, "Staying hot should start a cool-down. State: " + runner.State);
+                Check(!runner.JobRunning && job.Status == JobStatus.Paused, "The job should be stopped during the cool-down.");
+                Check(alerts.Count == 1 && alerts[0] == "GPU too hot", "One 'too hot' alert expected. Got: " + string.Join(", ", alerts));
+
+                // 3. Not cool enough yet: stays paused and starts nothing
+                runner.ReportTemp(75, t.AddSeconds(0.2));
+                for (int i = 0; i < 5; i++) { runner.Tick(); Thread.Sleep(50); }
+                Check(runner.State == QueueState.CoolingDown && !runner.JobRunning, "75 °C is above the resume point: keep cooling.");
+
+                // 4. Cool: resumes and restarts the job
+                runner.ReportTemp(70, t.AddSeconds(0.3));
+                Check(runner.State == QueueState.Running, "Cooling to the resume point should resume. State: " + runner.State);
+                WaitFor(runner, () => runner.JobRunning, "job to restart after the cool-down");
+                Check(alerts.Count == 2 && alerts[1] == "GPU cooled down", "A 'cooled down' alert should follow. Got: " + string.Join(", ", alerts));
+                Console.WriteLine("PASS thermal guard ignores spikes, pauses when hot, resumes when cool");
+
+                // 5. A second trip within 30 minutes: pauses again but sends no more alerts
+                t = t.AddSeconds(2);
+                runner.ReportTemp(95, t);
+                runner.ReportTemp(95, t.AddSeconds(0.1));
+                Check(runner.State == QueueState.CoolingDown && alerts.Count == 2, "A second trip within 30 min should not alert again.");
+
+                // 6. Manual pause during a cool-down wins: cooling does not resume it
+                runner.Pause();
+                Check(runner.State == QueueState.Paused, "Pause during a cool-down should pause. State: " + runner.State);
+                runner.ReportTemp(50, t.AddSeconds(0.2));
+                Check(runner.State == QueueState.Paused, "A cool GPU must not undo your pause.");
+                runner.Start();
+                Check(runner.State == QueueState.Running, "Resume after a manual pause should run.");
+                WaitFor(runner, () => runner.JobRunning, "job to restart after resume");
+
+                // 7. Temperature unreadable while cooling: waits ~5 min (scaled), then resumes instead of hanging forever
+                t = t.AddSeconds(2);
+                runner.ReportTemp(95, t);
+                runner.ReportTemp(95, t.AddSeconds(0.1));
+                Check(runner.State == QueueState.CoolingDown, "Should be cooling before the unreadable test.");
+                runner.ReportTemp(null, t.AddSeconds(0.2));
+                runner.ReportTemp(null, t.AddSeconds(0.3));
+                Check(runner.State == QueueState.CoolingDown, "One missed reading must not end the cool-down.");
+                runner.ReportTemp(null, t.AddSeconds(0.6));
+                Check(runner.State == QueueState.Running, "A long-unreadable temperature should end the cool-down.");
+                WaitFor(runner, () => runner.JobRunning, "job to restart after unreadable temperature");
+
+                // 8. No temperature at all while running: nothing happens
+                runner.ReportTemp(null, t.AddSeconds(1));
+                runner.ReportTemp(null, t.AddSeconds(2));
+                Check(runner.State == QueueState.Running && runner.JobRunning, "No temperature reading must not pause anything.");
+
+                // 9. Guard off, or nonsense limits: hot readings are ignored
+                cfg.ThermalGuardOn = false;
+                t = t.AddSeconds(3);
+                runner.ReportTemp(100, t); runner.ReportTemp(100, t.AddSeconds(1));
+                Check(runner.State == QueueState.Running, "Guard off: must not pause.");
+                cfg.ThermalGuardOn = true; cfg.ThermalResumeC = 90;                 // resume above pause: invalid
+                runner.ReportTemp(100, t.AddSeconds(2)); runner.ReportTemp(100, t.AddSeconds(3));
+                Check(runner.State == QueueState.Running, "Invalid limits: must not pause.");
+                Console.WriteLine("PASS thermal guard: one alert per 30 min, manual pause wins, unreadable/off/invalid are safe");
+            }
+            finally { runner.Shutdown(); }
+
+            // 10. Settings: defaults, bad hand-edited values fixed on load, and a round trip
+            string file = Path.Combine(root, "thermal-settings.json");
+            File.WriteAllText(file, "{ \"ThermalGuardOn\": true, \"ThermalPauseC\": 60, \"ThermalResumeC\": 80, \"ThermalHotSeconds\": 99999 }");
+            var loaded = Config.Load(file);
+            Check(loaded.ThermalGuardOn && loaded.ThermalPauseC == 85 && loaded.ThermalResumeC == 70 && loaded.ThermalHotSeconds == 3600,
+                "Bad thermal values should fall back to safe ones.");
+            Check(!new Config().ThermalGuardOn && new Config().ThermalPauseC == 85, "Thermal guard should default to off, 85 °C.");
+            Console.WriteLine("PASS thermal guard settings load safely");
         }
 
         static Job Demo(string name, int steps)

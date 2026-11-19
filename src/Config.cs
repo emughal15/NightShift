@@ -68,6 +68,7 @@ namespace NightShift
         public int ResumeDelaySeconds { get; set; } = 30;            // wait this long after the last game closes
         public bool KeepAwake { get; set; } = true;                  // stop the PC sleeping while jobs run
         public bool RetryOnce { get; set; } = true;                  // run a failed job one more time
+        public ThemeMode Theme { get; set; } = ThemeMode.System;     // System / Light / Dark
 
         // Run hours and GPU breaks
         public bool RunHoursOn { get; set; }                         // only run jobs between RunFrom and RunUntil
@@ -84,6 +85,8 @@ namespace NightShift
         public bool AlertOnJobDone { get; set; } = true;             // alert when a job finishes
         public bool AlertOnJobFailed { get; set; } = true;           // alert when a job fails, its check fails, or the GPU looks stuck
         public bool AlertOnQueueDone { get; set; } = true;           // alert when the whole queue is finished
+        public bool AlertMorningReport { get; set; } = true;         // alert with a summary when the night run ends
+        public string MorningReportAt { get; set; } = "";            // fixed time to send the report (e.g. "08:00", empty = off)
 
         // The graphics card
         public bool WarnGpuUsers { get; set; } = true;               // before each job, list other programs holding GPU memory
@@ -95,6 +98,12 @@ namespace NightShift
         // Stall recovery and disk space
         public int StallKillMinutes { get; set; } = 0;               // if a job logs nothing for this long while GPU is idle, kill and retry it (0 = off)
         public double MinFreeGB { get; set; } = 0;                   // pause queue if job's working folder has less free space (0 = off)
+
+        // Thermal guard
+        public bool ThermalGuardOn { get; set; }                     // pause the queue while the GPU is too hot
+        public int ThermalPauseC { get; set; } = 85;                 // pause at or above this temperature (°C)...
+        public int ThermalResumeC { get; set; } = 70;                // ...and carry on once it is back down to this
+        public int ThermalHotSeconds { get; set; } = 60;             // it must stay hot this long first, so short spikes are ignored
 
         // Graceful pause
         public bool GracefulPause { get; set; } = true;              // Pause() lets the current step finish before stopping
@@ -157,6 +166,12 @@ namespace NightShift
                 if (t.Jobs == null) t.Jobs = new List<Job>();
                 t.Jobs.RemoveAll(j => j == null);
             }
+            if (!ThermalLimitsOk(c.ThermalPauseC, c.ThermalResumeC))                     // hand-edited nonsense: back to the safe defaults
+            {
+                c.ThermalPauseC = 85;
+                c.ThermalResumeC = 70;
+            }
+            c.ThermalHotSeconds = Math.Max(0, Math.Min(3600, c.ThermalHotSeconds));       // 0 s to 1 h
             c.Jobs.RemoveAll(j => j == null);                                            // ignore empty entries
             foreach (var j in c.Jobs)                                                    // tidy each job
             {
@@ -204,6 +219,12 @@ namespace NightShift
         }
 
         /// Reads "23:00" (or "7:30") as a time of day. Returns null if it isn't one.
+        /// Sensible thermal guard limits: both 40-110 °C, and resuming below the pause point.
+        public static bool ThermalLimitsOk(int pauseC, int resumeC)
+        {
+            return pauseC >= 40 && pauseC <= 110 && resumeC >= 40 && resumeC <= 110 && resumeC < pauseC;
+        }
+
         public static TimeSpan? ParseClock(string s)
         {
             if (string.IsNullOrWhiteSpace(s)) return null;                               // nothing typed

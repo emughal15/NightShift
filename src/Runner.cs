@@ -4,6 +4,7 @@
 using System;                               // basic .NET types
 using System.Collections.Generic;           // List<T>
 using System.Diagnostics;                   // starting programs
+using System.Drawing;                       // Color, ColorTranslator
 using System.IO;                            // files
 using System.Linq;                          // Count() and friends
 using System.Text;                          // UTF-8
@@ -11,7 +12,7 @@ using System.Text.RegularExpressions;       // the progress pattern
 
 namespace NightShift
 {
-    public enum QueueState { Idle, Running, Paused, WaitingForGame, WaitingForHours, Resting }    // what the whole queue is doing
+    public enum QueueState { Idle, Running, Paused, WaitingForGame, WaitingForHours, Resting, CoolingDown }    // what the whole queue is doing
 
     public class Runner
     {
@@ -28,6 +29,7 @@ namespace NightShift
         public event Action<string> Logged;                              // "something happened" messages for the window
         public event Action Changed;                                     // a job or the queue changed (save + redraw)
         public event Action<AlertKind, string, string> Alerted;          // something worth an alert: kind, title, message
+        public event Action<string, string> MorningReportReady;      // morning report generated: short text, full HTML
 
         Process proc;                                                    // the running job's program
         ProcessGroup group;                                              // its process group (for pausing)
@@ -68,6 +70,78 @@ namespace NightShift
             public StreamWriter Log;                                     // and a copy in logs\<job> check.log
         }
 
+        /// Collected statistics for one night's session, sent as the morning report.
+        public class SessionStats
+        {
+            public DateTime SessionStart;                                // when Start/Resume was pressed
+            public DateTime? SessionEnd;                                 // when the report was sent (null = still running)
+            public string MorningReportAt;                               // fixed time from config (empty = off)
+            public readonly List<JobRecord> Jobs = new List<JobRecord>(); // each job's final outcome
+            public readonly List<PauseRecord> Pauses = new List<PauseRecord>(); // each pause period with reason
+            public readonly List<GpuSample> GpuSamples = new List<GpuSample>(); // GPU readings during jobs
+            public int IdleGpuWarnings;                                  // count of GPU idle warnings
+            public int StallRecoveries;                                  // count of stall kill retries
+            public int DiskSpacePauses;                                  // count of disk space guard pauses
+            public int ThermalPauses;                                    // count of thermal guard pauses
+            public double? PeakTempC;                                    // hottest GPU reading while the queue was working
+            public bool ReportSent;                                      // true after the morning report is sent
+
+            public class JobRecord
+            {
+                public string Name;
+                public string Status;                                    // Done, Failed, Waiting (skipped), etc.
+                public DateTime StartTime;
+                public DateTime EndTime;
+                public int DurationSeconds;
+                public int Retries;
+                public string CheckResult;                               // PASS, FAIL: ..., or empty
+                public string Note;                                      // the job's final note
+            }
+
+            public class PauseRecord
+            {
+                public string Reason;                                    // game, run hours, gpu break, thermal, manual, disk space
+                public DateTime Start;
+                public DateTime End;
+                public int DurationSeconds;
+            }
+
+            public class GpuSample
+            {
+                public DateTime Time;
+                public double Percent;
+            }
+        }
+
+        public SessionStats Session { get; private set; }                // statistics for the current session
+        public void ResetSession()                                       // start a fresh session (Start pressed, or work starts again after a report)
+        {
+            Session = new SessionStats { SessionStart = DateTime.Now, MorningReportAt = cfg.MorningReportAt };
+            currentPause = null;                                          // a pause from the old session isn't this session's
+        }
+        void EnsureSession() { if (Session == null || Session.ReportSent) ResetSession(); }  // the last session already reported: begin a new one
+
+        SessionStats.PauseRecord currentPause;                        // the pause currently in progress (null = not paused)
+
+        void BeginPause(string reason)                                // start tracking a pause
+        {
+            if (Session != null && currentPause == null)
+            {
+                currentPause = new SessionStats.PauseRecord { Reason = reason, Start = DateTime.Now };
+            }
+        }
+
+        void EndPause()                                               // end tracking the current pause
+        {
+            if (Session != null && currentPause != null)
+            {
+                currentPause.End = DateTime.Now;
+                currentPause.DurationSeconds = (int)(currentPause.End - currentPause.Start).TotalSeconds;
+                Session.Pauses.Add(currentPause);
+                currentPause = null;
+            }
+        }
+
         public Runner(Config cfg) { this.cfg = cfg; }                    // the engine works on these settings
         public bool JobRunning { get { return proc != null; } }          // is a program running now?
         public int? JobProcessId { get { try { return proc != null ? proc.Id : (int?)null; } catch { return null; } } }  // its process id (for tests)
@@ -96,6 +170,8 @@ namespace NightShift
         public void Start()                                               // the Start (and Resume) button
         {
             if (Active) return;                                           // already going
+            EnsureSession();                                              // new session (also after last night's report)
+            EndPause();                                                   // end any pause from previous state
             State = QueueState.Running;                                   // go
             lastGameCheck = DateTime.MinValue;                            // look for games right away
             gameClosedAt = DateTime.MinValue;
@@ -118,6 +194,7 @@ namespace NightShift
                     if (progressAlreadyAdvanced)                          // a step already finished: stop immediately
                     {
                         StopCurrent("paused by you (graceful: step complete)");
+                        BeginPause("manual");
                         State = QueueState.Paused;
                         KeepAwake.Set(false);
                         Log("Queue paused.");
@@ -126,6 +203,7 @@ namespace NightShift
                     }
                     // No progress yet: stop immediately (nothing to wait for)
                     StopCurrent("paused by you (graceful: no progress yet)");
+                    BeginPause("manual");
                     State = QueueState.Paused;
                     KeepAwake.Set(false);
                     Log("Queue paused.");
@@ -138,6 +216,7 @@ namespace NightShift
                     if (progressAlreadyAdvanced)                          // step finished since we asked
                     {
                         StopCurrent("paused by you (graceful: step complete)");
+                        BeginPause("manual");
                         State = QueueState.Paused;
                         KeepAwake.Set(false);
                         pauseRequested = false;
@@ -149,6 +228,7 @@ namespace NightShift
             }
             // Immediate pause: no job running, or graceful pause off, or max wait exceeded (handled in Tick)
             StopCurrent("paused by you");                                 // stop the running job (it restarts on Resume)
+            BeginPause("manual");
             State = QueueState.Paused;
             KeepAwake.Set(false);                                         // the PC may sleep again
             pauseRequested = false;                                       // clear flag
@@ -172,6 +252,7 @@ namespace NightShift
             if (State == QueueState.Running || State == QueueState.WaitingForGame) CheckGames(now);  // then games
             if (State == QueueState.Resting && now >= RestUntil)          // the GPU break is over
             {
+                EndPause();
                 State = QueueState.Running;
                 Log("Break over: resuming.");
                 Fire();
@@ -223,6 +304,7 @@ namespace NightShift
             }
             WatchChecks(now);                                             // finished output checks
             KeepAwake.Set(cfg.KeepAwake && (Active || checks.Count > 0)); // awake while there's work or waiting for it
+            CheckMorningReport(now);                                      // check if morning report should be sent
         }
 
         double RestSeconds() { return Math.Max(1, cfg.RestMinutes) * 60 * TimeScale; }  // how long a GPU break lasts, in seconds
@@ -233,12 +315,14 @@ namespace NightShift
             if (!open && State != QueueState.WaitingForHours)             // the window just closed
             {
                 StopCurrent("paused: outside run hours");                 // stop the job; it carries on when the window opens
+                BeginPause("run hours");
                 State = QueueState.WaitingForHours;
                 Log("Outside run hours (" + cfg.RunFrom + "-" + cfg.RunUntil + "): waiting until " + cfg.NextRunStart(now).ToString("ddd HH:mm") + ".");
                 Fire();
             }
             else if (open && State == QueueState.WaitingForHours)         // the window just opened
             {
+                EndPause();
                 State = QueueState.Running;
                 lastGameCheck = DateTime.MinValue;                        // look for games right away
                 Log("Run hours started: resuming.");
@@ -258,6 +342,7 @@ namespace NightShift
                 if (State == QueueState.Running)                          // we were working: step aside
                 {
                     StopCurrent("paused for " + string.Join(", ", games));
+                    BeginPause("game");
                     State = QueueState.WaitingForGame;
                     Log(string.Join(", ", games) + " is running: paused until it closes.");
                     Fire();
@@ -273,6 +358,7 @@ namespace NightShift
                 }
                 if ((now - gameClosedAt).TotalSeconds >= cfg.ResumeDelaySeconds)  // waited long enough for the GPU to free up
                 {
+                    EndPause();
                     State = QueueState.Running;
                     GamesSeen = new List<string>();
                     Log("Resuming.");
@@ -295,6 +381,8 @@ namespace NightShift
                     {
                         j.Status = JobStatus.Done;
                         j.Note = "skipped: " + Path.GetFileName(done) + " exists";
+                        EnsureSession();
+                        Session.Jobs.Add(new SessionStats.JobRecord { Name = j.Name, Status = "Skipped", StartTime = now, EndTime = now, Note = j.Note });  // for the morning report
                         Log(j.Name + " is already done (" + done + " exists).");
                         Fire();
                         if (PauseIfAsked(j)) return;                      // "pause after this one" counts for skipped jobs too
@@ -308,6 +396,7 @@ namespace NightShift
                     if (checks.Count > 0) return;                         // wait for the last output checks first
                     int failed = cfg.Jobs.Count(j => j.Status == JobStatus.Failed);
                     State = QueueState.Idle;
+                    EndPause();                                           // end any pause when queue finishes
                     string msg = failed == 0 ? "Queue finished." : "Queue finished (" + failed + " failed).";
                     Log(msg);
                     Alert(AlertKind.QueueDone, "Queue finished", msg);
@@ -319,6 +408,7 @@ namespace NightShift
                     workedSeconds = 0;
                     lastWorkTick = DateTime.MinValue;
                     RestUntil = now.AddSeconds(RestSeconds());
+                    BeginPause("gpu break");
                     State = QueueState.Resting;
                     Log("GPU break: " + cfg.RestMinutes + " min after " + cfg.RestAfterHours + " h of jobs. Resuming at " + RestUntil.ToString("HH:mm") + ".");
                     Fire();
@@ -348,6 +438,8 @@ namespace NightShift
                         job.Note = msg;
                         Log(job.Name + ": " + msg);
                         Alert(AlertKind.JobFailed, "Disk space low", job.Name + ": " + msg);
+                        BeginPause("disk space");
+                        if (Session != null) Session.DiskSpacePauses++;
                         State = QueueState.Paused;
                         KeepAwake.Set(false);
                         Fire();
@@ -503,6 +595,27 @@ namespace NightShift
             stepIntervals.Clear();
             job.ProgressCurrent = job.ProgressTotal = 0;                  // no progress yet
 
+            // Track job start for morning report
+            EnsureSession();                                              // e.g. run hours reopened the next night after a report
+            if (Session != null)
+            {
+                var earlier = Session.Jobs.Find(r => r.Name == job.Name && r.Status == JobStatus.Running);
+                if (earlier != null)                                      // an earlier run of this job was stopped (pause, game, run hours)
+                {
+                    earlier.Status = "Interrupted";
+                    earlier.EndTime = now;
+                    earlier.DurationSeconds = (int)(now - earlier.StartTime).TotalSeconds;
+                }
+                var record = new SessionStats.JobRecord
+                {
+                    Name = job.Name,
+                    Status = JobStatus.Running,
+                    StartTime = now,
+                    Retries = job.Failures,
+                };
+                Session.Jobs.Add(record);
+            }
+
             proc = new Process { StartInfo = psi };
             proc.OutputDataReceived += (s, e) => WriteCapture(e.Data);    // save each printed line
             proc.ErrorDataReceived += (s, e) => WriteCapture(e.Data);     // and each error line
@@ -619,6 +732,19 @@ namespace NightShift
                 Log(job.Name + " failed (" + reason + ").");
                 Alert(AlertKind.JobFailed, "Job failed", job.Name + " failed: " + reason + ".");
             }
+            // Record job completion for morning report
+            if (Session != null)
+            {
+                var record = Session.Jobs.Find(j => j.Name == job.Name && j.Status == JobStatus.Running);
+                if (record != null)
+                {
+                    record.Status = job.Status;
+                    record.EndTime = DateTime.Now;
+                    record.DurationSeconds = (int)(record.EndTime - record.StartTime).TotalSeconds;
+                    record.Retries = job.Failures;
+                    record.Note = job.Note ?? "";
+                }
+            }
             PauseIfAsked(job);                                            // "pause the queue after this one"
             Fire();
         }
@@ -714,6 +840,16 @@ namespace NightShift
             var job = c.Job;
             string baseNote = (job.Note ?? "").Replace(", checking...", "");  // the note without "checking..."
             job.Note = baseNote + (pass ? ", check PASS" : ", check FAIL: " + Short(detail, 160));
+            // Record check result for morning report
+            if (Session != null)
+            {
+                var record = Session.Jobs.Find(j => j.Name == job.Name && j.Status == JobStatus.Done);
+                if (record != null)
+                {
+                    record.CheckResult = pass ? "PASS" : "FAIL: " + Short(detail, 160);
+                    record.Note = job.Note ?? "";
+                }
+            }
             Log(job.Name + " check " + (pass ? "PASS" : "FAIL: " + detail) + ".");
             if (pass) Alert(AlertKind.JobDone, "Job finished", job.Name + " finished after " + Clock(job.ElapsedSeconds) + ". Check: PASS.");
             else Alert(AlertKind.JobFailed, "Check failed", job.Name + " finished, but its check failed: " + Short(detail, 300));
@@ -721,9 +857,85 @@ namespace NightShift
         }
 
         /// The main window reports the GPU load every few seconds; this warns if a running job leaves the GPU idle for too long.
+        // Thermal guard: pause while the GPU is too hot, carry on once it has cooled
+        DateTime hotSince = DateTime.MinValue;                           // when the GPU first read at or over the limit (MinValue = it isn't)
+        DateTime noTempSince = DateTime.MinValue;                        // while cooling: when the temperature stopped being readable
+        DateTime lastThermalAlert = DateTime.MinValue;                   // at most one "too hot" alert per 30 minutes
+        bool thermalAlerted;                                             // this cool-down sent an alert, so its "cooled" alert goes too
+        bool noTempLogged;                                               // said once that the driver gives no temperature
+        public double? LastTempC { get; private set; }                   // the latest reading (for the window)
+
+        /// The window passes each GPU temperature reading here (null = the driver doesn't report one).
+        public void ReportTemp(double? tempC, DateTime now)
+        {
+            LastTempC = tempC;
+            if (tempC.HasValue && Session != null && Active && (Session.PeakTempC == null || tempC.Value > Session.PeakTempC.Value))
+                Session.PeakTempC = tempC.Value;                          // for the morning report
+            bool on = cfg.ThermalGuardOn && Config.ThermalLimitsOk(cfg.ThermalPauseC, cfg.ThermalResumeC);
+
+            if (State == QueueState.CoolingDown)                          // waiting for the GPU to cool
+            {
+                if (!on) { EndCoolDown("Thermal guard turned off: resuming."); return; }
+                if (tempC == null)                                        // a missed reading: wait a while before giving up
+                {
+                    if (noTempSince == DateTime.MinValue) noTempSince = now;
+                    if ((now - noTempSince).TotalSeconds >= 300 * TimeScale)
+                        EndCoolDown("Thermal guard: the GPU temperature can't be read any more, resuming.");
+                    return;
+                }
+                noTempSince = DateTime.MinValue;
+                if (tempC.Value <= cfg.ThermalResumeC)
+                    EndCoolDown("GPU cooled to " + tempC.Value.ToString("0") + " °C: resuming.");
+                return;
+            }
+
+            if (!on) { hotSince = DateTime.MinValue; return; }
+            if (tempC == null)                                            // nothing to go on
+            {
+                hotSince = DateTime.MinValue;
+                if (!noTempLogged) { noTempLogged = true; Log("Thermal guard is on, but the graphics driver doesn't report a temperature, so it can't watch the GPU."); }
+                return;
+            }
+            if (State != QueueState.Running || tempC.Value < cfg.ThermalPauseC) { hotSince = DateTime.MinValue; return; }  // only a working queue, only when hot
+            if (hotSince == DateTime.MinValue) hotSince = now;            // just got hot: start timing
+            if ((now - hotSince).TotalSeconds < cfg.ThermalHotSeconds * TimeScale) return;  // a short spike: ignore it
+
+            // Hot for long enough: stop the job (it restarts after the cool-down, like a game pause)
+            hotSince = DateTime.MinValue;
+            noTempSince = DateTime.MinValue;
+            string msg = "GPU at " + tempC.Value.ToString("0") + " °C for " + cfg.ThermalHotSeconds + " s: pausing until it cools to " + cfg.ThermalResumeC + " °C.";
+            StopCurrent("paused: GPU too hot (" + tempC.Value.ToString("0") + " °C)");
+            BeginPause("thermal");
+            if (Session != null) Session.ThermalPauses++;
+            State = QueueState.CoolingDown;
+            Log(msg);
+            thermalAlerted = lastThermalAlert == DateTime.MinValue || (now - lastThermalAlert).TotalMinutes >= 30;  // don't flood if it flaps
+            if (thermalAlerted) { lastThermalAlert = now; Alert(AlertKind.JobFailed, "GPU too hot", msg); }
+            Fire();
+        }
+
+        void EndCoolDown(string msg)                                      // back to work after a cool-down
+        {
+            hotSince = DateTime.MinValue;
+            noTempSince = DateTime.MinValue;
+            EndPause();
+            State = QueueState.Running;
+            lastGameCheck = DateTime.MinValue;                            // look for games right away
+            Log(msg);
+            if (thermalAlerted) Alert(AlertKind.JobFailed, "GPU cooled down", msg);
+            thermalAlerted = false;
+            Fire();
+        }
+
         public void ReportGpu(double? percent, DateTime now)
         {
             if (proc == null || percent == null) { lowGpuSince = DateTime.MinValue; return; }  // nothing to watch
+
+            // Record GPU sample for morning report
+            if (Session != null)
+            {
+                Session.GpuSamples.Add(new SessionStats.GpuSample { Time = now, Percent = percent.Value });
+            }
             var job = Current;
             if (percent.Value >= cfg.GpuIdlePercent)                          // GPU is working again
             {
@@ -745,6 +957,7 @@ namespace NightShift
                     if (cfg.GpuIdleWarnMinutes > 0 && !idleWarned && (now - lowGpuSince).TotalSeconds >= cfg.GpuIdleWarnMinutes * 60 * TimeScale)
                     {
                         idleWarned = true;                                    // warn once per quiet spell
+                        if (Session != null) Session.IdleGpuWarnings++;
                         string msg = job.Name + " is running, but the GPU has been under " + cfg.GpuIdlePercent + "% for " + cfg.GpuIdleWarnMinutes + " min. It may be stuck, or still loading.";
                         job.Note = "GPU idle " + cfg.GpuIdleWarnMinutes + "+ min: stuck or loading?";
                         Log("Warning: " + msg);
@@ -759,6 +972,7 @@ namespace NightShift
                         {
                             // GPU is already under threshold (we're in the else branch where percent < GpuIdlePercent)
                             // Kill the job and retry using startup-race retry budget
+                            if (Session != null) Session.StallRecoveries++;
                             Log(job.Name + " looked stuck: no output for " + cfg.StallKillMinutes + " min, GPU under " + cfg.GpuIdlePercent + "%, retrying.");
                             job.Note = "looked stuck: no output for " + cfg.StallKillMinutes + " min, retrying";
                             // Use the existing Cleanup path, then Finish with a "could not start" reason to trigger startup retry
@@ -939,6 +1153,218 @@ namespace NightShift
         {
             if (!Notifier.Wanted(cfg, kind)) return;                      // that kind is switched off
             var h = Alerted; if (h != null) h(kind, title, msg);
+        }
+
+        /// Sends the morning report if configured and not already sent.
+        public void CheckMorningReport(DateTime now)
+        {
+            if (Session == null) return;
+            if (Session.ReportSent) return;                               // already sent
+            if (!cfg.AlertMorningReport) return;                          // disabled
+
+            bool send = false;
+            string trigger = "";
+            // 1. Fixed time (MorningReportAt) - fire when the time arrives
+            if (!string.IsNullOrWhiteSpace(cfg.MorningReportAt))
+            {
+                var at = Config.ParseClock(cfg.MorningReportAt);
+                if (at.HasValue)
+                {
+                    var due = Session.SessionStart.Date + at.Value;       // the first report time after the session began
+                    if (due <= Session.SessionStart) due = due.AddDays(1);
+                    if (now >= due)                                       // that time has arrived
+                    {
+                        if (Session.Jobs.Count == 0) { ResetSession(); return; }  // nothing ran: no report, wait for the next one
+                        send = true;
+                        trigger = "fixed-time";
+                    }
+                }
+            }
+            // 2. Queue finished (all jobs done/failed/skipped)
+            if (!send)
+            {
+                bool allDone = true;
+                foreach (var j in cfg.Jobs)
+                {
+                    // Job is still active if it's Waiting, Paused, or Running
+                    if (j.Status == JobStatus.Waiting || j.Status == JobStatus.Paused || j.Status == JobStatus.Running)
+                    {
+                        allDone = false;
+                        break;
+                    }
+                }
+                if (allDone && Session.Jobs.Count > 0 && checks.Count == 0)  // wait for output checks so their results are in the report
+                {
+                    send = true;
+                    trigger = "queue-finished";
+                }
+            }
+            // 3. Run hours ended (outside run hours and queue was active)
+            if (!send && cfg.RunHoursOn && !cfg.InRunHours(now))
+            {
+                if (State == QueueState.WaitingForHours && Session.Jobs.Count > 0)
+                {
+                    send = true;
+                    trigger = "run-hours";
+                }
+            }
+            // 4. Manual pause (user pressed Pause and queue is idle)
+            if (!send && State == QueueState.Paused && Session.Jobs.Count > 0 && checks.Count == 0)
+            {
+                // Check if there's nothing left to run
+                bool anyLeft = false;
+                foreach (var j in cfg.Jobs)
+                    if (j.Status == JobStatus.Waiting || j.Status == JobStatus.Paused || j.Status == JobStatus.Running)
+                    {
+                        anyLeft = true;
+                        break;
+                    }
+                if (!anyLeft)
+                {
+                    send = true;
+                    trigger = "manual-pause";
+                }
+            }
+
+            if (send) SendMorningReport(now, trigger);
+        }
+
+        void SendMorningReport(DateTime now, string trigger = "")
+        {
+            if (Session == null) return;
+            Session.SessionEnd = now;
+            Session.ReportSent = true;
+
+            // Build short alert text
+            int done = Session.Jobs.Count(j => j.Status == JobStatus.Done);
+            int failed = Session.Jobs.Count(j => j.Status == JobStatus.Failed);
+            int skipped = Session.Jobs.Count(j => j.Status == "Skipped");
+            TimeSpan work = new TimeSpan(0, 0, Session.Jobs.Sum(j => j.DurationSeconds));
+            TimeSpan paused = new TimeSpan(0, 0, Session.Pauses.Sum(p => p.DurationSeconds));
+            double avgGpu = Session.GpuSamples.Count > 0 ? Session.GpuSamples.Average(g => g.Percent) : 0;
+
+            string shortText = "NightShift: " + done + " done";
+            if (failed > 0) shortText += ", " + failed + " failed";
+            if (skipped > 0) shortText += ", " + skipped + " skipped";
+            shortText += " in " + Clock((int)work.TotalSeconds) + " (paused " + Clock((int)paused.TotalSeconds) + ")";
+            if (avgGpu > 0) shortText += ", avg GPU " + avgGpu.ToString("0") + "%";
+            if (Session.PeakTempC.HasValue) shortText += ", peak " + Session.PeakTempC.Value.ToString("0") + " °C";
+            if (Session.ThermalPauses > 0) shortText += ", " + Session.ThermalPauses + " thermal pause(s)";
+
+            // Build full HTML report
+            var p = DesktopStyle.Current;
+            string bg = ColorTranslator.ToHtml(p.Surface);
+            string text = ColorTranslator.ToHtml(p.Ink);
+            string muted = ColorTranslator.ToHtml(p.Muted);
+            string accent = ColorTranslator.ToHtml(p.PrimaryFill);
+            string runningC = ColorTranslator.ToHtml(p.StatusRunning);
+            string doneC = ColorTranslator.ToHtml(p.StatusDone);
+            string failedC = ColorTranslator.ToHtml(p.StatusFailed);
+            string pausedC = ColorTranslator.ToHtml(p.StatusPaused);
+            string line = ColorTranslator.ToHtml(p.Line);
+
+            var sb = new System.Text.StringBuilder();
+            sb.Append("<!DOCTYPE html><html><head><meta charset='utf-8'><title>NightShift Morning Report</title>");
+            sb.Append("<style>");
+            sb.Append("body{font-family:Segoe UI,Arial,sans-serif;background:" + bg + ";color:" + text + ";margin:0;padding:24px;line-height:1.5}");
+            sb.Append("h1{font-size:22px;margin:0 0 8px}h2{font-size:16px;margin:24px 0 8px;border-bottom:1px solid " + line + ";padding-bottom:4px}");
+            sb.Append(".meta{color:" + muted + ";font-size:13px;margin-bottom:16px}");
+            sb.Append("table{border-collapse:collapse;width:100%;margin-top:8px;font-size:13px}");
+            sb.Append("th,td{border:1px solid " + line + ";padding:6px 8px;text-align:left}");
+            sb.Append("th{background:" + ColorTranslator.ToHtml(p.Rail) + ";font-weight:600}");
+            sb.Append("tr:nth-child(even) td{background:" + ColorTranslator.ToHtml(p.Rail) + "}");
+            sb.Append(".status-done{color:" + doneC + "}.status-failed{color:" + failedC + "}.status-running{color:" + runningC + "}.status-paused{color:" + pausedC + "}");
+            sb.Append(".num{text-align:right;font-variant-numeric:tabular-nums}");
+            sb.Append(".section{margin-bottom:16px}");
+            sb.Append(".stat{display:inline-block;min-width:160px;margin-right:16px;margin-bottom:8px}");
+            sb.Append(".stat-label{color:" + muted + ";font-size:12px}");
+            sb.Append(".stat-value{font-size:18px;font-weight:600;color:" + accent + "}");
+            sb.Append("</style></head><body>");
+
+            // Header
+            sb.Append("<h1>NightShift Morning Report</h1>");
+            sb.Append("<div class='meta'>Session started: " + Session.SessionStart.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.Append(" &bull; Report sent: " + now.ToString("yyyy-MM-dd HH:mm:ss") + "</div>");
+            if (!string.IsNullOrEmpty(trigger))
+            {
+                sb.Append("<div class='meta'>Trigger: " + System.Web.HttpUtility.HtmlEncode(trigger) + "</div>");
+            }
+
+            // Summary stats
+            sb.Append("<div class='section'>");
+            sb.Append("<div class='stat'><div class='stat-label'>Jobs done</div><div class='stat-value'>" + done + "</div></div>");
+            sb.Append("<div class='stat'><div class='stat-label'>Jobs failed</div><div class='stat-value'>" + failed + "</div></div>");
+            sb.Append("<div class='stat'><div class='stat-label'>Jobs skipped</div><div class='stat-value'>" + skipped + "</div></div>");
+            sb.Append("<div class='stat'><div class='stat-label'>Total work time</div><div class='stat-value'>" + Clock((int)work.TotalSeconds) + "</div></div>");
+            sb.Append("<div class='stat'><div class='stat-label'>Total paused</div><div class='stat-value'>" + Clock((int)paused.TotalSeconds) + "</div></div>");
+            sb.Append("<div class='stat'><div class='stat-label'>Avg GPU load</div><div class='stat-value'>" + avgGpu.ToString("0") + "%</div></div>");
+            sb.Append("<div class='stat'><div class='stat-label'>GPU idle warnings</div><div class='stat-value'>" + Session.IdleGpuWarnings + "</div></div>");
+            sb.Append("<div class='stat'><div class='stat-label'>Stall recoveries</div><div class='stat-value'>" + Session.StallRecoveries + "</div></div>");
+            sb.Append("<div class='stat'><div class='stat-label'>Disk space pauses</div><div class='stat-value'>" + Session.DiskSpacePauses + "</div></div>");
+            sb.Append("<div class='stat'><div class='stat-label'>Peak GPU temperature</div><div class='stat-value'>" + (Session.PeakTempC.HasValue ? Session.PeakTempC.Value.ToString("0") + " °C" : "n/a") + "</div></div>");
+            sb.Append("<div class='stat'><div class='stat-label'>Thermal pauses</div><div class='stat-value'>" + Session.ThermalPauses + "</div></div>");
+            sb.Append("</div>");
+
+            // Jobs table
+            sb.Append("<h2>Jobs</h2>");
+            sb.Append("<table><thead><tr><th>#</th><th>Name</th><th>Status</th><th>Duration</th><th>Retries</th><th>Check</th><th>Note</th></tr></thead><tbody>");
+            for (int i = 0; i < Session.Jobs.Count; i++)
+            {
+                var j = Session.Jobs[i];
+                string statusClass = j.Status == JobStatus.Done ? "status-done" :
+                    j.Status == JobStatus.Failed ? "status-failed" :
+                    j.Status == JobStatus.Running ? "status-running" : "status-paused";
+                sb.Append("<tr>");
+                sb.Append("<td class='num'>" + (i + 1) + "</td>");
+                sb.Append("<td>" + System.Web.HttpUtility.HtmlEncode(j.Name) + "</td>");
+                sb.Append("<td class='" + statusClass + "'>" + j.Status + "</td>");
+                sb.Append("<td class='num'>" + Clock(j.DurationSeconds) + "</td>");
+                sb.Append("<td class='num'>" + j.Retries + "</td>");
+                sb.Append("<td>" + (string.IsNullOrEmpty(j.CheckResult) ? "—" : System.Web.HttpUtility.HtmlEncode(j.CheckResult)) + "</td>");
+                sb.Append("<td>" + System.Web.HttpUtility.HtmlEncode(j.Note ?? "") + "</td>");
+                sb.Append("</tr>");
+            }
+            sb.Append("</tbody></table>");
+
+            // Pauses table
+            if (Session.Pauses.Count > 0)
+            {
+                sb.Append("<h2>Pauses</h2>");
+                sb.Append("<table><thead><tr><th>Reason</th><th>Start</th><th>End</th><th>Duration</th></tr></thead><tbody>");
+                foreach (var p_ in Session.Pauses)
+                {
+                    sb.Append("<tr>");
+                    sb.Append("<td>" + System.Web.HttpUtility.HtmlEncode(p_.Reason) + "</td>");
+                    sb.Append("<td>" + p_.Start.ToString("HH:mm:ss") + "</td>");
+                    sb.Append("<td>" + p_.End.ToString("HH:mm:ss") + "</td>");
+                    sb.Append("<td class='num'>" + Clock(p_.DurationSeconds) + "</td>");
+                    sb.Append("</tr>");
+                }
+                sb.Append("</tbody></table>");
+            }
+
+            // GPU samples (summarized)
+            if (Session.GpuSamples.Count > 0)
+            {
+                sb.Append("<h2>GPU Load (samples)</h2>");
+                sb.Append("<table><thead><tr><th>Time</th><th>Load %</th></tr></thead><tbody>");
+                for (int i = 0; i < Session.GpuSamples.Count; i += Math.Max(1, Session.GpuSamples.Count / 50))
+                {
+                    var g = Session.GpuSamples[i];
+                    sb.Append("<tr><td>" + g.Time.ToString("HH:mm:ss") + "</td><td class='num'>" + g.Percent.ToString("0") + "</td></tr>");
+                }
+                sb.Append("</tbody></table>");
+            }
+
+            sb.Append("</body></html>");
+
+            string html = sb.ToString();
+
+            var h = MorningReportReady;
+            if (h != null) h(shortText, html);
+
+            // Also send alerts (Discord/ntfy)
+            Alert(AlertKind.MorningReport, "Morning report", shortText);
         }
 
         void Log(string msg) { var h = Logged; if (h != null) h(msg); }   // pass a message to the window

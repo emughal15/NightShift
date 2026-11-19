@@ -8,6 +8,21 @@ using System.Text.RegularExpressions;           // pattern matching
 
 namespace NightShift
 {
+    /// Dark mode title bar support (DwmSetWindowAttribute).
+    public static class DarkTitleBar
+    {
+        const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+        /// Enable or disable the dark title bar on a window.
+        public static void Set(IntPtr handle, bool dark)
+        {
+            int value = dark ? 1 : 0;
+            DwmSetWindowAttribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref value, sizeof(int));
+        }
+    }
+
     /// Stops the PC going to sleep while jobs run.
     public static class KeepAwake
     {

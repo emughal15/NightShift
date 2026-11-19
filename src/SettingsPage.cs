@@ -9,7 +9,7 @@ namespace NightShift
     sealed class SettingsPage : Panel
     {
         readonly Func<int, int> scale;
-        readonly Panel viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Color.White };
+        readonly Panel viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
         readonly TableLayoutPanel rows = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 3 };
         readonly List<Label> descriptions = new List<Label>();
         readonly DesktopSwitch awake = new DesktopSwitch { AccessibleName = "Keep the PC awake" };
@@ -24,11 +24,18 @@ namespace NightShift
         readonly TextBox runUntil = new TextBox { AccessibleName = "Run until (24-hour time)" };        // e.g. 09:00
         readonly NumericUpDown restAfter = new NumericUpDown { AccessibleName = "Break after this many hours", Minimum = 0, Maximum = 48, DecimalPlaces = 1, Increment = 0.5m };
         readonly NumericUpDown restFor = new NumericUpDown { AccessibleName = "Break length in minutes", Minimum = 1, Maximum = 600 };
+        // Thermal guard
+        readonly DesktopSwitch thermalOn = new DesktopSwitch { AccessibleName = "Thermal guard" };
+        readonly NumericUpDown thermalPause = new NumericUpDown { AccessibleName = "Pause at this GPU temperature (°C)", Minimum = 40, Maximum = 110 };
+        readonly NumericUpDown thermalResume = new NumericUpDown { AccessibleName = "Resume at this GPU temperature (°C)", Minimum = 40, Maximum = 110 };
+        readonly NumericUpDown thermalHot = new NumericUpDown { AccessibleName = "Seconds the GPU must stay hot", Minimum = 0, Maximum = 3600 };
         // Alerts
         readonly DesktopSwitch popup = new DesktopSwitch { AccessibleName = "Windows notifications" };
         readonly DesktopSwitch onDone = new DesktopSwitch { AccessibleName = "Alert when a job finishes" };
         readonly DesktopSwitch onFail = new DesktopSwitch { AccessibleName = "Alert when something fails" };
         readonly DesktopSwitch onQueue = new DesktopSwitch { AccessibleName = "Alert when the queue is done or paused" };
+        readonly DesktopSwitch morningReport = new DesktopSwitch { AccessibleName = "Morning report" };
+        readonly TextBox morningReportAt = new TextBox { AccessibleName = "Morning report time (24-hour)" };
         readonly TextBox discord = new TextBox { AccessibleName = "Discord webhook URL" };
         readonly TextBox ntfyTopic = new TextBox { AccessibleName = "ntfy topic" };
         readonly TextBox ntfyServer = new TextBox { AccessibleName = "ntfy server" };
@@ -48,6 +55,7 @@ namespace NightShift
         readonly DesktopSwitch resumeStartup = new DesktopSwitch { AccessibleName = "Resume the queue at startup" };
         // FFmpeg
         readonly TextBox ffmpegPath = new TextBox { AccessibleName = "FFmpeg path" };
+        readonly ComboBox theme = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Theme" };
 
         public event EventHandler SaveRequested;
         public event EventHandler CancelRequested;
@@ -56,17 +64,23 @@ namespace NightShift
         public SettingsPage(Func<int, int> scale)
         {
             this.scale = scale;
-            BackColor = Color.White;
+            BackColor = DesktopStyle.Current.Surface;
             rows.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(36)));
             rows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             rows.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(126)));
             rows.Padding = new Padding(0, S(30), 0, S(28));
             viewport.Controls.Add(rows);
             Controls.Add(viewport);
+            viewport.BackColor = DesktopStyle.Current.Surface;
+            DesktopStyle.FollowThemeNatively(viewport);                       // the page's own scrollbar
+            DesktopStyle.FollowThemeNatively(theme, "DarkMode_CFD", null);    // the theme drop-down
+
+            // Subscribe to theme changes
+            DesktopStyle.ThemeChanged += OnThemeChanged;
 
             var intro = new Label
             {
-                Text = "Queue preferences", AutoSize = true, ForeColor = DesktopStyle.Ink,
+                Text = "Queue preferences", AutoSize = true, ForeColor = DesktopStyle.Current.Ink,
                 Font = new Font("Segoe UI Semibold", 15f), Margin = new Padding(0, 0, 0, S(6))
             };
             int introRow = AddRow();
@@ -92,12 +106,18 @@ namespace NightShift
                 field: Pair("From", Input(runFrom, 32), "until", Input(runUntil, 32)));
             AddSetting("\uE916", "GPU break", "After this many hours of jobs in a row, rest the GPU between jobs. 0 hours = never.",
                 field: Pair("Hours of jobs", Input(restAfter, 32), "then rest (minutes)", Input(restFor, 32)));
+            AddSetting("", "Thermal guard", "Pause the queue while the GPU stays too hot, and carry on once it has cooled. The running job restarts, as after a game. Needs a driver that reports temperature (see the GPU panel).", thermalOn,
+                field: Pair("Pause at (°C)", Input(thermalPause, 32), "resume at (°C)", Input(thermalResume, 32)));
+            AddSetting("", "Ignore short spikes", "The GPU must stay at or over the pause temperature this many seconds first.",
+                field: Pair("Seconds", Input(thermalHot, 32), "", new Label { AutoSize = true }));
 
             Section("Alerts");                                                                    // feature: alerts
             AddSetting("\uEA8F", "Windows notifications", "Show a pop-up notification for the alerts switched on below.", popup);
             AddSetting("\uE930", "When a job finishes", "Includes the check result if the job has a check command.", onDone);
             AddSetting("\uE783", "When something fails", "A job fails, its check fails, or the GPU looks stuck.", onFail);
             AddSetting("\uE8FD", "When the queue is done or paused", "The queue finished, or paused after a job you marked.", onQueue);
+            AddSetting("\uE823", "Morning report", "Send a summary when the night run ends (at the time below, or when the queue finishes, run hours end, or you pause with nothing left).", morningReport,
+                field: Pair("At (24-hour)", Input(morningReportAt, 32), "", new Label { AutoSize = true }));
             AddSetting("\uE8BD", "Discord webhook", "Paste a webhook URL to post alerts to a Discord channel. Leave empty for off. Keep it private: anyone with it can post.",
                 field: Input(discord, 34));
             AddSetting("\uE8EA", "ntfy topic", "Sends alerts to the ntfy phone app. Pick a long, hard-to-guess topic name (anyone who knows it can read them). Empty = off.",
@@ -129,6 +149,11 @@ namespace NightShift
             AddSetting("\uE756", "FFmpeg path", "Full path to ffmpeg.exe (leave empty to use PATH). Needed for Trim & Export.\nDownload: https://ffmpeg.org/download.html",
                 field: Input(ffmpegPath, 34));
 
+            Section("Appearance");                                                        // feature: theme
+            theme.Items.AddRange(new object[] { "System", "Light", "Dark" });
+            theme.SelectedIndexChanged += (s, e) => DesktopStyle.SetTheme((ThemeMode)theme.SelectedIndex);
+            AddSetting("\uE790", "Theme", "System follows Windows; Light and Dark override it.", theme);
+
             var actions = new FlowLayoutPanel
             {
                 AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill,
@@ -157,7 +182,7 @@ namespace NightShift
 
         Label Description(string text)
         {
-            var label = new Label { Text = text, AutoSize = true, ForeColor = DesktopStyle.Muted, Margin = new Padding(0, S(4), 0, 0) };
+            var label = new Label { Text = text, AutoSize = true, ForeColor = DesktopStyle.Current.Muted, Margin = new Padding(0, S(4), 0, 0) };
             descriptions.Add(label);
             return label;
         }
@@ -168,14 +193,14 @@ namespace NightShift
             rows.Controls.Add(new Label
             {
                 Text = glyph, Font = new Font("Segoe MDL2 Assets", 13f), AutoSize = true,
-                ForeColor = DesktopStyle.Ink, Margin = new Padding(0, S(2), 0, 0), AccessibleName = title
+                ForeColor = DesktopStyle.Current.Ink, Margin = new Padding(0, S(2), 0, 0), AccessibleName = title
             }, 0, row);
             var text = new FlowLayoutPanel
             {
                 AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown,
                 WrapContents = false, Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, field == null ? S(18) : S(8))
             };
-            text.Controls.Add(new Label { Text = title, AutoSize = true, ForeColor = DesktopStyle.Ink, Margin = Padding.Empty });
+            text.Controls.Add(new Label { Text = title, AutoSize = true, ForeColor = DesktopStyle.Current.Ink, Margin = Padding.Empty });
             text.Controls.Add(Description(help));
             rows.Controls.Add(text, 1, row);
             if (action == null) rows.SetColumnSpan(text, 2);
@@ -197,7 +222,7 @@ namespace NightShift
 
         void Section(string title)                                                               // a heading between groups of settings
         {
-            var label = new Label { Text = title, AutoSize = true, ForeColor = DesktopStyle.Ink, Font = new Font("Segoe UI Semibold", 12f), Margin = new Padding(0, S(14), 0, S(12)) };
+            var label = new Label { Text = title, AutoSize = true, ForeColor = DesktopStyle.Current.Ink, Font = new Font("Segoe UI Semibold", 12f), Margin = new Padding(0, S(14), 0, S(12)) };
             int row = AddRow();
             rows.Controls.Add(label, 0, row);
             rows.SetColumnSpan(label, 3);
@@ -208,7 +233,7 @@ namespace NightShift
             var line = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Height = S(34) };
             foreach (var part in new[] { (label1, box1), (label2, box2) })
             {
-                line.Controls.Add(new Label { Text = part.Item1, AutoSize = true, ForeColor = DesktopStyle.Muted, Margin = new Padding(0, S(8), S(8), 0) });  // the label
+                line.Controls.Add(new Label { Text = part.Item1, AutoSize = true, ForeColor = DesktopStyle.Current.Muted, Margin = new Padding(0, S(8), S(8), 0) });  // the label
                 part.Item2.Width = S(part.Item1.Length > 10 ? 110 : 150);                       // the box
                 part.Item2.Margin = new Padding(0, 0, S(18), 0);
                 line.Controls.Add(part.Item2);
@@ -220,8 +245,11 @@ namespace NightShift
         {
             if (field is TextBox textBox) textBox.BorderStyle = BorderStyle.None;
             if (field is NumericUpDown numeric) numeric.BorderStyle = BorderStyle.None;
-            var frame = new Panel { Height = S(height), BackColor = DesktopStyle.Line, Padding = new Padding(1) };
-            var interior = new Panel { BackColor = Color.White, Dock = DockStyle.Fill, Padding = new Padding(S(9), S(6), S(8), S(5)) };
+            var frame = new Panel { Height = S(height), BackColor = DesktopStyle.Current.Line, Padding = new Padding(1) };
+            var interior = new Panel { BackColor = DesktopStyle.Current.Surface, Dock = DockStyle.Fill, Padding = new Padding(S(9), S(6), S(8), S(5)) };
+            inputs.Add((frame, interior, field));
+            ThemeInput(frame, interior, field);
+            if (field is TextBox || field is NumericUpDown) DesktopStyle.FollowThemeNatively(field);  // dark scrollbars / spin buttons
             field.Dock = DockStyle.Fill;
             interior.Controls.Add(field);
             frame.Controls.Add(interior);
@@ -252,10 +280,16 @@ namespace NightShift
             runUntil.Text = cfg.RunUntil;
             restAfter.Value = (decimal)Math.Clamp(cfg.RestAfterHours, 0, 48);
             restFor.Value = Math.Clamp(cfg.RestMinutes, 1, 600);
+            thermalOn.Checked = cfg.ThermalGuardOn;                               // thermal guard
+            thermalPause.Value = Math.Clamp(cfg.ThermalPauseC, 40, 110);
+            thermalResume.Value = Math.Clamp(cfg.ThermalResumeC, 40, 110);
+            thermalHot.Value = Math.Clamp(cfg.ThermalHotSeconds, 0, 3600);
             popup.Checked = cfg.AlertPopup;                                       // alerts
             onDone.Checked = cfg.AlertOnJobDone;
             onFail.Checked = cfg.AlertOnJobFailed;
             onQueue.Checked = cfg.AlertOnQueueDone;
+            morningReport.Checked = cfg.AlertMorningReport;
+            morningReportAt.Text = cfg.MorningReportAt;
             discord.Text = cfg.DiscordWebhook;
             ntfyTopic.Text = cfg.NtfyTopic;
             ntfyServer.Text = cfg.NtfyServer;
@@ -270,6 +304,7 @@ namespace NightShift
             startup.Checked = cfg.StartWithWindows;                               // starting with Windows
             resumeStartup.Checked = cfg.ResumeOnStartup;
             ffmpegPath.Text = cfg.FfmpegPath;                                     // FFmpeg
+            theme.SelectedIndex = (int)cfg.Theme;                                 // theme
         }
 
         /// Checks the boxes before saving. Returns a problem to show, or null if all is fine.
@@ -277,6 +312,10 @@ namespace NightShift
         {
             if (hoursOn.Checked && (Config.ParseClock(runFrom.Text) == null || Config.ParseClock(runUntil.Text) == null))
                 return "Run hours need two times like 23:00 and 09:00.";
+            if (!Config.ThermalLimitsOk((int)thermalPause.Value, (int)thermalResume.Value))
+                return "The thermal guard must resume at a lower temperature than it pauses at.";
+            if (morningReportAt.Text.Trim() != "" && Config.ParseClock(morningReportAt.Text) == null)
+                return "The morning report time needs a 24-hour time like 08:00, or leave it empty.";
             foreach (var url in new[] { discord.Text.Trim(), ntfyServer.Text.Trim() })
                 if (url != "" && !(Uri.TryCreate(url, UriKind.Absolute, out var u) && (u.Scheme == "https" || u.Scheme == "http")))
                     return "This isn't a web address: " + url;
@@ -296,6 +335,10 @@ namespace NightShift
             cfg.RunUntil = runUntil.Text.Trim();
             cfg.RestAfterHours = (double)restAfter.Value;
             cfg.RestMinutes = (int)restFor.Value;
+            cfg.ThermalGuardOn = thermalOn.Checked;                               // thermal guard
+            cfg.ThermalPauseC = (int)thermalPause.Value;
+            cfg.ThermalResumeC = (int)thermalResume.Value;
+            cfg.ThermalHotSeconds = (int)thermalHot.Value;
             ApplyAlertsTo(cfg);                                                   // alerts
             cfg.WarnGpuUsers = warnGpu.Checked;                                   // the graphics card
             cfg.GpuUserMinMB = (int)gpuMinMB.Value;
@@ -308,6 +351,7 @@ namespace NightShift
             cfg.StartWithWindows = startup.Checked;                               // starting with Windows
             cfg.ResumeOnStartup = resumeStartup.Checked;
             cfg.FfmpegPath = ffmpegPath.Text.Trim();                              // FFmpeg
+            cfg.Theme = (ThemeMode)theme.SelectedIndex;                           // theme
         }
 
         /// Copies just the alert boxes (the "Test alerts" button uses this on a throwaway copy of the settings).
@@ -317,11 +361,59 @@ namespace NightShift
             cfg.AlertOnJobDone = onDone.Checked;
             cfg.AlertOnJobFailed = onFail.Checked;
             cfg.AlertOnQueueDone = onQueue.Checked;
+            cfg.AlertMorningReport = morningReport.Checked;
+            cfg.MorningReportAt = morningReportAt.Text.Trim();
             cfg.DiscordWebhook = discord.Text.Trim();
             cfg.NtfyTopic = ntfyTopic.Text.Trim();
             cfg.NtfyServer = string.IsNullOrWhiteSpace(ntfyServer.Text) ? "https://ntfy.sh" : ntfyServer.Text.Trim();
         }
 
         static List<string> ParseLines(TextBox field) => field.Lines.Select(line => line.Trim()).Where(line => line.Length > 0).ToList();
+
+        readonly List<(Panel frame, Panel interior, Control field)> inputs = new List<(Panel, Panel, Control)>();  // every framed box, for theme changes
+
+        static void ThemeInput(Panel frame, Panel interior, Control field)  // light: white boxes as before; dark: slightly raised boxes
+        {
+            var p = DesktopStyle.Current;
+            Color back = DesktopStyle.CurrentMode == ThemeMode.Dark ? p.TextBoxBack : p.Surface;
+            frame.BackColor = p.Line;
+            interior.BackColor = back;
+            field.BackColor = back;
+            field.ForeColor = p.TextBoxFore;
+        }
+
+        void OnThemeChanged()
+        {
+            if (InvokeRequired) { BeginInvoke(new Action(OnThemeChanged)); return; }
+            var p = DesktopStyle.Current;
+            BackColor = p.Surface;
+            viewport.BackColor = p.Surface;
+            foreach (var (frame, interior, field) in inputs) ThemeInput(frame, interior, field);
+            theme.BackColor = p.ComboBoxBack;
+            theme.ForeColor = p.ComboBoxFore;
+            foreach (var label in descriptions) label.ForeColor = p.Muted;
+            foreach (Control c in rows.Controls)
+            {
+                if (c is Label lbl && c.Parent == rows) lbl.ForeColor = p.Ink;
+                if (c is FlowLayoutPanel flp)
+                {
+                    foreach (Control fc in flp.Controls)
+                    {
+                        if (fc is Label flbl) flbl.ForeColor = p.Ink;
+                    }
+                }
+            }
+            foreach (Control c in Controls)
+            {
+                if (c is DesktopButton db) db.Invalidate();
+                if (c is DesktopSwitch ds) ds.Invalidate();
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) DesktopStyle.ThemeChanged -= OnThemeChanged;
+            base.Dispose(disposing);
+        }
     }
 }

@@ -31,6 +31,15 @@ In **Settings > Run hours and GPU breaks**:
 - **Only run during set hours**, e.g. `23:00` until `09:00` (24-hour times; a window that crosses midnight runs overnight). Outside the window a running job is paused, and the queue carries on by itself when the window opens again.
 - **GPU break**: after *X* hours of jobs in a row, rest for *Y* minutes. The break happens between jobs, so a job is never cut off part way. 0 hours means never. A pause or game break that already lasted as long as a rest counts as one.
 
+### Thermal guard
+In **Settings > Run hours and GPU breaks**, **Thermal guard** (off by default) pauses the queue while the GPU is too hot:
+- When the GPU stays at or above **Pause at** (default 85 °C) for **Ignore short spikes** seconds (default 60), the running job is stopped and the queue shows `Cooling down`. The job restarts from the beginning afterwards, as after a game pause, so your script should skip work it has already saved.
+- When the GPU is back down to **resume at** (default 70 °C), the queue carries on by itself. A cool-down counts as a GPU break.
+- You get one "GPU too hot" alert and one "GPU cooled down" alert (under **something fails**), at most once every 30 minutes, so a GPU hovering near the limit doesn't flood you.
+- Pressing **Pause** during a cool-down keeps the queue paused until you press **Resume**.
+- It needs a graphics driver that reports temperature (the GPU panel shows `temperature n/a` if not). Without one the guard does nothing and says so once in the events tab. If the reading disappears during a cool-down, the queue resumes after 5 minutes rather than waiting forever.
+- The morning report shows the peak GPU temperature and how many thermal pauses there were.
+
 ### Alerts
 In **Settings > Alerts**, choose which events alert you: a job finishes (with its check result, if it has a check), something fails (a job, its check, or an idle GPU), and the queue finishes or pauses after a marked job. Alerts can go to:
 - **Windows notifications**: a pop-up. Click it to bring NightShift to the front.
@@ -38,6 +47,22 @@ In **Settings > Alerts**, choose which events alert you: a job finishes (with it
 - **ntfy**: type a topic name and install the ntfy app on your phone, subscribed to that topic. Anyone who knows the topic can read the alerts, so pick a long, hard-to-guess name. The server defaults to `https://ntfy.sh`; change it if you run your own.
 
 Leave the Discord and ntfy boxes empty to turn them off. Nothing is hard-coded. **Test alerts** shows a test pop-up, then shows exactly what would be posted and asks before sending it.
+
+### Morning report
+In **Settings > Alerts**, **Morning report** (on by default) sends one summary of each night's run. The report includes:
+- Jobs done / failed / skipped, total work time and paused time, average GPU load
+- Per-job table with status, duration, retries, check result and notes (a run stopped by a pause shows as `Interrupted`)
+- Pause reasons and durations
+- GPU load samples (downsampled to ~50 rows)
+
+The report is sent once per session, when the first of these happens:
+1. **Fixed time**: the first **At** time (24-hour, e.g. `08:00`) after the session began, if at least one job ran
+2. **Queue finished**: all jobs are done, failed or skipped, and their output checks have finished
+3. **Run hours end**: the run-hours window closes with jobs left
+4. **Manual pause**: you paused and nothing is left to run
+
+A session starts when you press **Start** or when jobs start again after a report, so a NightShift left open sends one report each night. The short summary goes out as an alert (Windows pop-up, Discord, ntfy). The full HTML report is saved as `logs
+eport-YYYY-MM-DD-HHmm.html`; click the pop-up or **Last report** in the status bar to open it. A report is not kept if NightShift closes before it is sent.
 
 ### Other programs using the GPU
 Before each job, NightShift reads how much graphics memory each program holds, using the same Windows counters as Task Manager:
@@ -84,8 +109,11 @@ In the job window, set a **Check command**: any command line, run in the job's f
 |---|---|---|
 | `RunHoursOn`, `RunFrom`, `RunUntil` | off, `23:00`, `09:00` | Only run jobs inside this window |
 | `RestAfterHours`, `RestMinutes` | `0` (off), `20` | GPU break between jobs after this many hours of jobs |
+| `ThermalGuardOn`, `ThermalPauseC`, `ThermalResumeC`, `ThermalHotSeconds` | off, `85`, `70`, `60` | Pause while the GPU is at or above the pause temperature for this many seconds; resume at the lower one |
 | `AlertPopup` | on | Windows notification for alerts |
 | `AlertOnJobDone`, `AlertOnJobFailed`, `AlertOnQueueDone` | on | Which events alert you |
+| `AlertMorningReport` | on | Send a morning report (alert + HTML file) once per session |
+| `MorningReportAt` | empty (off) | Also send the report at this time (24-hour, e.g. `08:00`) |
 | `DiscordWebhook` | empty (off) | Discord webhook URL |
 | `NtfyTopic`, `NtfyServer` | empty (off), `https://ntfy.sh` | ntfy topic and server |
 | `WarnGpuUsers`, `GpuUserMinMB` | on, `1000` | List other programs holding this much GPU memory before each job |

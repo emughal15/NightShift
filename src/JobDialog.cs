@@ -5,6 +5,7 @@ using System.Diagnostics;                   // starting programs
 using System.Drawing;                       // sizes and fonts
 using System.IO;                            // files
 using System.Linq;                          // Select()
+using System.Runtime.InteropServices;       // P/Invoke for SetWindowTheme
 using System.Text;                          // UTF-8, StringBuilder
 using System.Text.RegularExpressions;       // checking the progress pattern
 using System.Threading;                     // ManualResetEventSlim
@@ -27,10 +28,11 @@ namespace NightShift
             {
                 float k; using (var g = f.CreateGraphics()) k = g.DpiX / 96f;   // screen scale
                 Func<int, int> S = px => (int)(px * k);                          // scale a size
+                var p = DesktopStyle.Current;
                 f.Text = title;
                 f.Font = new Font("Segoe UI", 10f);
-                f.BackColor = Color.White;
-                f.ForeColor = DesktopStyle.Ink;
+                f.BackColor = p.Surface;
+                f.ForeColor = p.Ink;
                 f.FormBorderStyle = FormBorderStyle.FixedDialog;                 // fixed size, no maximize
                 f.MaximizeBox = false;
                 f.MinimizeBox = false;
@@ -39,7 +41,7 @@ namespace NightShift
                 f.AutoSize = true;                                               // grows to fit its contents
                 f.AutoSizeMode = AutoSizeMode.GrowAndShrink;
 
-                var t = new TableLayoutPanel { AutoSize = true, ColumnCount = 3, Padding = new Padding(S(22)) };  // label | box | button
+                var t = new TableLayoutPanel { AutoSize = true, ColumnCount = 3, Padding = new Padding(S(22)), BackColor = p.Surface };  // label | box | button
                 t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                 t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(440)));
                 t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -70,7 +72,7 @@ namespace NightShift
                 {
                     AutoSize = true,
                     MaximumSize = new Size(S(640), 0),
-                    ForeColor = DesktopStyle.Muted,
+                    ForeColor = p.Muted,
                     Padding = new Padding(0, S(6), 0, S(6)),
                     Text = "Blank boxes are fine. Run in folder: blank = the script's own folder. " +
                            "Log file: blank = show what the job prints. " +
@@ -255,10 +257,11 @@ namespace NightShift
             {
                 float k; using (var g = f.CreateGraphics()) k = g.DpiX / 96f;   // screen scale
                 Func<int, int> S = px => (int)(px * k);                          // scale a size
+                var p = DesktopStyle.Current;
                 f.Text = "Add from template";
                 f.Font = new Font("Segoe UI", 10f);
-                f.BackColor = Color.White;
-                f.ForeColor = DesktopStyle.Ink;
+                f.BackColor = p.Surface;
+                f.ForeColor = p.Ink;
                 f.FormBorderStyle = FormBorderStyle.FixedDialog;
                 f.MaximizeBox = f.MinimizeBox = false;
                 f.ShowInTaskbar = false;
@@ -266,7 +269,7 @@ namespace NightShift
                 f.AutoSize = true;
                 f.AutoSizeMode = AutoSizeMode.GrowAndShrink;
 
-                var t = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Padding = new Padding(S(22)) };  // label | box
+                var t = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Padding = new Padding(S(22)), BackColor = p.Surface };  // label | box
                 t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                 t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(420)));
                 f.Controls.Add(t);
@@ -274,13 +277,13 @@ namespace NightShift
                 var pick = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };  // the template list
                 foreach (var tp in cfg.Templates) pick.Items.Add(tp.Name);
                 AddRow(t, "Template", pick, null);
-                var fieldsPanel = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Dock = DockStyle.Fill, Margin = Padding.Empty };  // the template's fields
+                var fieldsPanel = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = p.Surface };  // the template's fields
                 fieldsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                 fieldsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                 t.Controls.Add(fieldsPanel, 0, t.RowCount);
                 t.SetColumnSpan(fieldsPanel, 2);
                 t.RowCount++;
-                var preview = new Label { AutoSize = true, MaximumSize = new Size(S(600), 0), ForeColor = DesktopStyle.Muted, Padding = new Padding(0, S(6), 0, S(6)) };  // which jobs it adds
+                var preview = new Label { AutoSize = true, MaximumSize = new Size(S(600), 0), ForeColor = p.Muted, Padding = new Padding(0, S(6), 0, S(6)) };  // which jobs it adds
                 t.Controls.Add(preview, 0, t.RowCount);
                 t.SetColumnSpan(preview, 2);
                 t.RowCount++;
@@ -340,12 +343,13 @@ namespace NightShift
             string result = null;
             var done = new ManualResetEventSlim(false);
 
+            var p = DesktopStyle.Current;
             var logForm = new Form
             {
                 Text = "Test Job: " + job.Name,
                 Font = new Font("Segoe UI", 10f),
-                BackColor = Color.White,
-                ForeColor = DesktopStyle.Ink,
+                BackColor = p.Surface,
+                ForeColor = p.Ink,
                 FormBorderStyle = FormBorderStyle.Sizable,
                 MaximizeBox = true,
                 MinimizeBox = true,
@@ -355,7 +359,7 @@ namespace NightShift
             };
             try { logForm.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(S(12)) };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(S(12)), BackColor = p.Surface };
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, S(44)));
             logForm.Controls.Add(layout);
@@ -368,8 +372,8 @@ namespace NightShift
                 ScrollBars = ScrollBars.Both,
                 Dock = DockStyle.Fill,
                 Font = new Font("Consolas", 9.5f),
-                BackColor = DesktopStyle.Rail,
-                ForeColor = DesktopStyle.Ink,
+                BackColor = p.TextBoxBack,
+                ForeColor = p.TextBoxFore,
                 BorderStyle = BorderStyle.None
             };
             layout.Controls.Add(logBox, 0, 0);
@@ -619,10 +623,11 @@ namespace NightShift
 
             using (var f = new Form())
             {
+                var p = DesktopStyle.Current;
                 f.Text = "Trim & Export: " + job.Name;
                 f.Font = new Font("Segoe UI", 10f);
-                f.BackColor = Color.White;
-                f.ForeColor = DesktopStyle.Ink;
+                f.BackColor = p.Surface;
+                f.ForeColor = p.Ink;
                 f.FormBorderStyle = FormBorderStyle.FixedDialog;
                 f.MaximizeBox = false;
                 f.MinimizeBox = false;
@@ -631,7 +636,7 @@ namespace NightShift
                 f.ClientSize = new Size(S(600), S(500));
                 try { f.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-                var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 10, Padding = new Padding(S(16)) };
+                var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 10, Padding = new Padding(S(16)), BackColor = p.Surface };
                 layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(120)));
                 layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                 for (int i = 0; i < 10; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -654,15 +659,15 @@ namespace NightShift
 
                 // Clip preview (thumbnail + info)
                 layout.Controls.Add(new Label { Text = "Preview:", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 4, 8, 0) }, 0, 1);
-                var previewPanel = new Panel { Dock = DockStyle.Fill, Height = S(160), BorderStyle = BorderStyle.FixedSingle, BackColor = DesktopStyle.Rail };
-                var previewImg = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = DesktopStyle.Rail };
-                var previewInfo = new Label { Dock = DockStyle.Bottom, Height = S(60), TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(S(8)), ForeColor = DesktopStyle.Muted, Font = new Font("Segoe UI", 9f) };
+                var previewPanel = new Panel { Dock = DockStyle.Fill, Height = S(160), BorderStyle = BorderStyle.FixedSingle, BackColor = p.Rail };
+                var previewImg = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = p.Rail };
+                var previewInfo = new Label { Dock = DockStyle.Bottom, Height = S(60), TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(S(8)), ForeColor = p.Muted, Font = new Font("Segoe UI", 9f) };
                 previewPanel.Controls.Add(previewImg);
                 previewPanel.Controls.Add(previewInfo);
                 layout.Controls.Add(previewPanel, 1, 1);
 
                 // Duration label (will be filled after probing)
-                var durLabel = new Label { Text = "Duration: unknown", AutoSize = true, ForeColor = DesktopStyle.Muted, Anchor = AnchorStyles.Left, Padding = new Padding(0, 4, 8, 0) };
+                var durLabel = new Label { Text = "Duration: unknown", AutoSize = true, ForeColor = p.Muted, Anchor = AnchorStyles.Left, Padding = new Padding(0, 4, 8, 0) };
                 layout.Controls.Add(new Label(), 0, 2); // empty label cell
                 layout.Controls.Add(durLabel, 1, 2);
 
@@ -993,12 +998,13 @@ namespace NightShift
 
         static void RunExport(IWin32Window owner, string ffmpeg, string args, Func<int, int> S)
         {
+            var p = DesktopStyle.Current;
             var logForm = new Form
             {
                 Text = "Exporting...",
                 Font = new Font("Segoe UI", 10f),
-                BackColor = Color.White,
-                ForeColor = DesktopStyle.Ink,
+                BackColor = p.Surface,
+                ForeColor = p.Ink,
                 FormBorderStyle = FormBorderStyle.Sizable,
                 MaximizeBox = true,
                 MinimizeBox = true,
@@ -1008,7 +1014,7 @@ namespace NightShift
             };
             try { logForm.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(S(12)) };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(S(12)), BackColor = p.Surface };
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, S(44)));
             logForm.Controls.Add(layout);
@@ -1021,8 +1027,8 @@ namespace NightShift
                 ScrollBars = ScrollBars.Both,
                 Dock = DockStyle.Fill,
                 Font = new Font("Consolas", 9.5f),
-                BackColor = DesktopStyle.Rail,
-                ForeColor = DesktopStyle.Ink,
+                BackColor = p.TextBoxBack,
+                ForeColor = p.TextBoxFore,
                 BorderStyle = BorderStyle.None
             };
             layout.Controls.Add(logBox, 0, 0);

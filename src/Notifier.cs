@@ -10,7 +10,7 @@ using System.Threading.Tasks;                   // sending in the background
 namespace NightShift
 {
     /// The kinds of alert, so each can be switched on or off.
-    public enum AlertKind { JobDone, JobFailed, QueueDone, Test }
+    public enum AlertKind { JobDone, JobFailed, QueueDone, MorningReport, Test }
 
     /// One web message, ready to send (or to show, for testing).
     public class WebAlert
@@ -45,6 +45,7 @@ namespace NightShift
                 case AlertKind.JobDone: return cfg.AlertOnJobDone;
                 case AlertKind.JobFailed: return cfg.AlertOnJobFailed;
                 case AlertKind.QueueDone: return cfg.AlertOnQueueDone;
+                case AlertKind.MorningReport: return cfg.AlertMorningReport;  // its own switch, not "queue finished"
                 default: return true;                                    // test alerts always go
             }
         }
