@@ -11,9 +11,11 @@
     <Copyright>MIT License</Copyright>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tools\clipper\.venv\**;private\**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="System.Management" Version="10.0.0" />    <Compile Include="src\*.cs" />
     <None Update="examples\*.*" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="tools\clipper\*.py;tools\clipper\requirements.txt;tools\clipper\README.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -1,0 +1,679 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.VisualBasic.FileIO;
+
+namespace NightShift
+{
+    sealed class ClipsPage : UserControl
+    {
+        readonly Func<int, int> S;
+        readonly Panel viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+        readonly FlowLayoutPanel toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true };
+        readonly FlowLayoutPanel runsPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false
+        };
+        readonly Font headingFont = new Font("Segoe UI Semibold", 12f);
+        readonly Font titleFont = new Font("Segoe UI Semibold", 10f);
+        readonly Action refreshRuns;
+        readonly Func<string> clipperPython;
+        readonly List<string> picked = new();
+        readonly Dictionary<string, string> selectedVariants = new(StringComparer.OrdinalIgnoreCase);
+        readonly List<CheckBox> picks = new();
+        readonly List<DesktopButton> deleteButtons = new();
+        readonly DesktopButton combineButton, clearButton, cancelCombine;
+        readonly Label combineStatus;
+        CancellationTokenSource refresh;
+        CancellationTokenSource combining;
+        Task thumbnailWork = Task.CompletedTask;
+        readonly Dictionary<string, LiveChatPanel> liveChats = new(StringComparer.OrdinalIgnoreCase);
+        bool loadingRuns;
+        bool deleting;
+        string clipsFolder, runningFolder, ffmpegPath;
+
+        public ClipsPage(Func<int, int> scale, Action newJob, Action liveWatch, Action refreshRuns, Action openFolder,
+            Func<string> clipperPython)
+        {
+            S = scale;
+            this.refreshRuns = refreshRuns;
+            this.clipperPython = clipperPython;
+            Padding = new Padding(S(30), 0, S(30), S(12));
+            toolbar.Padding = new Padding(0, 0, 0, S(10));
+            AddButton(toolbar, "New clip job", 121, newJob, ButtonStyle.Primary);
+            AddButton(toolbar, "Live watch", 100, liveWatch);
+            AddButton(toolbar, "Refresh", 82, refreshRuns);
+            AddButton(toolbar, "Open clips folder", 138, openFolder);
+            combineButton = AddButton(toolbar, "Combine (0)", 112, StartCombine);
+            clearButton = AddButton(toolbar, "Clear", 62, ClearPicks);
+            combineStatus = TextLabel("", "muted");
+            combineStatus.Margin = new Padding(S(5), S(8), S(5), 0);
+            toolbar.Controls.Add(combineStatus);
+            cancelCombine = AddButton(toolbar, "Cancel", 78, () => combining?.Cancel());
+            foreach (var button in toolbar.Controls.OfType<DesktopButton>())
+                button.Margin = new Padding(0, 0, S(5), S(4));
+            UpdateActions();
+            viewport.Controls.Add(runsPanel);
+            Controls.Add(viewport);
+            Controls.Add(toolbar);
+            viewport.ClientSizeChanged += (s, e) => ResizeRuns();
+            VisibleChanged += (s, e) => UpdateChatTimer();
+            DesktopStyle.FollowThemeNatively(viewport);
+            DesktopStyle.ThemeChanged += ApplyTheme;
+            ApplyTheme();
+        }
+
+        public async void RefreshRuns(string folder, string ffmpeg, string runningFolder)
+        {
+            clipsFolder = folder;
+            ffmpegPath = ffmpeg;
+            this.runningFolder = runningFolder;
+            if (deleting) return;
+            refresh?.Cancel();
+            loadingRuns = true;
+            foreach (var chat in liveChats.Values) chat.Stop();
+            using var request = new CancellationTokenSource();
+            refresh = request;
+            var token = request.Token;
+            try
+            {
+                var (runs, combined) = await Task.Run(() => (ClipLibrary.Load(folder, runningFolder), ClipLibrary.LoadCombined(folder)), token);
+                token.ThrowIfCancellationRequested();
+                var pictures = ShowRuns(runs, combined);
+                loadingRuns = false;
+                UpdateChatTimer();
+                foreach (var (show, run, clip, variant) in pictures)
+                {
+                    var work = Task.Run(() => LoadThumbnail(ffmpeg, run, clip, variant, token), token);
+                    thumbnailWork = work;
+                    var image = await work;
+                    if (token.IsCancellationRequested) image?.Dispose();
+                    else show(variant, image);
+                    token.ThrowIfCancellationRequested();
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            finally
+            {
+                if (refresh == request) refresh = null;
+            }
+        }
+
+        List<(Action<ClipVariant, Image> show, ClipRun run, LibraryClip clip, ClipVariant variant)> ShowRuns(
+            IReadOnlyList<ClipRun> runs, IReadOnlyList<string> combined)
+        {
+            var pictures = new List<(Action<ClipVariant, Image>, ClipRun, LibraryClip, ClipVariant)>();
+            var scroll = viewport.AutoScrollPosition;
+            runsPanel.SuspendLayout();
+            // Keep the active panel's read position and scroll state across clip refreshes.
+            foreach (var chat in liveChats.Values) chat.Parent?.Controls.Remove(chat);
+            var attachedChats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var available = runs.Where(run => run.Status is ClipRunStatus.Done or ClipRunStatus.Stopped).SelectMany(run => run.Clips)
+                .SelectMany(clip => clip.Variants).Select(variant => variant.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            picked.RemoveAll(path => !available.Contains(path));
+            var paired = runs.SelectMany(run => run.Clips).Where(clip => clip.Variants.Count > 1)
+                .Select(clip => clip.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in selectedVariants.Keys.Where(key => !paired.Contains(key)).ToArray())
+                selectedVariants.Remove(key);
+            picks.Clear();
+            deleteButtons.Clear();
+            while (runsPanel.Controls.Count > 0) runsPanel.Controls[0].Dispose();
+            if (combined.Count > 0) ShowCombined(combined);
+            if (runs.Count == 0 && combined.Count == 0)
+                runsPanel.Controls.Add(TextLabel("No clips yet. Click New clip job, paste a video link, and start the queue.", "muted"));
+            foreach (var run in runs)
+            {
+                var section = new FlowLayoutPanel
+                {
+                    AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown,
+                    WrapContents = false, Margin = new Padding(0, 0, 0, S(22))
+                };
+                section.Controls.Add(TextLabel(run.Title, font: headingFont));
+                if (Uri.TryCreate(run.Source, UriKind.Absolute, out var url) && (url.Scheme == "https" || url.Scheme == "http"))
+                {
+                    var link = new LinkLabel
+                    {
+                        Text = run.Source, AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 0, 0, S(3))
+                    };
+                    link.LinkClicked += (s, e) => RunAction(() => Open(url.AbsoluteUri));
+                    section.Controls.Add(link);
+                }
+                string status = run.Status == ClipRunStatus.NotStarted ? "Not started" : run.Status.ToString();
+                int count = run.Clips.Count;
+                string date = run.Date.ToString("MMM d, yyyy", CultureInfo.CurrentCulture);
+                var info = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty };
+                info.Controls.Add(TextLabel(date + "  ·  " + count + (count == 1 ? " clip  ·  " : " clips  ·  ") + status, run.Status));
+                if (run.Live && run.Status == ClipRunStatus.Running)
+                {
+                    var live = TextLabel("LIVE", "live", titleFont);
+                    live.Margin = new Padding(S(8), 0, 0, S(3));
+                    info.Controls.Add(live);
+                }
+                AddDeleteButton(info, "Delete run", 90, run, () => DeleteRequested(run, null, run.Folder));
+                section.Controls.Add(info);
+                if (count > 0)
+                {
+                    var grid = new FlowLayoutPanel
+                    {
+                        AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, S(6), 0, 0)
+                    };
+                    grid.SuspendLayout();
+                    foreach (var clip in run.Clips)
+                    {
+                        grid.Controls.Add(BuildCard(run, clip, out var show));
+                        foreach (var variant in clip.Variants) pictures.Add((show, run, clip, variant));
+                    }
+                    grid.ResumeLayout(false);
+                    section.Controls.Add(grid);
+                }
+                if (run.Live && run.Status == ClipRunStatus.Running)
+                {
+                    if (!liveChats.TryGetValue(run.Folder, out var chat))
+                    {
+                        chat = new LiveChatPanel(run.Folder, S);
+                        liveChats.Add(run.Folder, chat);
+                    }
+                    section.Controls.Add(chat);
+                    attachedChats.Add(run.Folder);
+                }
+                runsPanel.Controls.Add(section);
+            }
+            foreach (string key in liveChats.Keys.Where(key => !attachedChats.Contains(key)).ToArray())
+            {
+                liveChats[key].Dispose();
+                liveChats.Remove(key);
+            }
+            ResizeRuns();
+            UpdateActions();
+            ApplyTheme();
+            runsPanel.ResumeLayout();
+            viewport.AutoScrollPosition = new Point(-scroll.X, -scroll.Y);
+            return pictures;
+        }
+
+        void UpdateChatTimer()
+        {
+            foreach (var chat in liveChats.Values)
+            {
+                if (Visible && !loadingRuns) chat.Start();
+                else chat.Stop();
+            }
+        }
+
+        void ShowCombined(IReadOnlyList<string> paths)
+        {
+            var section = new FlowLayoutPanel
+            {
+                AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = new Padding(0, 0, 0, S(22))
+            };
+            section.Controls.Add(TextLabel("Combined", font: headingFont));
+            foreach (string path in paths)
+            {
+                var row = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 0, 0, S(5)) };
+                var label = TextLabel(Path.GetFileNameWithoutExtension(path), font: titleFont);
+                label.AutoSize = false;
+                label.Size = new Size(S(245), S(32));
+                label.TextAlign = ContentAlignment.MiddleLeft;
+                label.AutoEllipsis = true;
+                row.Controls.Add(label);
+                AddButton(row, "Play", 54, () => Open(path), ButtonStyle.Primary);
+                AddButton(row, "Folder", 62, () => ShowInFolder(path));
+                AddDeleteButton(row, "Delete", 64, null, () => DeleteRequested(null, null, path));
+                section.Controls.Add(row);
+            }
+            runsPanel.Controls.Add(section);
+        }
+
+        void AddDeleteButton(FlowLayoutPanel row, string title, int width, ClipRun run, Action click)
+        {
+            var button = AddButton(row, title, width, click, last: true);
+            if (run?.CanDelete == false)
+            {
+                button.Enabled = false;
+                var tip = new ToolTip();
+                tip.SetToolTip(button, "Stop the job first");
+                tip.SetToolTip(row, "Stop the job first"); // the disabled button cannot receive hover
+                row.Disposed += (s, e) => tip.Dispose();
+            }
+            else deleteButtons.Add(button);
+        }
+
+        bool CanDelete(ClipRun run) => run == null ||
+            (run.CanDelete && !ClipLibrary.RunningFolders(runningFolder).Contains(Path.GetFullPath(run.Folder)));
+
+        async void DeleteRequested(ClipRun run, LibraryClip clip, string path)
+        {
+            if (deleting || combining != null || !CanDelete(run)) return;
+            string title = clip?.Title ?? Path.GetFileNameWithoutExtension(path);
+            string message = run != null && clip == null
+                ? $"Move this run and its {run.Clips.Count} clips to the Recycle Bin?"
+                : $"Move '{title}' to the Recycle Bin?";
+            if (!ClipDialogs.Confirm(this, S, message) || !CanDelete(run)) return;
+
+            deleting = true;
+            UpdateActions();
+            try
+            {
+                refresh?.Cancel();
+                try { await thumbnailWork; } catch (OperationCanceledException) { }
+                if (IsDisposed) return;
+                if (!CanDelete(run)) throw new IOException("Stop the job first");
+                if (!Environment.UserInteractive || new DriveInfo(Path.GetPathRoot(path)).DriveType != DriveType.Fixed)
+                    throw new IOException("Moving clips to the Recycle Bin requires a local fixed drive in an interactive Windows session.");
+                if (run == null) RecycleFile(path);
+                else if (clip == null)
+                    FileSystem.DeleteDirectory(path, UIOption.AllDialogs, RecycleOption.SendToRecycleBin, UICancelOption.ThrowException);
+                else await RecycleClip(run, clip);
+            }
+            catch (OperationCanceledException) { } // Windows canceled the Recycle Bin operation
+            catch (Exception ex) when (IsActionError(ex))
+            {
+                if (!IsDisposed) ClipDialogs.Error(this, S, ex.Message);
+            }
+            finally
+            {
+                deleting = false;
+                if (!IsDisposed)
+                {
+                    UpdateActions();
+                    refreshRuns();
+                }
+            }
+        }
+
+        async Task RecycleClip(ClipRun run, LibraryClip clip)
+        {
+            if (!clip.Variants.Any(variant => File.Exists(variant.FilePath))) throw new IOException("This clip is no longer on disk.");
+            ClipLibrary.SetDeleted(run.Folder, clip.Number, true);
+            try { ClipLibrary.RecycleClipFiles(run.Folder, clip, RecycleFile); }
+            catch
+            {
+                if (clip.Variants.Any(variant => File.Exists(variant.FilePath))) ClipLibrary.SetDeleted(run.Folder, clip.Number, false);
+                throw;
+            }
+            finally
+            {
+                await RunClipper(new[] { "--rebuild-review", run.Folder }, CancellationToken.None);
+            }
+        }
+
+        // Keep Windows confirmations enabled if the Shell cannot recycle the item.
+        static void RecycleFile(string path) =>
+            FileSystem.DeleteFile(path, UIOption.AllDialogs, RecycleOption.SendToRecycleBin, UICancelOption.ThrowException);
+
+        static void ShowInFolder(string path)
+        {
+            using var process = Process.Start("explorer.exe", "/select,\"" + path + "\"");
+        }
+
+        void ClearPicks()
+        {
+            picked.Clear();
+            foreach (var check in picks) check.Checked = false;
+            UpdateActions();
+        }
+
+        void UpdateActions()
+        {
+            bool idle = !deleting && combining == null;
+            combineButton.Text = $"Combine ({picked.Count})";
+            combineButton.Enabled = idle && picked.Count >= 2;
+            clearButton.Enabled = idle && picked.Count > 0;
+            cancelCombine.Visible = combining != null;
+            foreach (var check in picks) check.Enabled = idle;
+            foreach (var button in deleteButtons) button.Enabled = idle;
+        }
+
+        async void StartCombine()
+        {
+            if (deleting || combining != null || picked.Count < 2) return;
+            var choice = ClipDialogs.Combine(this, S, picked.ToArray());
+            if (choice == null) return;
+            var (name, paths) = choice.Value;
+            string folder = ClipLibrary.CombinedFolder(clipsFolder);
+            string output = Path.Combine(folder, name);
+            string temp = Path.Combine(folder, ".partial-" + Guid.NewGuid().ToString("N") + ".mp4");
+            using var request = new CancellationTokenSource();
+            combining = request;
+            combineStatus.Text = "Preparing clips...";
+            UpdateActions();
+            try
+            {
+                if (paths.Any(path => !picked.Contains(path, StringComparer.OrdinalIgnoreCase)))
+                    throw new IOException("A selected clip is no longer available. Pick the clips again.");
+                if (File.Exists(output)) throw new IOException("A combined video already has that name.");
+                var args = new[] { "--ffmpeg", ffmpegPath, "--combine-temp", temp, "--combine", output }.Concat(paths);
+                await RunClipper(args, request.Token, line =>
+                {
+                    if (!IsDisposed && line.StartsWith("Combine ", StringComparison.Ordinal)) combineStatus.Text = line;
+                });
+                if (!IsDisposed)
+                {
+                    combineStatus.Text = "Combined video ready";
+                    ClearPicks();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (!IsDisposed) combineStatus.Text = File.Exists(output) ? "Combined video ready" : "Combine canceled";
+            }
+            catch (Exception ex) when (IsActionError(ex))
+            {
+                if (!IsDisposed)
+                {
+                    combineStatus.Text = "";
+                    ClipDialogs.Error(this, S, ex.Message);
+                }
+            }
+            finally
+            {
+                try { File.Delete(temp); } // Python may have been killed before its cleanup block ran
+                catch (Exception ex) when (IsActionError(ex))
+                {
+                    if (!IsDisposed) ClipDialogs.Error(this, S, "Could not remove the temporary video. " + ex.Message);
+                }
+                combining = null;
+                if (!IsDisposed)
+                {
+                    UpdateActions();
+                    refreshRuns();
+                }
+            }
+        }
+
+        async Task RunClipper(IEnumerable<string> args, CancellationToken token, Action<string> progress = null)
+        {
+            var start = new ProcessStartInfo(clipperPython())
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+            };
+            start.Environment["PYTHONIOENCODING"] = "utf-8";
+            start.ArgumentList.Add("-u");
+            start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "tools", "clipper", "clipper.py"));
+            foreach (string arg in args) start.ArgumentList.Add(arg);
+            using var process = Process.Start(start) ?? throw new IOException("Could not start Clipper.");
+            string failure = null;
+            async Task ReadOutput()
+            {
+                while (await process.StandardOutput.ReadLineAsync() is string line)
+                {
+                    if (line.StartsWith("RESULT: FAIL ", StringComparison.Ordinal)) failure = line[13..];
+                    progress?.Invoke(line);
+                }
+            }
+            var stdout = ReadOutput();
+            var stderr = process.StandardError.ReadToEndAsync();
+            try { await process.WaitForExitAsync(token); }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                await process.WaitForExitAsync();
+                throw;
+            }
+            finally { await Task.WhenAll(stdout, stderr); }
+            if (process.ExitCode != 0)
+                throw new IOException(failure ?? (string.IsNullOrWhiteSpace(stderr.Result) ? "Clipper could not finish." : stderr.Result.Trim()));
+        }
+
+        static bool IsActionError(Exception ex) => ex is IOException || ex is UnauthorizedAccessException ||
+            ex is System.Runtime.InteropServices.ExternalException || ex is ArgumentException || ex is InvalidOperationException;
+
+        Control BuildCard(ClipRun run, LibraryClip clip, out Action<ClipVariant, Image> show)
+        {
+            var card = new FlowLayoutPanel
+            {
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown,
+                WrapContents = false, Margin = new Padding(0, 0, S(10), S(10)), Padding = new Padding(S(10)), Tag = "card"
+            };
+            int width = S(190);
+            var thumbnail = new PictureBox
+            {
+                Size = new Size(width, width * 16 / 9), SizeMode = PictureBoxSizeMode.Zoom, Margin = new Padding(0, 0, 0, S(7)),  // 9:16, like the clips
+                AccessibleName = "Thumbnail for " + clip.Title
+            };
+            var selected = selectedVariants.TryGetValue(clip.FilePath, out string saved)
+                ? clip.Variants.FirstOrDefault(variant => variant.Layout == saved) ?? clip.Variants[0] : clip.Variants[0];
+            var images = new Dictionary<ClipVariant, Image>();
+            thumbnail.Disposed += (s, e) =>
+            {
+                foreach (var image in images.Values) image?.Dispose();
+            };
+            show = (variant, image) =>
+            {
+                if (thumbnail.IsDisposed) { image?.Dispose(); return; }
+                images[variant] = image;
+                if (variant == selected) thumbnail.Image = image;
+            };
+            if (clip.Variants.Count > 1)
+            {
+                var toggle = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, S(4)) };
+                var buttons = new List<DesktopButton>();
+                foreach (var variant in clip.Variants)
+                {
+                    var button = AddButton(toggle, variant.Layout == "split" ? "Split" : "Fit", 59, () =>
+                    {
+                        selected = variant;
+                        selectedVariants[clip.FilePath] = selected.Layout;
+                        thumbnail.Image = images.GetValueOrDefault(selected);
+                        for (int i = 0; i < buttons.Count; i++)
+                            buttons[i].Style = clip.Variants[i] == selected ? ButtonStyle.Primary : ButtonStyle.Secondary;
+                        foreach (var item in buttons) item.Invalidate();
+                    }, variant == selected ? ButtonStyle.Primary : ButtonStyle.Secondary);
+                    button.Height = S(26);
+                    buttons.Add(button);
+                }
+                card.Controls.Add(toggle);
+            }
+            card.Controls.Add(thumbnail);
+            if (run.Status is ClipRunStatus.Done or ClipRunStatus.Stopped)
+            {
+                var check = new CheckBox
+                {
+                    Size = new Size(S(21), S(21)), Location = new Point(S(5), S(5)), FlatStyle = FlatStyle.Flat,
+                    UseVisualStyleBackColor = false, AccessibleName = "Pick " + clip.Title + " to combine",
+                    Checked = clip.Variants.Any(variant => picked.Contains(variant.FilePath, StringComparer.OrdinalIgnoreCase))
+                };
+                check.CheckedChanged += (s, e) =>
+                {
+                    if (check.Checked) picked.Add(selected.FilePath);
+                    else picked.RemoveAll(path => clip.Variants.Any(variant => string.Equals(path, variant.FilePath, StringComparison.OrdinalIgnoreCase)));
+                    UpdateActions();
+                };
+                thumbnail.Controls.Add(check);
+                picks.Add(check);
+            }
+            var title = TextLabel(clip.Title, font: titleFont);
+            title.AutoSize = false;                                    // two lines, so every card is the same height
+            title.Size = new Size(width, titleFont.Height * 2 + S(2));
+            title.AutoEllipsis = true;
+            card.Controls.Add(title);
+
+            string duration = "Length unavailable";
+            if (clip.Duration > 0 && clip.Duration < TimeSpan.MaxValue.TotalSeconds)
+            {
+                var length = TimeSpan.FromSeconds(Math.Round(clip.Duration));
+                duration = length.TotalHours >= 1 ? length.ToString(@"h\:mm\:ss") : length.ToString(@"m\:ss");
+            }
+            string score = clip.Score.HasValue ? "Score " + clip.Score.Value.ToString("0.###") : "Score unavailable";
+            var metadata = TextLabel(duration + "  ·  " + score, "muted");
+            metadata.MaximumSize = new Size(width, 0);
+            card.Controls.Add(metadata);
+            var reason = TextLabel(clip.Reason ?? "", "muted");          // always there (maybe empty) to keep cards even
+            reason.AutoSize = false;
+            reason.Size = new Size(width, Font.Height * 2 + S(2));
+            reason.AutoEllipsis = true;
+            card.Controls.Add(reason);
+            var tips = new ToolTip();                                   // the full title and reason on hover
+            tips.SetToolTip(title, clip.Title);
+            if (!string.IsNullOrWhiteSpace(clip.Reason)) tips.SetToolTip(reason, clip.Reason);
+            card.Disposed += (s, e) => tips.Dispose();
+
+            var actions = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, S(4), 0, 0) };
+            AddButton(actions, "Play", 42, () => Open(selected.FilePath), ButtonStyle.Primary);
+            AddButton(actions, "Folder", 47, () => ShowInFolder(selected.FilePath));
+            AddButton(actions, "Copy", 40, () => Clipboard.SetText(ClipLibrary.ShareText(clip)));   // description, credit and hashtags
+            AddDeleteButton(actions, "Delete", 46, run, () => DeleteRequested(run, clip, clip.FilePath));
+            card.Controls.Add(actions);
+            return card;
+        }
+
+        void ResizeRuns()
+        {
+            int width = Math.Max(1, viewport.ClientSize.Width - SystemInformation.VerticalScrollBarWidth);
+            var limit = new Size(width, 0); // reserve space so adding a scrollbar does not move the cards
+            foreach (Control run in runsPanel.Controls)
+            {
+                run.MaximumSize = limit;
+                foreach (Control row in run.Controls) row.MaximumSize = limit;
+            }
+            foreach (var chat in liveChats.Values) chat.Width = Math.Min(S(650), width);
+        }
+
+        Label TextLabel(string text, object tone = null, Font font = null) => new Label
+        {
+            Text = text, AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 0, 0, S(3)),
+            Tag = tone, Font = font ?? Font
+        };
+
+        DesktopButton AddButton(FlowLayoutPanel row, string text, int width, Action click, ButtonStyle style = ButtonStyle.Secondary, bool last = false)
+        {
+            var button = new DesktopButton
+            {
+                Text = text, Style = style, Size = new Size(S(width), S(32)), Margin = new Padding(0, 0, last ? 0 : S(5), 0)
+            };
+            button.Click += (s, e) => RunAction(click);
+            row.Controls.Add(button);
+            return button;
+        }
+
+        void RunAction(Action action)
+        {
+            try { action(); }
+            catch (Exception ex) when (IsActionError(ex))
+            {
+                ClipDialogs.Error(this, S, ex.Message);
+            }
+        }
+
+        static void Open(string target)
+        {
+            using var process = Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+        }
+
+        static Image LoadThumbnail(string ffmpeg, ClipRun run, LibraryClip clip, ClipVariant variant, CancellationToken token)
+        {
+            try
+            {
+                string cache = ClipLibrary.ThumbnailPath(run.Folder, clip.Number, variant);
+                string folder = Path.GetDirectoryName(cache);
+                if (File.Exists(cache) && File.GetLastWriteTimeUtc(cache) >= File.GetLastWriteTimeUtc(variant.FilePath))
+                {
+                    var image = ReadThumbnail(cache);
+                    if (image != null) return image;
+                }
+
+                Directory.CreateDirectory(folder);
+                string temp = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".jpg");
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    var start = new ProcessStartInfo(ffmpeg) { UseShellExecute = false, CreateNoWindow = true };
+                    string midpoint = (clip.Duration / 2).ToString("0.###", CultureInfo.InvariantCulture);
+                    foreach (string arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", midpoint,
+                        "-i", variant.FilePath, "-frames:v", "1", "-vf", "scale=-2:320", "-threads", "1", temp })
+                        start.ArgumentList.Add(arg);
+                    using var process = Process.Start(start);
+                    if (process == null) return null;
+                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                    try { process.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult(); }
+                    catch (OperationCanceledException)
+                    {
+                        try { process.Kill(); } catch (InvalidOperationException) { }
+                        process.WaitForExit();
+                        return null;
+                    }
+                    if (process.ExitCode != 0 || !File.Exists(temp)) return null;
+                    File.Move(temp, cache, true); // publish only a complete JPEG
+                    return ReadThumbnail(cache);
+                }
+                finally { File.Delete(temp); }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is Win32Exception)
+            {
+                return null; // missing FFmpeg or unreadable clip: keep the placeholder
+            }
+        }
+
+        static Image ReadThumbnail(string path)
+        {
+            try
+            {
+                using var image = Image.FromFile(path);
+                return new Bitmap(image); // release the file before the picture is shown
+            }
+            catch (ArgumentException) { return null; } // a damaged cache entry can be rebuilt
+            catch (OutOfMemoryException) { return null; } // GDI+ can report a bad JPEG this way
+        }
+
+        void ApplyTheme()
+        {
+            var p = DesktopStyle.Current;
+            void Recolor(Control control, Color background)
+            {
+                if (control is LiveChatPanel chat)
+                {
+                    chat.ApplyTheme();
+                    return;
+                }
+                control.BackColor = control is PictureBox ? p.Line : Equals(control.Tag, "card") ? p.Rail : background;
+                control.ForeColor = control.Tag switch
+                {
+                    "muted" or ClipRunStatus.NotStarted or ClipRunStatus.Stopped => p.Muted,
+                    ClipRunStatus.Done => p.StatusDone,
+                    ClipRunStatus.Running => p.StatusRunning,
+                    "live" or ClipRunStatus.Failed => p.StatusFailed,
+                    _ => p.Ink
+                };
+                if (control is LinkLabel link)
+                    link.LinkColor = link.VisitedLinkColor = link.ActiveLinkColor = p.PrimaryFill;
+                if (control is CheckBox check)
+                {
+                    check.BackColor = p.Rail;
+                    check.FlatAppearance.BorderColor = p.Muted;
+                    check.FlatAppearance.CheckedBackColor = p.Selected;
+                }
+                foreach (Control child in control.Controls) Recolor(child, control.BackColor);
+            }
+            Recolor(this, p.Surface);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                DesktopStyle.ThemeChanged -= ApplyTheme;
+                refresh?.Cancel();
+                combining?.Cancel();
+                foreach (var chat in liveChats.Values) chat.Dispose();
+                liveChats.Clear();
+            }
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                headingFont.Dispose();
+                titleFont.Dispose();
+            }
+        }
+    }
+}

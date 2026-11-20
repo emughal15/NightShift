@@ -50,6 +50,7 @@ namespace NightShift
         DateTime launchAt;                                               // when the next job may start
         Job pending;                                                     // the job about to start
         double workedSeconds;                                            // seconds of jobs in a row since the last break
+        bool finishedLiveJob;                                            // let the last live job finish its output check
         DateTime lastWorkTick = DateTime.MinValue;                       // the last second a job was running
         DateTime lowGpuSince = DateTime.MinValue;                        // when the GPU went (almost) idle during this job
         bool idleWarned;                                                 // already warned about it for this job
@@ -170,6 +171,7 @@ namespace NightShift
         public void Start()                                               // the Start (and Resume) button
         {
             if (Active) return;                                           // already going
+            finishedLiveJob = false;
             EnsureSession();                                              // new session (also after last night's report)
             EndPause();                                                   // end any pause from previous state
             State = QueueState.Running;                                   // go
@@ -248,8 +250,8 @@ namespace NightShift
         public void Tick()
         {
             DateTime now = DateTime.Now;
-            if (Active) CheckHours(now);                                  // run hours first: they beat everything else
-            if (State == QueueState.Running || State == QueueState.WaitingForGame) CheckGames(now);  // then games
+            bool liveSchedule = Active && BypassesSchedule();
+            CheckSchedule(now, liveSchedule);
             if (State == QueueState.Resting && now >= RestUntil)          // the GPU break is over
             {
                 EndPause();
@@ -300,7 +302,11 @@ namespace NightShift
             {
                 if (lastWorkTick != DateTime.MinValue && (now - lastWorkTick).TotalSeconds >= RestSeconds())
                     workedSeconds = 0;                                    // the GPU already had a long enough break (game, pause...)
-                if (State == QueueState.Running && proc == null) StartNext(now);  // nothing running: start the next one
+                if (State == QueueState.Running && proc == null)
+                {
+                    if (liveSchedule && !BypassesSchedule()) CheckSchedule(now, false);  // a live job just ended
+                    if (State == QueueState.Running) StartNext(now);
+                }
             }
             WatchChecks(now);                                             // finished output checks
             KeepAwake.Set(cfg.KeepAwake && (Active || checks.Count > 0)); // awake while there's work or waiting for it
@@ -308,6 +314,27 @@ namespace NightShift
         }
 
         double RestSeconds() { return Math.Max(1, cfg.RestMinutes) * 60 * TimeScale; }  // how long a GPU break lasts, in seconds
+
+        bool BypassesSchedule() =>
+            (Current ?? pending ?? cfg.Jobs.Find(j => JobStatus.CanRun(j.Status)))?.KeepRunningDuringGames ?? finishedLiveJob;
+
+        void CheckSchedule(DateTime now, bool bypass)
+        {
+            if (bypass)
+            {
+                lastGameCheck = DateTime.MinValue;
+                if (State == QueueState.WaitingForHours || State == QueueState.WaitingForGame || State == QueueState.Resting)
+                {
+                    EndPause();
+                    GamesSeen = new List<string>();
+                    State = QueueState.Running;
+                    Fire();
+                }
+                return;
+            }
+            if (Active) CheckHours(now);                                  // run hours first, then games
+            if (State == QueueState.Running || State == QueueState.WaitingForGame) CheckGames(now);
+        }
 
         void CheckHours(DateTime now)                                     // pause outside the run hours, resume inside them
         {
@@ -386,6 +413,11 @@ namespace NightShift
                         Log(j.Name + " is already done (" + done + " exists).");
                         Fire();
                         if (PauseIfAsked(j)) return;                      // "pause after this one" counts for skipped jobs too
+                        if (j.KeepRunningDuringGames)
+                        {
+                            finishedLiveJob = true;
+                            return;                                      // recheck the schedule for the next job
+                        }
                         continue;
                     }
                     next = j;                                             // this one runs
@@ -403,7 +435,7 @@ namespace NightShift
                     Fire();
                     return;
                 }
-                if (cfg.RestAfterHours > 0 && workedSeconds >= cfg.RestAfterHours * 3600 * TimeScale)  // jobs ran long enough: GPU break
+                if (!next.KeepRunningDuringGames && cfg.RestAfterHours > 0 && workedSeconds >= cfg.RestAfterHours * 3600 * TimeScale)
                 {
                     workedSeconds = 0;
                     lastWorkTick = DateTime.MinValue;
@@ -569,7 +601,7 @@ namespace NightShift
                 StandardErrorEncoding = Encoding.UTF8,
             };
             string run = cfg.ProgramPath(job.Run);                        // the script or program, with a full path
-            string args = Environment.ExpandEnvironmentVariables(job.Arguments ?? "");  // its arguments, %VARS% filled in
+            string args = job.LaunchArguments();
             if (job.Type == JobType.Command)                              // a program
             {
                 psi.FileName = run;
@@ -581,6 +613,7 @@ namespace NightShift
                 psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + run + "\" " + args;
             }
             psi.WorkingDirectory = WorkFolder(job);                       // where it runs
+            if (!string.IsNullOrWhiteSpace(job.ClipReview)) psi.Environment["PYTHONIOENCODING"] = "utf-8";
 
             Directory.CreateDirectory(cfg.LogsFolder);                    // make the logs folder
             capture = new StreamWriter(new FileStream(CapturePath(job), FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false)) { AutoFlush = true };  // open the capture file
@@ -680,6 +713,7 @@ namespace NightShift
 
         void Finish(Job job, int code, string why)                        // a run ended by itself
         {
+            finishedLiveJob = job.KeepRunningDuringGames;
             if (code == 0)                                                // success
             {
                 job.Status = JobStatus.Done;
@@ -840,6 +874,11 @@ namespace NightShift
             var job = c.Job;
             string baseNote = (job.Note ?? "").Replace(", checking...", "");  // the note without "checking..."
             job.Note = baseNote + (pass ? ", check PASS" : ", check FAIL: " + Short(detail, 160));
+            if (pass && !string.IsNullOrWhiteSpace(job.ClipReview))
+            {
+                var result = Regex.Match(detail, job.KeepRunningDuringGames ? LiveWatchTemplate.ResultPattern : ClipperTemplate.ResultPattern);
+                if (result.Success) job.Note += ", " + result.Groups[1].Value + " clips made";  // also shown in the morning report
+            }
             // Record check result for morning report
             if (Session != null)
             {

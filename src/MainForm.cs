@@ -39,12 +39,15 @@ namespace NightShift
         readonly DesktopButton startBtn = new DesktopButton(), pauseBtn = new DesktopButton(), resumeBtn = new DesktopButton();
         readonly DesktopButton addBtn = new DesktopButton { Style = ButtonStyle.Primary }, editBtn = new DesktopButton(), removeBtn = new DesktopButton();
         readonly DesktopButton upBtn = new DesktopButton(), downBtn = new DesktopButton(), resetBtn = new DesktopButton();
-        readonly DesktopButton queueNav = new DesktopButton(), settingsNav = new DesktopButton();
+        readonly DesktopButton queueNav = new DesktopButton(), settingsNav = new DesktopButton(), clipsNav = new DesktopButton();
         readonly Panel queuePage = new Panel { Dock = DockStyle.Fill };
         readonly Label pageTitle = new Label();
         readonly Label emptyQueue = new Label();
         readonly ToolTip buttonTips = new ToolTip();
         SettingsPage settingsPage;
+        ClipsPage clipsPage;
+        string runningClipFolder;                                   // refresh the library when a Clipper run starts or stops
+        long lastClipsRefresh;
         readonly Label progressText = new Label();                   // "short14: 10/19, 1:02:11 elapsed..."
         readonly DesktopProgress bar = new DesktopProgress();         // the bar (drawn by us so it follows the theme)
         readonly TextBox jobLog = new TextBox(), events = new TextBox();  // the two log views
@@ -177,9 +180,13 @@ namespace NightShift
             };
             settingsPage.TestAlertRequested += (s, e) => TestAlerts();
             settingsPage.CancelRequested += (s, e) => ShowQueue();
+            clipsPage = new ClipsPage(S, () => AddFromTemplate(typeof(ClipperTemplate)), () => AddFromTemplate(typeof(LiveWatchTemplate)),
+                RefreshClips, OpenClipsFolder, () => ClipperTemplate.PythonFor(cfg))
+                { Dock = DockStyle.Fill, Visible = false };
 
             var pages = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = p.Surface };
             pages.Controls.Add(settingsPage);
+            pages.Controls.Add(clipsPage);
             pages.Controls.Add(queuePage);
             main.Controls.Add(pages, 0, 1);
             shell.Controls.Add(main, 2, 0);
@@ -192,7 +199,7 @@ namespace NightShift
             var sidebar = new Panel { BackColor = p.Rail, Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(S(11)) };
             var nav = new FlowLayoutPanel
             {
-                BackColor = p.Rail, Dock = DockStyle.Top, AutoSize = true,
+                BackColor = p.Rail, Dock = DockStyle.Top, AutoSize = true, TabIndex = 0,
                 FlowDirection = FlowDirection.TopDown, WrapContents = false
             };
             var brand = new Label
@@ -204,15 +211,23 @@ namespace NightShift
             nav.Controls.Add(brand);
             ConfigureNav(queueNav, "Queue", "\uE8FD", (s, e) => ShowQueue());
             ConfigureNav(settingsNav, "Settings", "\uE713", (s, e) => ShowSettings());
+            ConfigureNav(clipsNav, "Clips", "\uE714", (s, e) => ShowClips());
             queueNav.Selected = true;
             nav.Controls.Add(queueNav);
-            nav.Controls.Add(settingsNav);
+            nav.Controls.Add(clipsNav);
 
-            var folder = new DesktopButton { Dock = DockStyle.Bottom };
+            var bottomNav = new FlowLayoutPanel
+            {
+                BackColor = p.Rail, Dock = DockStyle.Bottom, AutoSize = true, TabIndex = 1,
+                FlowDirection = FlowDirection.TopDown, WrapContents = false
+            };
+            bottomNav.Controls.Add(settingsNav);
+            var folder = new DesktopButton { Dock = DockStyle.Bottom, TabIndex = 2 };
             ConfigureNav(folder, "Open folder", "\uE8A5", (s, e) => OpenFolder());
             buttonTips.SetToolTip(folder, "Open the folder with settings and logs");
             sidebar.Controls.Add(nav);
-            sidebar.Controls.Add(folder);
+            sidebar.Controls.Add(bottomNav);
+            sidebar.Controls.Add(folder);                             // dock the bottommost button first
             return sidebar;
         }
 
@@ -279,9 +294,12 @@ namespace NightShift
             var openOutputItem = new ToolStripMenuItem("Open Output Folder");
             openOutputItem.Click += (s, e) => OpenOutputFolder();
             jobMenu.Items.Add(openOutputItem);
-            jobMenu.Items.Add("Edit", null, (s, e) => EditJob());
-            jobMenu.Items.Add("Reset", null, (s, e) => ResetJob());
-            jobMenu.Items.Add("Remove", null, (s, e) => RemoveJob());
+            var openReviewItem = new ToolStripMenuItem("Open clip review");
+            openReviewItem.Click += (s, e) => OpenClipReview();
+            jobMenu.Items.Add(openReviewItem);
+            var editItem = jobMenu.Items.Add("Edit", null, (s, e) => EditJob());
+            var resetItem = jobMenu.Items.Add("Reset", null, (s, e) => ResetJob());
+            var removeItem = jobMenu.Items.Add("Remove", null, (s, e) => RemoveJob());
             jobMenu.Opening += (s, e) =>                                    // set up the menu for the job under the mouse
             {
                 var sel = Selected;
@@ -291,10 +309,12 @@ namespace NightShift
                 trimExportItem.Enabled = sel.Status == JobStatus.Done;       // only completed jobs
                 bool hasOutput = sel.Status == JobStatus.Done && HasResolvableOutput(sel);
                 openOutputItem.Enabled = hasOutput;
+                openReviewItem.Available = !string.IsNullOrWhiteSpace(sel.ClipReview);
+                openReviewItem.Enabled = sel.Status == JobStatus.Done && File.Exists(cfg.FullPath(sel.ClipReview));
                 if (!hasOutput) openOutputItem.ToolTipText = "No output file or folder found for this job.";
                 else openOutputItem.ToolTipText = null;
                 bool busy = sel == runner.Current;
-                jobMenu.Items[3].Enabled = jobMenu.Items[4].Enabled = jobMenu.Items[5].Enabled = jobMenu.Items[6].Enabled = !busy;  // can't edit/reset/remove the running job
+                editItem.Enabled = resetItem.Enabled = removeItem.Enabled = !busy;  // can't edit/reset/remove the running job
             };
             list.MouseDown += (s, e) =>                                     // a right-click also selects the row under the mouse
             {
@@ -421,9 +441,11 @@ namespace NightShift
         {
             ApplyConfiguredTheme();                                    // undo an unsaved theme preview from Settings
             settingsPage.Visible = false;
+            clipsPage.Visible = false;
             queuePage.Visible = true;
             queueNav.Selected = true;
             settingsNav.Selected = false;
+            clipsNav.Selected = false;
             pageTitle.Text = "Queue";
         }
 
@@ -432,10 +454,38 @@ namespace NightShift
             if (settingsPage.Visible) return;
             settingsPage.LoadFrom(cfg);
             queuePage.Visible = false;
+            clipsPage.Visible = false;
             settingsPage.Visible = true;
             queueNav.Selected = false;
             settingsNav.Selected = true;
+            clipsNav.Selected = false;
             pageTitle.Text = "Settings";
+        }
+
+        void ShowClips()
+        {
+            ApplyConfiguredTheme();                                 // undo an unsaved theme preview from Settings
+            queuePage.Visible = settingsPage.Visible = false;
+            clipsPage.Visible = true;
+            queueNav.Selected = settingsNav.Selected = false;
+            clipsNav.Selected = true;
+            pageTitle.Text = "Clips";
+            RefreshClips();
+        }
+
+        string ClipsFolder => Path.Combine(cfg.Folder, "clips");
+
+        void RefreshClips()
+        {
+            lastClipsRefresh = Environment.TickCount64;
+            string ffmpeg = cfg.ProgramPath(cfg.FfmpegPath);
+            clipsPage.RefreshRuns(ClipsFolder, ffmpeg == "" ? "ffmpeg.exe" : ffmpeg, runningClipFolder);
+        }
+
+        void OpenClipsFolder()
+        {
+            Directory.CreateDirectory(ClipsFolder);
+            using var process = Process.Start(new ProcessStartInfo(ClipsFolder) { UseShellExecute = true });
         }
 
         void LoadConfig()
@@ -451,7 +501,16 @@ namespace NightShift
             ApplyConfiguredTheme();                                     // apply theme from config (System/Light/Dark)
             runner = new Runner(cfg);                                  // the engine
             runner.Logged += AddEvent;                                 // its messages go to the events tab
-            runner.Changed += () => { Save(); RefreshAll(); };         // any change: save the file and redraw
+            runner.Changed += () =>
+            {
+                Save();
+                RefreshAll();
+                var activeClip = cfg.Jobs.FirstOrDefault(j => j.Status == JobStatus.Running && !string.IsNullOrWhiteSpace(j.ClipReview));
+                string folder = activeClip == null ? null : cfg.FullPath(activeClip.WorkingFolder);
+                if (string.Equals(runningClipFolder, folder, StringComparison.OrdinalIgnoreCase)) return;
+                runningClipFolder = folder;
+                if (clipsPage.Visible) RefreshClips();
+            };
             runner.Alerted += (kind, title, msg) =>                    // alerts: pop-up, Discord, ntfy
             {
                 popupReport = kind == AlertKind.MorningReport ? lastReportPath : null;  // what clicking this pop-up opens
@@ -494,6 +553,8 @@ namespace NightShift
                 if (gpuText.Text != words) gpuText.Text = words;
             }
             runner.Tick();                                             // let the engine work (includes morning report check)
+            if (clipsPage.Visible && runningClipFolder != null && runner.Current?.KeepRunningDuringGames == true &&
+                Environment.TickCount64 - lastClipsRefresh >= 15000) RefreshClips();
             if (runner.JobRunning && (DateTime.Now - lastSave).TotalSeconds >= 60) Save();  // save the elapsed time every minute
             UpdateLogView();                                           // new log lines
             RefreshAll();                                              // redraw
@@ -970,14 +1031,15 @@ namespace NightShift
             RefreshAll();
         }
 
-        void AddFromTemplate()                                         // "From template": a few fields in, a set of jobs out
+        void AddFromTemplate(Type initialTemplate = null)              // "From template": a few fields in, a set of jobs out
         {
-            var jobs = JobDialog.FromTemplate(this, cfg);
+            var jobs = JobDialog.FromTemplate(this, cfg, initialTemplate);
             if (jobs == null || jobs.Count == 0) return;               // cancelled
             cfg.Jobs.AddRange(jobs);                                   // add them to the end of the queue
             Save();
             AddEvent("Added " + jobs.Count + " job(s) from a template: " + string.Join(", ", jobs.Select(j => j.Name)) + ".");
             RefreshAll();
+            if (initialTemplate != null) ShowQueue();
             SelectRow(cfg.Jobs.Count - jobs.Count);
         }
 
@@ -1001,6 +1063,8 @@ namespace NightShift
         bool HasResolvableOutput(Job job)                           // can we find an output file or folder for this job?
         {
             if (job == null) return false;
+            if (!string.IsNullOrWhiteSpace(job.ClipReview))
+                return Directory.Exists(Path.GetDirectoryName(cfg.FullPath(job.ClipReview)));
             string doneFile = cfg.FullPath(job.DoneIfExists);
             if (!string.IsNullOrWhiteSpace(doneFile) && File.Exists(doneFile)) return true;
             if (!string.IsNullOrWhiteSpace(doneFile) && Directory.Exists(Path.GetDirectoryName(doneFile))) return true;
@@ -1015,7 +1079,11 @@ namespace NightShift
             string doneFile = cfg.FullPath(j.DoneIfExists);
             string targetPath = null;
 
-            if (!string.IsNullOrWhiteSpace(doneFile) && File.Exists(doneFile))
+            if (!string.IsNullOrWhiteSpace(j.ClipReview))
+            {
+                targetPath = Path.GetDirectoryName(cfg.FullPath(j.ClipReview));
+            }
+            else if (!string.IsNullOrWhiteSpace(doneFile) && File.Exists(doneFile))
             {
                 targetPath = doneFile;  // select the file
             }
@@ -1042,6 +1110,16 @@ namespace NightShift
             {
                 AddEvent("Could not open output folder: " + ex.Message);
             }
+        }
+
+        void OpenClipReview()
+        {
+            var job = Selected;
+            if (job == null || job.Status != JobStatus.Done) return;
+            string page = cfg.FullPath(job.ClipReview);
+            if (!File.Exists(page)) return;
+            try { Process.Start(new ProcessStartInfo(page) { UseShellExecute = true }); }
+            catch (Exception ex) { AddEvent("Could not open clip review: " + ex.Message); }
         }
 
         void SendAlert(Config settings, string title, string msg)     // one alert: a Windows pop-up and/or web messages

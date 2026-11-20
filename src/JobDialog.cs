@@ -246,13 +246,9 @@ namespace NightShift
         }
 
         /// The "Add from template" window: pick a template, fill in its few fields. Returns the new jobs, or null if cancelled.
-        public static System.Collections.Generic.List<Job> FromTemplate(IWin32Window owner, Config cfg)
+        public static System.Collections.Generic.List<Job> FromTemplate(IWin32Window owner, Config cfg, Type initialTemplate = null)
         {
-            if (cfg.Templates.Count == 0)                                        // nothing to pick from
-            {
-                MessageBox.Show(owner, "There are no templates yet.\n\nAdd one under \"Templates\" in nightshift.json (see the README and examples\\video-queue.json).", "NightShift");
-                return null;
-            }
+            var templates = cfg.TemplatesForPicker();
             using (var f = new Form())
             {
                 float k; using (var g = f.CreateGraphics()) k = g.DpiX / 96f;   // screen scale
@@ -275,7 +271,7 @@ namespace NightShift
                 f.Controls.Add(t);
 
                 var pick = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };  // the template list
-                foreach (var tp in cfg.Templates) pick.Items.Add(tp.Name);
+                foreach (var tp in templates) pick.Items.Add(tp.Name);
                 AddRow(t, "Template", pick, null);
                 var fieldsPanel = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = p.Surface };  // the template's fields
                 fieldsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -288,26 +284,72 @@ namespace NightShift
                 t.SetColumnSpan(preview, 2);
                 t.RowCount++;
 
-                var boxes = new System.Collections.Generic.Dictionary<string, TextBox>();  // one text box per field
+                var boxes = new Dictionary<string, Control>();                    // one input per field
+                void ApplyTheme()
+                {
+                    var palette = DesktopStyle.Current;
+                    f.BackColor = t.BackColor = fieldsPanel.BackColor = palette.Surface;
+                    f.ForeColor = palette.Ink;
+                    preview.ForeColor = palette.Muted;
+                    foreach (var box in boxes.Values)
+                    {
+                        box.BackColor = box is ComboBox ? palette.ComboBoxBack : palette.TextBoxBack;
+                        box.ForeColor = box is ComboBox ? palette.ComboBoxFore : palette.TextBoxFore;
+                    }
+                    pick.BackColor = palette.ComboBoxBack;
+                    pick.ForeColor = palette.ComboBoxFore;
+                }
                 Action showFields = () =>                                        // rebuild the field boxes for the chosen template
                 {
-                    var tp = cfg.Templates[pick.SelectedIndex];
+                    var tp = templates[pick.SelectedIndex];
+                    var clipper = tp as ClipperTemplate;
+                    var liveWatch = tp as LiveWatchTemplate;
                     fieldsPanel.SuspendLayout();
-                    fieldsPanel.Controls.Clear();
+                    while (fieldsPanel.Controls.Count > 0) fieldsPanel.Controls[0].Dispose();
                     fieldsPanel.RowCount = 0;
                     boxes.Clear();
                     foreach (var field in tp.Fields)
                     {
-                        var box = new TextBox { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle, AccessibleName = field };
+                        Control box;
+                        string value = clipper?.DefaultValue(field) ?? liveWatch?.DefaultValue(field) ?? "";
+                        bool clipTemplate = clipper != null || liveWatch != null;
+                        string[] choices = field switch
+                        {
+                            ClipperTemplate.UseAi when clipTemplate => new[] { "yes", "no" },
+                            ClipperTemplate.Layout when clipTemplate => new[] { "fit", "split", "crop", "both" },
+                            LiveWatchTemplate.Sensitivity when liveWatch != null => new[] { "normal", "low", "high" },
+                            _ => null
+                        };
+                        if (choices != null)
+                        {
+                            var choice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+                            choice.Items.AddRange(choices);
+                            choice.SelectedItem = value;
+                            box = choice;
+                        }
+                        else box = new TextBox
+                        {
+                            BorderStyle = BorderStyle.FixedSingle, Text = value,
+                            PlaceholderText = liveWatch != null && field == LiveWatchTemplate.Channel ? "e.g. theburntpeanut, xqc" :
+                                liveWatch != null && field == ClipperTemplate.FacecamBox ? "Optional, e.g. 17,70,14,30 or one per channel: 12,66,22,34; 0,42,20,23" :
+                                clipTemplate && field == ClipperTemplate.FacecamBox ? "Optional, e.g. 17,70,14,30" : ""
+                        };
+                        box.Dock = DockStyle.Fill;
+                        box.AccessibleName = field;
                         boxes[field] = box;
                         AddRow(fieldsPanel, field, box, null);
                     }
                     fieldsPanel.ResumeLayout();
-                    preview.Text = "Adds " + tp.Jobs.Count + " job(s): " + string.Join(", ", tp.Jobs.ConvertAll(j => j.Name)) +
-                                   "\n{Field} in the template becomes what you type; {Field:safe} becomes a file-name version of it.";
+                    preview.Text = clipper != null || liveWatch != null
+                        ? "Adds one job. The clips and review page are saved under clips next to nightshift.json."
+                        : "Adds " + tp.Jobs.Count + " job(s): " + string.Join(", ", tp.Jobs.ConvertAll(j => j.Name)) +
+                          "\n{Field} in the template becomes what you type; {Field:safe} becomes a file-name version of it.";
+                    ApplyTheme();
                 };
+                DesktopStyle.ThemeChanged += ApplyTheme;
+                f.Disposed += (s, e) => DesktopStyle.ThemeChanged -= ApplyTheme;
                 pick.SelectedIndexChanged += (s, e) => showFields();
-                pick.SelectedIndex = 0;                                          // show the first template's fields
+                pick.SelectedIndex = Math.Max(0, templates.FindIndex(tp => tp.GetType() == initialTemplate));
 
                 var ok = new DesktopButton { Text = "Add jobs", Style = ButtonStyle.Primary, Size = new Size(S(99), S(34)) };
                 var cancel = new DesktopButton { Text = "Cancel", Size = new Size(S(80), S(34)), DialogResult = DialogResult.Cancel };
@@ -319,17 +361,23 @@ namespace NightShift
                 t.RowCount++;
                 f.AcceptButton = ok;
                 f.CancelButton = cancel;
-                ok.Click += (s, e) =>                                            // every field must be filled in
+                List<Job> jobs = null;
+                ok.Click += (s, e) =>                                            // validate before closing the window
                 {
+                    var values = new Dictionary<string, string>();
+                    var template = templates[pick.SelectedIndex];
                     foreach (var kv in boxes)
-                        if (kv.Value.Text.Trim() == "") { MessageBox.Show(f, "Fill in \"" + kv.Key + "\".", "NightShift"); kv.Value.Focus(); return; }
+                    {
+                        bool optional = kv.Key == ClipperTemplate.FacecamBox && (template is ClipperTemplate || template is LiveWatchTemplate);
+                        if (!optional && kv.Value.Text.Trim() == "") { MessageBox.Show(f, "Fill in \"" + kv.Key + "\".", "NightShift"); kv.Value.Focus(); return; }
+                        values[kv.Key] = kv.Value.Text.Trim();
+                    }
+                    try { jobs = template.Make(values); }
+                    catch (ArgumentException ex) { MessageBox.Show(f, ex.Message, "NightShift"); return; }
                     f.DialogResult = DialogResult.OK;
                 };
 
-                if (f.ShowDialog(owner) != DialogResult.OK) return null;        // cancelled
-                var values = new System.Collections.Generic.Dictionary<string, string>();
-                foreach (var kv in boxes) values[kv.Key] = kv.Value.Text.Trim(); // what was typed
-                return cfg.Templates[pick.SelectedIndex].Make(values);          // the finished jobs
+                return f.ShowDialog(owner) == DialogResult.OK ? jobs : null;
             }
         }
     }
@@ -413,7 +461,7 @@ namespace NightShift
                         run = File.Exists(local) ? local : run;
                     }
 
-                    string args = Environment.ExpandEnvironmentVariables(job.Arguments ?? "");
+                    string args = job.LaunchArguments();
                     if (job.Type == JobType.Command)
                     {
                         psi.FileName = run;

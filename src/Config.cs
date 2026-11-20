@@ -24,6 +24,8 @@ namespace NightShift
         public string CheckCommand { get; set; } = "";           // command run after the job succeeds, to check its output (empty = no check)
         public string CheckPassPattern { get; set; } = "";       // the check passes only if its output matches this regex (empty = exit code 0 is enough)
         public string PreflightCommand { get; set; } = "";       // command run before the job starts (empty = no preflight)
+        public string ClipReview { get; set; } = "";              // Clipper's local review page
+        public bool KeepRunningDuringGames { get; set; }          // live jobs run through games, run hours and GPU breaks
         public string Status { get; set; } = JobStatus.Waiting;  // Waiting, Running, Paused, Done or Failed
         public int ElapsedSeconds { get; set; }                  // time spent running so far, over all tries
         public string Note { get; set; } = "";                   // the last thing that happened, e.g. "exit code 1"
@@ -33,6 +35,10 @@ namespace NightShift
         public int Failures;                      // failed runs since NightShift opened (for the one retry)
 
         public Job Copy() { return (Job)MemberwiseClone(); }    // a copy, so the edit window can be cancelled
+
+        public string LaunchArguments() => string.IsNullOrWhiteSpace(ClipReview)
+            ? Environment.ExpandEnvironmentVariables(Arguments ?? "")
+            : Arguments ?? "";                                  // keep URL escapes and literal paths intact
     }
 
     /// The two kinds of job.
@@ -115,6 +121,10 @@ namespace NightShift
 
         // FFmpeg
         public string FfmpegPath { get; set; } = "";                 // path to ffmpeg.exe (empty = try PATH)
+        public const string DefaultPython = "python";
+        public const string DefaultOllamaModel = "llama3.1";
+        public string PythonPath { get; set; } = DefaultPython;     // Python used by Clipper
+        public string OllamaModel { get; set; } = DefaultOllamaModel;
 
         public List<JobTemplate> Templates { get; set; } = new List<JobTemplate>();  // ready-made job sets for "Add from template"
         public List<Job> Jobs { get; set; } = new List<Job>();       // the queue, in order
@@ -159,6 +169,8 @@ namespace NightShift
             if (c.Jobs == null) c.Jobs = new List<Job>();
             if (c.CloseGpuUsers == null) c.CloseGpuUsers = new List<string>();
             if (c.Templates == null) c.Templates = new List<JobTemplate>();
+            if (string.IsNullOrWhiteSpace(c.PythonPath)) c.PythonPath = DefaultPython;
+            if (string.IsNullOrWhiteSpace(c.OllamaModel)) c.OllamaModel = DefaultOllamaModel;
             c.Templates.RemoveAll(t => t == null);                                       // ignore empty templates
             foreach (var t in c.Templates)                                               // fill in a template's missing lists
             {
@@ -218,6 +230,33 @@ namespace NightShift
             return File.Exists(local) ? local : expanded;                                // found there, or let Windows search the PATH
         }
 
+        public List<JobTemplate> TemplatesForPicker()
+        {
+            var templates = new List<JobTemplate>(Templates);                           // keep the built-in out of nightshift.json
+            foreach (var builtIn in new JobTemplate[] { new ClipperTemplate(this), new LiveWatchTemplate(this) })
+            {
+                while (templates.Exists(t => string.Equals(t.Name, builtIn.Name, StringComparison.OrdinalIgnoreCase)))
+                    builtIn.Name += " (built-in)";
+                templates.Add(builtIn);
+            }
+            return templates;
+        }
+
+        public static string PythonPathProblem(string value, string folder)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;               // use the default command
+            value = Environment.ExpandEnvironmentVariables(value.Trim().Trim('"'));
+            if (value.Length == 0 || value.IndexOfAny(new[] { '"', '<', '>', '|', '*', '?', '\r', '\n', '\t', '\0' }) >= 0)
+                return "Enter a Python executable path or a command such as python.";
+            if (value.IndexOfAny(new[] { '\\', '/', ':' }) < 0)
+                return System.Text.RegularExpressions.Regex.IsMatch(value, @"^[\w.-]+$") && value != "." && value != ".."
+                    ? null : "Enter a Python command without arguments, or the path to python.exe.";
+            if (!string.Equals(Path.GetExtension(value), ".exe", StringComparison.OrdinalIgnoreCase) ||
+                !File.Exists(Path.IsPathRooted(value) ? value : Path.Combine(folder, value)))
+                return "The Python executable path must point to an existing .exe file.";
+            return null;
+        }
+
         /// Reads "23:00" (or "7:30") as a time of day. Returns null if it isn't one.
         /// Sensible thermal guard limits: both 40-110 °C, and resuming below the pause point.
         public static bool ThermalLimitsOk(int pauseC, int resumeC)
@@ -266,7 +305,7 @@ namespace NightShift
         public List<Job> Jobs { get; set; } = new List<Job>();               // the jobs to add, with {Number}, {Title}, {Title:safe} in them
 
         /// Makes real jobs from the template. {Field} becomes the typed value; {Field:safe} becomes a file-safe version of it.
-        public List<Job> Make(IDictionary<string, string> values)
+        public virtual List<Job> Make(IDictionary<string, string> values)
         {
             var made = new List<Job>();                                       // the new jobs
             foreach (var t in Jobs)                                           // each job in the template
@@ -282,6 +321,7 @@ namespace NightShift
                 j.DoneIfExists = Fill(j.DoneIfExists, values);
                 j.CheckCommand = Fill(j.CheckCommand, values);
                 j.CheckPassPattern = Fill(j.CheckPassPattern, values);
+                j.ClipReview = Fill(j.ClipReview, values);
                 j.Status = JobStatus.Waiting;                                 // a fresh job
                 j.ElapsedSeconds = 0;
                 j.Note = "";

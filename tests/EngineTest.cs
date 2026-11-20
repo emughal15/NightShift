@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace NightShift
@@ -13,6 +15,11 @@ namespace NightShift
 
         static int Main(string[] args)
         {
+            if (args.Length == 1 && args[0] == "--test-process")
+            {
+                Thread.Sleep(TimeSpan.FromMinutes(2));                            // named stand-in for a game or GPU user
+                return 0;
+            }
             if (args.Length != 1 || !File.Exists(args[0]))
             {
                 Console.Error.WriteLine("Usage: EngineTest.exe <path to demo-job.ps1>");
@@ -30,9 +37,19 @@ namespace NightShift
                 LegacySettingsRoundTrip();
                 ManualPause();
                 GamePause();
+                LiveWatchKeepsRunning();
+                LiveWatchSkipsBreak();
                 Retry();
                 SkipCompletedJob();
                 NewSettingsAndTemplates();          // feature 8 (templates) and the new settings
+                Clipper();
+                LiveWatch();
+                LiveWatchGroups();
+                ClipTemplateLayouts();
+                ChatLogTailing();
+                ClipLibraryRuns();
+                ClipLibraryDeleted();
+                ClipLibraryVariants();
                 PauseAfterJob();                    // feature 1
                 RunHours();                         // feature 2, run hours
                 GpuBreak();                         // feature 2, GPU break
@@ -79,7 +96,10 @@ namespace NightShift
             Check(config.PowerShell == "pwsh.exe" && config.Games.Count == 1 && config.CloseBeforeJob.Count == 0 &&
                 config.ResumeDelaySeconds == 12 && !config.KeepAwake && config.RetryOnce,
                 "The old settings should load with their saved values and defaults.");
+            Check(config.PythonPath == "python" && config.OllamaModel == "llama3.1" && config.Jobs[0].ClipReview == "",
+                "Old configs should get the Clipper defaults and keep legacy jobs unmarked.");
             Job job = config.Jobs[0];
+            Check(!job.KeepRunningDuringGames, "A job saved before Live watch should still pause for games.");
             Check(job.Status == JobStatus.Paused && job.ElapsedSeconds == 41 &&
                 config.ProgramPath(job.Run) == job.Run && config.FullPath(job.Run) == Path.Combine(root, "examples", "demo-job.ps1"),
                 "An interrupted legacy job should still resume with its elapsed time and relative path.");
@@ -116,11 +136,75 @@ namespace NightShift
             finally { runner.Shutdown(); }
         }
 
+        static void LiveWatchKeepsRunning()
+        {
+            const string gameName = "nightshift-live-fakegame";
+            Job live = Demo("live-watch-demo", 5), normal = Demo("after-live-demo", 6);
+            live.KeepRunningDuringGames = true;
+            var events = new List<string>();
+            Config settings = null;
+            var runner = CreateRunner(new List<Job> { live, normal }, events, cfg =>
+            {
+                settings = cfg;
+                cfg.Games.Add(gameName);
+                cfg.RunHoursOn = true;
+                cfg.RunFrom = DateTime.Now.AddHours(1).ToString("HH:mm");
+                cfg.RunUntil = DateTime.Now.AddHours(2).ToString("HH:mm");
+            });
+            try
+            {
+                runner.Start();
+                WaitFor(runner, () => File.Exists(DemoFile(live, "step1.done")), "live job outside run hours");
+                using var game = StartTestProcess(gameName);
+                try
+                {
+                    WaitFor(runner, () => File.Exists(DemoFile(live, "step4.done")), "live job progress while the game is open");
+                    Check(runner.Current == live && live.Status == JobStatus.Running && runner.State == QueueState.Running,
+                        "The live job should still run with a game open and outside run hours.");
+                    WaitFor(runner, () => runner.State == QueueState.WaitingForHours, "run hours to apply after the live job");
+                    Check(live.Status == JobStatus.Done && normal.Status == JobStatus.Waiting,
+                        "Only the live job should run outside run hours.");
+                    settings.RunHoursOn = false;
+                    WaitFor(runner, () => runner.State == QueueState.WaitingForGame, "game rules for the next job");
+                    Check(normal.Status == JobStatus.Waiting && !runner.JobRunning, "A normal job should wait behind the game.");
+                }
+                finally
+                {
+                    if (!game.HasExited) game.Kill();
+                    Check(game.WaitForExit(5000), "The fake game should exit.");
+                }
+                WaitForSuccess(runner, normal);
+                Console.WriteLine("PASS Live watch continues through a game and closed run hours, then normal jobs use the schedule");
+            }
+            finally { runner.Shutdown(); }
+        }
+
+        static void LiveWatchSkipsBreak()
+        {
+            Job first = Demo("before-live-break", 2), live = Demo("live-bypass-break", 2), last = Demo("after-live-break", 1);
+            live.KeepRunningDuringGames = true;
+            var runner = CreateRunner(new List<Job> { first, live, last }, null, cfg =>
+            {
+                cfg.RestAfterHours = 0.001;
+                cfg.RestMinutes = 1;
+            });
+            runner.TimeScale = 0.03;
+            try
+            {
+                runner.Start();
+                WaitFor(runner, () => runner.Current == live || runner.State == QueueState.Resting, "live job or GPU break");
+                Check(runner.Current == live && first.Status == JobStatus.Done, "Live watch should start before the GPU break.");
+                WaitFor(runner, () => runner.State == QueueState.Resting, "GPU break after Live watch");
+                Check(live.Status == JobStatus.Done && last.Status == JobStatus.Waiting, "The next normal job should take the GPU break.");
+                WaitForSuccess(runner, last);
+                Console.WriteLine("PASS Live watch skips a pending GPU break and the next normal job takes it");
+            }
+            finally { runner.Shutdown(); }
+        }
+
         static void GamePause()
         {
             const string gameName = "nightshift-fakegame";
-            string gameExe = Path.Combine(root, gameName + ".exe");
-            File.Copy(Path.Combine(Environment.SystemDirectory, "ping.exe"), gameExe);
             Job job = Demo("game", 6);
             var events = new List<string>();
             Runner runner = CreateRunner(job, events, gameName);
@@ -128,11 +212,7 @@ namespace NightShift
             {
                 runner.Start();
                 WaitFor(runner, () => File.Exists(DemoFile(job, "step1.done")), "first step before the game starts");
-                using (var game = Process.Start(new ProcessStartInfo(gameExe, "-t 127.0.0.1")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }))
+                using (var game = StartTestProcess(gameName))
                 {
                     try
                     {
@@ -219,6 +299,424 @@ namespace NightShift
             Check(night.InRunHours(DateTime.Today.AddHours(23.5)) && night.InRunHours(DateTime.Today.AddHours(3)) && !night.InRunHours(DateTime.Today.AddHours(12)),
                 "An overnight window should be open at 23:30 and 03:00 but not at noon.");
             Console.WriteLine("PASS new settings, example file and job templates");
+        }
+
+        static void ClipLibraryRuns()
+        {
+            string library = Path.Combine(root, "clip-library");
+            Check(ClipLibrary.Load(library).Count == 0, "Missing clip library should be empty");
+            const string source = "https://youtu.be/example";
+            string AddRun(string name)
+            {
+                string folder = Path.Combine(library, name);
+                Directory.CreateDirectory(folder);
+                File.WriteAllText(Path.Combine(folder, "clipper-job.json"), """{"source":"https://youtu.be/example","clips":2}""");
+                return folder;
+            }
+
+            string done = AddRun("2026-11-18_me-at-the-zoo");
+            File.WriteAllText(Path.Combine(done, "video_title.txt"), "Me at the zoo\n");
+            File.WriteAllText(Path.Combine(done, "result.txt"), "RESULT: OK 2 clips\n");
+            const string details = """
+                [{"start":4,"end":46,"score":0.9,"title":"First: highlight","reason":"Audio peak"},
+                 {"start":60,"end":80,"score":0.4,"title":"Second highlight","reason":"Chat peak"}]
+                """;
+            File.WriteAllText(Path.Combine(done, "clips.json"), details);
+            string videos = Directory.CreateDirectory(Path.Combine(done, "clips")).FullName;
+            File.WriteAllText(Path.Combine(videos, "02 - Second highlight.mp4"), "");
+            string first = Path.Combine(videos, "01 - First highlight.mp4");
+            File.WriteAllText(first, "");
+
+            string failed = AddRun("2026-11-19_220000_123_failed");
+            File.WriteAllText(Path.Combine(failed, "clips.json"), details);
+            string broken = AddRun("2026-11-17_broken");
+            File.WriteAllText(Path.Combine(broken, "clips.json"), "[broken");
+            string brokenVideos = Directory.CreateDirectory(Path.Combine(broken, "clips")).FullName;
+            File.WriteAllText(Path.Combine(brokenVideos, "01 - Recovered highlight.mp4"), "");
+            string pending = AddRun("2026-11-16_pending");
+
+            var runs = ClipLibrary.Load(library);
+            Check(runs.Count == 4 && runs[0].Folder == failed && runs[1].Folder == done, "Clip runs should be newest first");
+            Check(runs[0].Status == ClipRunStatus.Failed && runs[0].Clips.Count == 0, "Failed run should only show exported clips");
+            var finished = runs[1];
+            Check(finished.Status == ClipRunStatus.Done && finished.Title == "Me at the zoo" && finished.Source == source &&
+                finished.Date == new DateTime(2026, 11, 18) && finished.Clips.Count == 2, "Finished run metadata did not load");
+            var clip = finished.Clips[0];
+            Check(clip.FilePath == first && clip.Title == "First: highlight" && clip.Duration == 42 &&
+                clip.Score == 0.9 && clip.Reason == "Audio peak" && finished.Clips[1].Number == 2, "Clip file and metadata did not match");
+            Check(runs[2].Status == ClipRunStatus.Failed && runs[2].Clips.Count == 1 &&
+                runs[2].Clips[0].Title == "Recovered highlight" && runs[2].Clips[0].Score == null,
+                "Broken clips.json should still show exported videos");
+            Check(runs[3].Status == ClipRunStatus.NotStarted && runs[3].Title == source,
+                "A run without a title should use its source link");
+            Check(ClipLibrary.Load(library, pending)[3].Status == ClipRunStatus.Running, "Active Clipper folder should show as running");
+
+            string stopped = Path.Combine(library, "2026-11-15_live_stopped");      // a live watch closed before any clip
+            Directory.CreateDirectory(Path.Combine(stopped, "buffer"));
+            File.WriteAllText(Path.Combine(stopped, "clipper-job.json"), """{"source":"https://www.twitch.tv/example","live":true}""");
+            File.WriteAllText(Path.Combine(stopped, "chat.log"), "");
+            string fresh = Path.Combine(library, "2026-11-14_live_fresh");          // a live watch that never started
+            Directory.CreateDirectory(fresh);
+            File.WriteAllText(Path.Combine(fresh, "clipper-job.json"), """{"source":"https://www.twitch.tv/example","live":true}""");
+            runs = ClipLibrary.Load(library);
+            Check(System.Linq.Enumerable.Single(runs, r => r.Folder == stopped).Status == ClipRunStatus.Stopped, "A stopped live watch should show Stopped");
+            Check(System.Linq.Enumerable.Single(runs, r => r.Folder == fresh).Status == ClipRunStatus.NotStarted, "An unstarted live watch should show Not started");
+            Check(System.Linq.Enumerable.Single(ClipLibrary.Load(library, stopped), r => r.Folder == stopped).Status == ClipRunStatus.Running,
+                "A running live watch should show Running");
+            Console.WriteLine("PASS clip library statuses, title fallback and malformed metadata");
+        }
+
+        static void Clipper()
+        {
+            string folder = Path.Combine(root, "clipper config");
+            var cfg = Config.Load(Path.Combine(folder, "nightshift.json"));
+            var custom = new JobTemplate { Name = "Clipper" };
+            cfg.Templates.Add(custom);
+            var templates = cfg.TemplatesForPicker();
+            Check(templates.Count == 3 && templates[0] == custom && templates[1].Name == "Clipper (built-in)" &&
+                templates[2] is LiveWatchTemplate && cfg.Templates.Count == 1,
+                "The built-in Clipper should be available without changing a saved template with the same name.");
+
+            string python = Path.Combine(folder, "Python env", "python.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(python));
+            File.WriteAllText(python, "test placeholder");
+            Check(Config.PythonPathProblem("", folder) == null && Config.PythonPathProblem("python", folder) == null &&
+                Config.PythonPathProblem("\"" + python + "\"", folder) == null &&
+                Config.PythonPathProblem(@"Python env\python.exe", folder) == null &&
+                Config.PythonPathProblem("python -u", folder) != null &&
+                Config.PythonPathProblem(@"Python env\missing.exe", folder) != null &&
+                Config.PythonPathProblem(@"Python env\py?.exe", folder) != null,
+                "Python path validation should allow PATH commands and existing .exe paths, and reject arguments and invalid paths.");
+
+            const string url = "https://www.youtube.com/watch?v=test_id&label=%20a%20b";
+            var values = new Dictionary<string, string> { ["Video link"] = url };
+            var original = templates[1].Make(values);
+            Check(original.Count == 1 && original[0].Type == JobType.Command && original[0].Run == "python" &&
+                original[0].Arguments.Contains("--url \"" + url + "\"") && original[0].LaunchArguments() == original[0].Arguments &&
+                original[0].Arguments.Contains("--clips 8 --min 20 --max 60 --layout fit --ollama-model \"llama3.1\"") &&
+                original[0].ClipReview == Path.Combine(original[0].WorkingFolder, "review.html") &&
+                Path.GetDirectoryName(original[0].WorkingFolder) == Path.Combine(folder, "clips") &&
+                File.Exists(Path.Combine(AppContext.BaseDirectory, "tools", "clipper", "clipper.py")),
+                "Clipper should start the bundled Python script with defaults and save under the config folder.");
+
+            string venv = Path.Combine(folder, "tools", "clipper", ".venv", "Scripts", "python.exe");   // Clipper's own Python environment
+            Directory.CreateDirectory(Path.GetDirectoryName(venv));
+            File.WriteAllText(venv, "test placeholder");
+            Check(templates[1].Make(values)[0].Run == venv && ClipperTemplate.PythonFor(cfg) == venv,
+                "With the default python setting, Clipper should use its own .venv when one exists.");
+            Directory.Delete(Path.Combine(folder, "tools"), true);
+
+            cfg.PythonPath = python;
+            Check(ClipperTemplate.PythonFor(cfg) == python, "A Python path chosen in Settings should win over the .venv.");
+            cfg.FfmpegPath = Path.Combine(folder, "FFmpeg tools", "ffmpeg.exe");
+            cfg.OllamaModel = "llama3.1:8b";
+            cfg.Save();
+            var loaded = Config.Load(cfg.FilePath);
+            Check(loaded.PythonPath == python && loaded.OllamaModel == cfg.OllamaModel && loaded.Templates.Count == 1,
+                "Custom Clipper settings should round-trip without adding the built-in to saved templates.");
+            Check(templates[1].Make(values)[0].Arguments.Contains("--ollama-model \"llama3.1:8b\""),
+                "AI jobs should use the configured model.");
+
+            values["Number of clips"] = "3";
+            values["Shortest clip seconds"] = "12";
+            values["Longest clip seconds"] = "35";
+            values["Use AI"] = "no";
+            Job job = templates[1].Make(values)[0];
+            var progress = Regex.Match("Clip 2/3", job.ProgressRegex);
+            Check(job.Run == python && job.Arguments.Contains("--clips 3 --min 12 --max 35") &&
+                job.Arguments.Contains("--ffmpeg \"" + cfg.FfmpegPath + "\" --layout fit --no-ai") &&
+                job.ProgressLabel == "clip" && progress.Success && progress.Groups[1].Value == "2" && progress.Groups[2].Value == "3" &&
+                !Regex.IsMatch("Step 2/5 transcribe", job.ProgressRegex) && job.CheckCommand == "type result.txt" &&
+                Regex.IsMatch("RESULT: OK 3 clips", job.CheckPassPattern) && !Regex.IsMatch("RESULT: FAIL no clips", job.CheckPassPattern),
+                "Custom fields, FFmpeg, progress and the output check should be wired into the job.");
+
+            Directory.CreateDirectory(job.WorkingFolder);
+            File.WriteAllText(Path.Combine(job.WorkingFolder, "result.txt"), "RESULT: OK 3 clips\n");
+            job.Run = "cmd.exe";                                             // exercise the real check without downloading a video
+            job.Arguments = "/d /c echo Clip 3/3";
+            Runner runner = CreateRunner(job);
+            string report = "";
+            runner.MorningReportReady += (summary, html) => report = html;
+            try
+            {
+                runner.Start();
+                WaitForSuccess(runner, job);
+                Check(job.Note.Contains("check PASS, 3 clips made") && report.Contains("3 clips made"),
+                    "The actual clip count should appear in the job note and morning report.");
+            }
+            finally { runner.Shutdown(); }
+            Console.WriteLine("PASS Clipper template, settings validation, output check and report");
+        }
+
+        static void LiveWatch()
+        {
+            string folder = Path.Combine(root, "live watch config");
+            var cfg = Config.Load(Path.Combine(folder, "nightshift.json"));
+            cfg.OllamaModel = "gemma4:12b";
+            cfg.FfmpegPath = Path.Combine(folder, "ffmpeg.exe");
+            var template = (LiveWatchTemplate)cfg.TemplatesForPicker().Find(t => t is LiveWatchTemplate);
+            var defaults = new Dictionary<string, string> { ["Channel"] = "https://www.twitch.tv/Example_One" };
+            var jobs = template.Make(defaults);
+            Check(jobs.Count == 1, "The Live watch template should add one job.");
+            Job job = jobs[0];
+            Check(job.Type == JobType.Command && job.KeepRunningDuringGames && job.Run == ClipperTemplate.PythonFor(cfg),
+                "Live watch should use Clipper's Python and run through games.");
+            Check(job.Arguments.Contains("livewatch.py\" --channel example_one --out \"") &&
+                job.Arguments.Contains("--before 40 --after 20 --min-seconds 30 --sensitivity normal --max-per-hour 6 --hours 6 --min-free-gb 5") &&
+                job.Arguments.Contains("--ffmpeg \"" + cfg.FfmpegPath + "\" --layout fit --ollama-model \"gemma4:12b\"") &&
+                File.Exists(Path.Combine(AppContext.BaseDirectory, "tools", "clipper", "livewatch.py")),
+                "Live watch should use the bundled script, its defaults, and the configured FFmpeg and Ollama.");
+            Check(Path.GetDirectoryName(job.WorkingFolder) == Path.Combine(folder, "clips") &&
+                job.WorkingFolder.EndsWith("_live_example_one") && job.ClipReview == Path.Combine(job.WorkingFolder, "review.html") &&
+                job.CheckCommand == "type result.txt" && Regex.IsMatch("RESULT: OK 0 clips", job.CheckPassPattern) &&
+                Regex.IsMatch("RESULT: OK 12 clips", job.CheckPassPattern) && !Regex.IsMatch("RESULT: FAIL no clips", job.CheckPassPattern),
+                "Live watch should save to its own clips folder and accept a successful watch with zero or more clips.");
+            foreach (string valid in new[] { "Ab12", "someone_123", "https://twitch.tv/Ab12/", "https://www.twitch.tv/Ab12" })
+                Check(LiveWatchTemplate.ChannelName(valid) != null, "Valid Twitch channel rejected: " + valid);
+            foreach (string invalid in new[] { "a b c", "abc", "https://youtube.com/abcd", "https://www.twitch.tv/videos/1234",
+                "https://www.twitch.tv.evil.invalid/abcd", "abcd/", "abcdefghijklmnopqrstuvwxyZ" })
+                Check(LiveWatchTemplate.ChannelName(invalid) == null, "Invalid Twitch channel accepted: " + invalid);
+            defaults["Use AI"] = "no";
+            defaults["Sensitivity"] = "high";
+            cfg.MinFreeGB = 6.5;
+            string customArgs = template.Make(defaults)[0].Arguments;
+            Check(customArgs.EndsWith("--no-ai") && customArgs.Contains("--sensitivity high") && customArgs.Contains("--min-free-gb 6.5"),
+                "Honor AI, sensitivity, and disk space settings.");
+            cfg.Jobs.Add(job);
+            cfg.Save();
+            Check(Config.Load(cfg.FilePath).Jobs[0].KeepRunningDuringGames, "KeepRunningDuringGames must round-trip.");
+
+            Directory.CreateDirectory(job.WorkingFolder);
+            File.WriteAllText(Path.Combine(job.WorkingFolder, "clipper-job.json"),
+                """{"source":"https://www.twitch.tv/example_one","live":true}""");
+            var run = ClipLibrary.Load(Path.Combine(folder, "clips"), job.WorkingFolder)[0];
+            Check(run.Live && run.Status == ClipRunStatus.Running, "The Clips page needs the running status and live manifest flag.");
+            Console.WriteLine("PASS Live watch template, Twitch channel validation, saved job flag and live metadata");
+        }
+
+        static void LiveWatchGroups()
+        {
+            var names = LiveWatchTemplate.ChannelNames("Example_One, https://www.twitch.tv/Example_Two/ EXAMPLE_ONE example_three");
+            Check(string.Join(",", names) == "example_one,example_two,example_three", "Live watch should normalize links, case and duplicates in order.");
+            foreach (string invalid in new[] { "", "one1,two2,three3,four4", "example_one,https://youtube.com/example_two", "okok,bad-name" })
+            {
+                bool rejected = false;
+                try { LiveWatchTemplate.ChannelNames(invalid); }
+                catch (ArgumentException) { rejected = true; }
+                Check(rejected, "Live watch accepted an invalid channel list: " + invalid);
+            }
+
+            var cfg = Config.Load(Path.Combine(root, "channel-groups.json"));
+            Job job = new LiveWatchTemplate(cfg).Make(new Dictionary<string, string>
+            {
+                ["Channel"] = "Example_One, https://twitch.tv/example_two"
+            })[0];
+            Check(job.Name.StartsWith("Live watch: example_one, example_two (") &&
+                job.Arguments.Contains("--channel example_one,example_two") &&
+                Path.GetFileName(Path.GetDirectoryName(job.WorkingFolder)) == ".live-groups",
+                "The template should queue a single job with a group WorkingFolder.");
+
+            Job boxed = new LiveWatchTemplate(cfg).Make(new Dictionary<string, string>
+            {
+                ["Channel"] = "example_one, example_two", ["Layout"] = "both", ["Facecam box"] = "12,66,22,34; 0,42,20,23"
+            })[0];
+            Check(boxed.Arguments.Contains("--facecam \"12,66,22,34;0,42,20,23\""), "Each channel should get its own facecam box.");
+            Check(!job.Arguments.Contains("--stage-"), "Staging should be off when its score is blank.");
+            Job staged = new LiveWatchTemplate(cfg).Make(new Dictionary<string, string>
+            { ["Channel"] = "example_one", ["Seconds before"] = "70", ["Seconds after"] = "30", ["Min clip seconds"] = "65", ["Stage clips scoring"] = "3.5" })[0];
+            Check(staged.Arguments.Contains("--min-seconds 65") && staged.Arguments.Contains("--stage-score 3.5") &&
+                staged.Arguments.Contains(Path.Combine(cfg.Folder, "to-upload")), "Staging should pass its folder and score.");
+            foreach (var bad in new[] { new[] { "Min clip seconds", "61" }, new[] { "Stage clips scoring", "high" } })
+            {
+                bool rejected = false;
+                try { new LiveWatchTemplate(cfg).Make(new Dictionary<string, string> { ["Channel"] = "example_one", [bad[0]] = bad[1] }); }
+                catch (ArgumentException) { rejected = true; }
+                Check(rejected, "Live watch accepted " + bad[0] + " = " + bad[1]);
+            }
+            foreach (string badBoxes in new[] { "12,66,22,34; 0,42,20,23; 1,1,1,1", "12,66,22,34; 20,42,90,23" })
+            {
+                bool rejected = false;
+                try
+                {
+                    new LiveWatchTemplate(cfg).Make(new Dictionary<string, string>
+                    { ["Channel"] = "example_one, example_two", ["Layout"] = "both", ["Facecam box"] = badBoxes });
+                }
+                catch (ArgumentException) { rejected = true; }
+                Check(rejected, "Live watch accepted bad per-channel facecam boxes: " + badBoxes);
+            }
+
+            string clips = Directory.CreateDirectory(Path.Combine(root, "group-library")).FullName;
+            string hidden = Directory.CreateDirectory(Path.Combine(clips, ".live-groups")).FullName;
+            File.WriteAllText(Path.Combine(hidden, "result.txt"), "RESULT: OK 0 clips");
+            string group = Directory.CreateDirectory(Path.Combine(hidden, "stamp")).FullName;
+            string first = Directory.CreateDirectory(Path.Combine(clips, "stamp_live_example_one")).FullName;
+            string second = Directory.CreateDirectory(Path.Combine(clips, "stamp_live_example_two")).FullName;
+            foreach (var path in new[] { first, second })
+            {
+                File.WriteAllText(Path.Combine(path, "clipper-job.json"), """{"source":"https://twitch.tv/example_one","live":true}""");
+                File.WriteAllText(Path.Combine(path, "result.txt"), "RESULT: OK 1 clips");
+            }
+            var manifest = new { channels = new[] { "example_one", "example_two" }, folders = new[] { first, second } };
+            File.WriteAllText(Path.Combine(group, "group.json"), System.Text.Json.JsonSerializer.Serialize(manifest));
+            var active = ClipLibrary.Load(clips, group);
+            Check(active.Count == 2 && active[0].Status == ClipRunStatus.Running && active[1].Status == ClipRunStatus.Running &&
+                active[0].Live && active[1].Live && !active[0].CanDelete && !active[1].CanDelete,
+                "All group members should be active and dot directories should stay hidden.");
+            var finished = ClipLibrary.Load(clips);
+            Check(finished.Count == 2 && finished[0].Status == ClipRunStatus.Done && finished[1].Status == ClipRunStatus.Done,
+                "Finished group members should appear as ordinary runs.");
+        }
+
+        static void ClipTemplateLayouts()
+        {
+            var cfg = Config.Load(Path.Combine(root, "layouts.json"));
+            foreach (JobTemplate template in new JobTemplate[] { new ClipperTemplate(cfg), new LiveWatchTemplate(cfg) })
+            {
+                Check(template.Fields.Contains("Layout") && template.Fields.Contains("Facecam box"),
+                    template.Name + " should expose both layout fields.");
+                var values = new Dictionary<string, string>
+                {
+                    ["Video link"] = "https://www.youtube.com/watch?v=test_id",
+                    ["Channel"] = "example_one"
+                };
+                string args = template.Make(values)[0].Arguments;
+                Check(args.Contains("--layout fit") && !args.Contains("--facecam"), template.Name + " should default to fit with a blank facecam.");
+                values["Layout"] = "split";
+                Check(template.Make(values)[0].Arguments.Contains("--layout split"),
+                    template.Name + " should allow a blank facecam so the script can fall back.");
+                values["Facecam box"] = "17.5, 70, 14, 30";
+                Check(template.Make(values)[0].Arguments.Contains("--layout split --facecam \"17.5,70,14,30\""),
+                    template.Name + " should pass a valid facecam box using invariant percentages.");
+                values["Layout"] = "both";
+                Check(template.Make(values)[0].Arguments.Contains("--layout both --facecam \"17.5,70,14,30\""),
+                    template.Name + " should pass both with the same facecam validation.");
+                void Reject()
+                {
+                    try { template.Make(values); }
+                    catch (ArgumentException) { return; }
+                    throw new InvalidOperationException(template.Name + " accepted an invalid layout or facecam box.");
+                }
+                foreach (string invalid in new[] { "1,2,3", "a,0,4,5", "-1,0,4,5", "99,0,2,5", "0,90,2,11", "0,0,0,5", "0,0,2,101", "NaN,0,1,1" })
+                {
+                    values["Facecam box"] = invalid;
+                    Reject();
+                }
+                values["Facecam box"] = "";
+                values["Layout"] = "crop";
+                Check(template.Make(values)[0].Arguments.Contains("--layout crop"), template.Name + " should pass the crop layout.");
+                values["Layout"] = "unknown";
+                Reject();
+            }
+        }
+
+        static void ClipLibraryDeleted()
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(root, "deleted-clips")).FullName;
+            string runFolder = Directory.CreateDirectory(Path.Combine(folder, "2026-11-18_live_example")).FullName;
+            string videos = Directory.CreateDirectory(Path.Combine(runFolder, "clips")).FullName;
+            File.WriteAllText(Path.Combine(runFolder, "clipper-job.json"), """{"source":"https://www.twitch.tv/example","live":true}""");
+            File.WriteAllText(Path.Combine(runFolder, "result.txt"), "RESULT: OK 3 clips");
+            File.WriteAllText(Path.Combine(runFolder, "clips.json"), """
+                [
+                  {"title":"First","start":0,"end":2},
+                  {"title":"Removed","start":2,"end":4,"deleted":true},
+                  {"title":"Third","start":4,"end":6}
+                ]
+                """);
+            foreach (string name in new[] { "01 - First.mp4", "02 - Removed.mp4", "03 - Third.mp4" })
+                File.WriteAllText(Path.Combine(videos, name), "");
+            var finished = ClipLibrary.Load(folder)[0];
+            Check(finished.Status == ClipRunStatus.Done && finished.CanDelete && finished.Clips.Count == 2 &&
+                finished.Clips[0].Number == 1 && finished.Clips[1].Number == 3 && finished.Clips[1].Title == "Third",
+                "Deleted positions should be hidden and excluded from the count without renumbering remaining clips.");
+            var running = ClipLibrary.Load(folder, runFolder)[0];
+            Check(running.Live && running.Status == ClipRunStatus.Running && !running.CanDelete && running.Clips.Count == 2,
+                "An active run must stay protected from deletion until its process exits, even if result.txt exists.");
+            string combined = Directory.CreateDirectory(ClipLibrary.CombinedFolder(folder)).FullName;
+            string finishedOutput = Path.Combine(combined, "Combined example.mp4");
+            File.WriteAllText(finishedOutput, "");
+            File.WriteAllText(Path.Combine(combined, ".partial-fixture.mp4"), "");
+            var outputs = ClipLibrary.LoadCombined(folder);
+            Check(outputs.Count == 1 && outputs[0] == finishedOutput && ClipLibrary.Load(folder).Count == 1,
+                "Combined outputs should load separately and ignore temporary files.");
+            Console.WriteLine("PASS Clip library hides deleted clips and temporary outputs, and protects running jobs");
+        }
+
+        static void ClipLibraryVariants()
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(root, "clip-variants")).FullName;
+            string run = Directory.CreateDirectory(Path.Combine(folder, "2026-11-18_variants")).FullName;
+            string videos = Directory.CreateDirectory(Path.Combine(run, "clips")).FullName;
+            string thumbs = Directory.CreateDirectory(Path.Combine(run, "thumbs")).FullName;
+            string split = Path.Combine(videos, "01 - Highlight (fit).mp4");
+            string fit = Path.Combine(videos, "01 - Highlight (fit) (fit).mp4");
+            string legacy = Path.Combine(videos, "02 - Legacy (fit).mp4");
+            string splitThumb = Path.Combine(thumbs, "01.jpg"), fitThumb = Path.Combine(thumbs, "01-fit.jpg");
+            foreach (string file in new[] { split, fit, legacy, splitThumb, fitThumb }) File.WriteAllText(file, "");
+            string details = Path.Combine(run, "clips.json");
+            const string entries = """
+                [{"title":"Highlight (fit)","start":1,"end":5,"variants":["split","fit"]},
+                 {"title":"Legacy (fit)","start":5,"end":9}]
+                """;
+            File.WriteAllText(details, entries);
+            var clips = ClipLibrary.Load(folder)[0].Clips;
+            Check(clips.Count == 2 && clips[0].Variants.Count == 2 && clips[0].Variants[0] == new ClipVariant("split", split) &&
+                clips[0].Variants[1] == new ClipVariant("fit", fit), "Split and fit should share one numbered card.");
+            Check(clips[1].FilePath == legacy && clips[1].Variants.Count == 1 && clips[1].Variants[0].Layout == "",
+                "A legacy clip with no variants should keep its original file and title.");
+            string note = Path.Combine(videos, "01 - Highlight (fit).txt");
+            File.WriteAllText(note, "Highlight (fit)\n\n🎥 Credit: streamer — https://twitch.tv/streamer\n\n#streamer\n");
+            Check(ClipLibrary.DescriptionPath(clips[0]) == note && ClipLibrary.ShareText(clips[0]).Contains("🎥 Credit: streamer") &&
+                ClipLibrary.ShareText(clips[1]) == "Legacy (fit)", "Copy should use the clip's description file, or the title when there is none.");
+            ClipLibrary.RecycleClipFiles(run, clips[0], File.Delete); // Use disposable test files instead of the Windows Recycle Bin.
+            Check(!File.Exists(split) && !File.Exists(fit) && !File.Exists(splitThumb) && !File.Exists(fitThumb) && !File.Exists(note) &&
+                File.Exists(legacy), "Deleting a paired clip should recycle both videos, both thumbnails and the description.");
+            File.WriteAllText(split, "");
+            File.WriteAllText(fit, "");
+            File.WriteAllText(details, entries.Replace("\"variants\":", "\"deleted\":true,\"variants\":"));
+            var remaining = ClipLibrary.Load(folder)[0].Clips;
+            Check(remaining.Count == 1 && remaining[0].Number == 2, "One tombstone should hide both files without renumbering other clips.");
+        }
+
+        static void ChatLogTailing()
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(root, "live-chat")).FullName;
+            string path = Path.Combine(folder, "chat.log"), archive = Path.Combine(folder, "chat.old.log");
+            const string stamp = "2026-11-18T21:00:01.000-05:00\t";
+            var reader = new ChatLogReader(path);
+            Check(reader.ReadNew().Count == 0, "A log that has not been created should be empty.");
+            using (var writer = File.Open(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+            {
+                byte[] row = Encoding.UTF8.GetBytes(stamp + "viewer\tHello \U0001F44B\r\n");
+                int split = row.Length - 4; // split inside the four-byte emoji
+                writer.Write(row, 0, split);
+                writer.Flush();
+                Check(reader.ReadNew().Count == 0, "A partial row should wait for its newline.");
+                writer.Write(row, split, row.Length - split);
+                writer.Flush();
+                var rows = reader.ReadNew();
+                Check(rows.Count == 1 && rows[0].Timestamp.Offset == TimeSpan.FromHours(-5) &&
+                    rows[0].User == "viewer" && rows[0].Message == "Hello \U0001F44B" && !rows[0].IsSpike,
+                    "A growing log should decode split UTF-8 and return a complete row once.");
+            }
+            Check(reader.ReadNew().Count == 0, "A poll with no new bytes should return no rows.");
+            File.AppendAllText(path, stamp + "viewer\tunfinished");
+            Check(reader.ReadNew().Count == 0, "An unfinished row should be held until the next read.");
+            File.Move(path, archive);
+            Check(reader.ReadNew().Count == 0, "A missing log during rotation should be empty.");
+            File.WriteAllText(path, stamp + "\u26A1NightShift\tChat spike - clipping\n");
+            var rotated = reader.ReadNew();
+            Check(rotated.Count == 1 && rotated[0].IsSpike && rotated[0].Message == "Chat spike - clipping",
+                "A replacement must be read from the start without the old partial row.");
+            File.Move(path, archive, true);
+            File.WriteAllText(path, stamp + "viewer\t" + new string('a', 200) + "\n");
+            var replaced = reader.ReadNew();
+            Check(replaced.Count == 1 && replaced[0].Message.Length == 200,
+                "A replacement that already grew longer should also be read from the start.");
+            File.WriteAllText(path, stamp + "viewer\tshort\n");
+            var shrunk = reader.ReadNew();
+            Check(shrunk.Count == 1 && shrunk[0].Message == "short", "A truncated log should be read from the start.");
+            Console.WriteLine("PASS live chat log incremental reads, split UTF-8, spike marker and rotation");
         }
 
         static void PauseAfterJob()                 // "Pause the queue after this one"
@@ -328,13 +826,8 @@ namespace NightShift
 
         static void GpuUsers()                      // other GPU users: closes only list matches, never NightShift's own processes
         {
-            string dummyExe = Path.Combine(root, "nightshift-gpu-dummy.exe");     // a stand-in "GPU program" (a renamed ping.exe)
-            string otherExe = Path.Combine(root, "nightshift-gpu-other.exe");     // one that is NOT on the close list
-            File.Copy(Path.Combine(Environment.SystemDirectory, "ping.exe"), dummyExe);
-            File.Copy(Path.Combine(Environment.SystemDirectory, "ping.exe"), otherExe);
-            var start = new Func<string, Process>(exe => Process.Start(new ProcessStartInfo(exe, "-t 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true }));
-            using (var dummy = start(dummyExe))
-            using (var other = start(otherExe))
+            using (var dummy = StartTestProcess("nightshift-gpu-dummy"))
+            using (var other = StartTestProcess("nightshift-gpu-other"))
             {
                 try
                 {
@@ -343,8 +836,8 @@ namespace NightShift
                     Runner runner = CreateRunner(new List<Job> { job }, events, c => { c.WarnGpuUsers = true; c.CloseGpuUsers = new List<string> { "nightshift-gpu-dummy*", "*EngineTest*" }; });
                     runner.GpuUsersFinder = min => new List<ProcInfo>                 // pretend these three hold GPU memory
                     {
-                        new ProcInfo { Id = dummy.Id, Name = "nightshift-gpu-dummy", Path = dummyExe, GpuBytes = 3L << 30 },
-                        new ProcInfo { Id = other.Id, Name = "nightshift-gpu-other", Path = otherExe, GpuBytes = 2L << 30 },
+                        new ProcInfo { Id = dummy.Id, Name = "nightshift-gpu-dummy", Path = dummy.StartInfo.FileName, GpuBytes = 3L << 30 },
+                        new ProcInfo { Id = other.Id, Name = "nightshift-gpu-other", Path = other.StartInfo.FileName, GpuBytes = 2L << 30 },
                         new ProcInfo { Id = Environment.ProcessId, Name = "EngineTest", GpuBytes = 1L << 30 },   // "NightShift itself": matches the list but must be left alone
                     };
                     try
@@ -632,7 +1125,7 @@ namespace NightShift
             skip.DoneIfExists = Path.Combine(root, "mr-skip-done.txt");
             File.WriteAllText(skip.DoneIfExists, "done");
             Job withCheck = Demo("mr-check", 1);
-            withCheck.CheckCommand = "ping -n 4 127.0.0.1 >nul & echo RESULT: OK";     // a check that takes ~3 s
+            withCheck.CheckCommand = "powershell.exe -NoProfile -Command \"Start-Sleep -Seconds 3; Write-Output 'RESULT: OK'\"";
             withCheck.CheckPassPattern = "RESULT: OK";
             cfg = new Config
             {
@@ -789,6 +1282,20 @@ namespace NightShift
                 "Bad thermal values should fall back to safe ones.");
             Check(!new Config().ThermalGuardOn && new Config().ThermalPauseC == 85, "Thermal guard should default to off, 85 °C.");
             Console.WriteLine("PASS thermal guard settings load safely");
+        }
+
+        static Process StartTestProcess(string name)
+        {
+            string folder = Path.Combine(root, "test processes");
+            Directory.CreateDirectory(folder);
+            foreach (string file in new[] { "EngineTest.dll", "EngineTest.deps.json", "EngineTest.runtimeconfig.json", "NightShift.dll", "System.Management.dll" })
+            {
+                string copy = Path.Combine(folder, file);
+                if (!File.Exists(copy)) File.Copy(Path.Combine(AppContext.BaseDirectory, file), copy);
+            }
+            string exe = Path.Combine(folder, name + ".exe");
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "EngineTest.exe"), exe);
+            return Process.Start(new ProcessStartInfo(exe, "--test-process") { UseShellExecute = false, CreateNoWindow = true });
         }
 
         static Job Demo(string name, int steps)

@@ -1,0 +1,5 @@
+yt-dlp[default]
+faster-whisper
+numpy
+requests
+streamlink>=8

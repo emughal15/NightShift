@@ -175,7 +175,7 @@ namespace NightShift
             FlatStyle = FlatStyle.Flat;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             // Subscribe to theme changes to repaint
-            DesktopStyle.ThemeChanged += () => Invalidate();
+            DesktopStyle.ThemeChanged += Invalidate;
         }
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
@@ -230,7 +230,7 @@ namespace NightShift
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) DesktopStyle.ThemeChanged -= () => Invalidate();
+            if (disposing) DesktopStyle.ThemeChanged -= Invalidate;
             base.Dispose(disposing);
         }
     }

@@ -1,0 +1,175 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+
+namespace NightShift
+{
+    static class ClipDialogs
+    {
+        public static bool Confirm(IWin32Window owner, Func<int, int> scale, string message) =>
+            Prompt(owner, scale, "Move to Recycle Bin", message, true) == DialogResult.OK;
+
+        public static void Error(IWin32Window owner, Func<int, int> scale, string message) =>
+            Prompt(owner, scale, "NightShift", message, false);
+
+        static DialogResult Prompt(IWin32Window owner, Func<int, int> scale, string title, string message, bool confirm)
+        {
+            using var dialog = Create(title);
+            var content = Content(dialog, scale);
+            content.Controls.Add(new Label { Text = message, MaximumSize = new Size(scale(450), 0), MinimumSize = new Size(scale(300), 0),
+                AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 0, 0, scale(16)) });
+            var buttons = Buttons(content, scale);
+            var primary = Button(buttons, scale, confirm ? "Move to Recycle Bin" : "OK", confirm ? 160 : 80, DialogResult.OK, true);
+            var cancel = confirm ? Button(buttons, scale, "Cancel", 82, DialogResult.Cancel) : primary;
+            dialog.AcceptButton = cancel;
+            dialog.CancelButton = cancel;
+            dialog.Shown += (s, e) => cancel.Focus();
+            return dialog.ShowDialog(owner);
+        }
+
+        public static (string name, string[] clips)? Combine(IWin32Window owner, Func<int, int> scale, IEnumerable<string> clips)
+        {
+            using var dialog = Create("Combine clips");
+            var content = Content(dialog, scale);
+            content.Controls.Add(new Label { Text = "Clip order", AutoSize = true });
+            var list = new ListBox
+            {
+                Size = new Size(scale(420), scale(144)), IntegralHeight = false, BorderStyle = BorderStyle.FixedSingle,
+                DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = scale(25), AccessibleName = "Clip order"
+            };
+            list.Items.AddRange(clips.Select(path => (object)new Pick(path)).ToArray());
+            list.DrawItem += (s, e) =>
+            {
+                if (e.Index < 0) return;
+                var p = DesktopStyle.Current;
+                bool selected = (e.State & DrawItemState.Selected) != 0;
+                using var background = new SolidBrush(selected ? p.Selected : p.TextBoxBack);
+                e.Graphics.FillRectangle(background, e.Bounds);
+                var bounds = Rectangle.Inflate(e.Bounds, -scale(5), 0);
+                TextRenderer.DrawText(e.Graphics, list.Items[e.Index].ToString(), list.Font, bounds, p.Ink,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                e.DrawFocusRectangle();
+            };
+            content.Controls.Add(list);
+            DesktopStyle.FollowThemeNatively(list);
+
+            void Move(int delta)
+            {
+                int from = list.SelectedIndex, to = from + delta;
+                if (from < 0 || to < 0 || to >= list.Items.Count) return;
+                var item = list.Items[from];
+                list.Items.RemoveAt(from);
+                list.Items.Insert(to, item);
+                list.SelectedIndex = to;
+            }
+
+            var ordering = Buttons(content, scale);
+            var up = Button(ordering, scale, "Up", 75);
+            var down = Button(ordering, scale, "Down", 75);
+            up.Click += (s, e) => Move(-1);
+            down.Click += (s, e) => Move(1);
+            list.SelectedIndexChanged += (s, e) =>
+            {
+                up.Enabled = list.SelectedIndex > 0;
+                down.Enabled = list.SelectedIndex >= 0 && list.SelectedIndex < list.Items.Count - 1;
+            };
+            list.SelectedIndex = 0;
+
+            content.Controls.Add(new Label { Text = "Output name", AutoSize = true });
+            var name = new TextBox
+            {
+                Width = scale(420), Text = "Combined " + DateTime.Now.ToString("yyyy-MM-dd HHmm"), AccessibleName = "Output name"
+            };
+            content.Controls.Add(name);
+            DesktopStyle.FollowThemeNatively(name);
+            var error = new Label { AutoSize = true, Visible = false, MaximumSize = new Size(scale(420), 0), Tag = "error" };
+            content.Controls.Add(error);
+            var actions = Buttons(content, scale);
+            var combine = Button(actions, scale, "Combine", 100, primary: true);
+            dialog.AcceptButton = combine;
+            dialog.CancelButton = Button(actions, scale, "Cancel", 82, DialogResult.Cancel);
+
+            string fileName = null;
+            combine.Click += (s, e) =>
+            {
+                string input = name.Text.Trim();
+                if (input.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) input = input[..^4];
+                if (input.Length == 0 || input.Length > 180 || input.EndsWith('.') || input.EndsWith(' ') ||
+                    input.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || input.StartsWith(".partial-", StringComparison.OrdinalIgnoreCase) ||
+                    Regex.IsMatch(input, @"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", RegexOptions.IgnoreCase))
+                {
+                    error.Text = "Enter a valid Windows file name.";
+                    error.Visible = true;
+                    name.Focus();
+                    return;
+                }
+                fileName = input + ".mp4";
+                dialog.DialogResult = DialogResult.OK;
+            };
+            return dialog.ShowDialog(owner) == DialogResult.OK
+                ? (fileName, list.Items.Cast<Pick>().Select(pick => pick.Path).ToArray()) : null;
+        }
+
+        sealed record Pick(string Path)
+        {
+            public override string ToString() => System.IO.Path.GetFileNameWithoutExtension(Path);
+        }
+
+        static Form Create(string title)
+        {
+            var dialog = new Form
+            {
+                Text = title, Font = SystemFonts.MessageBoxFont, FormBorderStyle = FormBorderStyle.FixedDialog,
+                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent,
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink
+            };
+            void Theme()
+            {
+                var p = DesktopStyle.Current;
+                void Recolor(Control control)
+                {
+                    control.BackColor = control is TextBox or ListBox ? p.TextBoxBack : p.Surface;
+                    control.ForeColor = Equals(control.Tag, "error") ? p.StatusFailed : p.Ink;
+                    foreach (Control child in control.Controls) Recolor(child);
+                    control.Invalidate();
+                }
+                Recolor(dialog);
+            }
+            dialog.Load += (s, e) => Theme();
+            DesktopStyle.ThemeChanged += Theme;
+            dialog.Disposed += (s, e) => DesktopStyle.ThemeChanged -= Theme;
+            return dialog;
+        }
+
+        static FlowLayoutPanel Content(Form dialog, Func<int, int> scale)
+        {
+            var panel = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(scale(20)) };
+            dialog.Controls.Add(panel);
+            return panel;
+        }
+
+        static FlowLayoutPanel Buttons(FlowLayoutPanel content, Func<int, int> scale)
+        {
+            var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, scale(5), 0, scale(5)) };
+            content.Controls.Add(row);
+            return row;
+        }
+
+        static DesktopButton Button(FlowLayoutPanel row, Func<int, int> scale, string label, int width,
+            DialogResult result = DialogResult.None, bool primary = false)
+        {
+            var button = new DesktopButton
+            {
+                Text = label, Size = new Size(scale(width), scale(32)), DialogResult = result,
+                Style = primary ? ButtonStyle.Primary : ButtonStyle.Secondary
+            };
+            row.Controls.Add(button);
+            return button;
+        }
+    }
+}

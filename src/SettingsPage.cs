@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Windows.Forms;
 
@@ -55,6 +56,9 @@ namespace NightShift
         readonly DesktopSwitch resumeStartup = new DesktopSwitch { AccessibleName = "Resume the queue at startup" };
         // FFmpeg
         readonly TextBox ffmpegPath = new TextBox { AccessibleName = "FFmpeg path" };
+        readonly TextBox pythonPath = new TextBox { AccessibleName = "Python path" };
+        readonly TextBox ollamaModel = new TextBox { AccessibleName = "Ollama model" };
+        string configFolder = AppContext.BaseDirectory;
         readonly ComboBox theme = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Theme" };
 
         public event EventHandler SaveRequested;
@@ -146,8 +150,13 @@ namespace NightShift
             AddSetting("\uE768", "Resume the queue at startup", "One minute after Windows starts it, run the queue if jobs are left.", resumeStartup);
 
             Section("FFmpeg");                                                        // feature: trim & export
-            AddSetting("\uE756", "FFmpeg path", "Full path to ffmpeg.exe (leave empty to use PATH). Needed for Trim & Export.\nDownload: https://ffmpeg.org/download.html",
+            AddSetting("\uE756", "FFmpeg path", "Full path to ffmpeg.exe (leave empty to use PATH). Used by Trim & Export and Clipper.\nDownload: https://ffmpeg.org/download.html",
                 field: Input(ffmpegPath, 34));
+            Section("Clipper");
+            AddSetting("\uE756", "Python path", "Python 3.10 or later with the Clipper packages installed. Use python from PATH, or enter the path to python.exe.",
+                field: Input(pythonPath, 34));
+            AddSetting("\uE756", "Ollama model", "Local model used when a Clipper job has Use AI enabled. The default is llama3.1.",
+                field: Input(ollamaModel, 34));
 
             Section("Appearance");                                                        // feature: theme
             theme.Items.AddRange(new object[] { "System", "Light", "Dark" });
@@ -269,6 +278,7 @@ namespace NightShift
 
         public void LoadFrom(Config cfg)
         {
+            if (!string.IsNullOrWhiteSpace(cfg.FilePath)) configFolder = Path.GetDirectoryName(cfg.FilePath);
             awake.Checked = cfg.KeepAwake;
             retry.Checked = cfg.RetryOnce;
             delay.Value = Math.Clamp(cfg.ResumeDelaySeconds, 0, 3600);
@@ -304,6 +314,8 @@ namespace NightShift
             startup.Checked = cfg.StartWithWindows;                               // starting with Windows
             resumeStartup.Checked = cfg.ResumeOnStartup;
             ffmpegPath.Text = cfg.FfmpegPath;                                     // FFmpeg
+            pythonPath.Text = cfg.PythonPath;
+            ollamaModel.Text = cfg.OllamaModel;
             theme.SelectedIndex = (int)cfg.Theme;                                 // theme
         }
 
@@ -319,7 +331,9 @@ namespace NightShift
             foreach (var url in new[] { discord.Text.Trim(), ntfyServer.Text.Trim() })
                 if (url != "" && !(Uri.TryCreate(url, UriKind.Absolute, out var u) && (u.Scheme == "https" || u.Scheme == "http")))
                     return "This isn't a web address: " + url;
-            return null;
+            if (ollamaModel.Text.Trim() != "" && !ClipperTemplate.ValidModel(ollamaModel.Text.Trim()))
+                return "Enter an Ollama model name such as llama3.1 or llama3.1:8b.";
+            return Config.PythonPathProblem(pythonPath.Text, configFolder);
         }
 
         public void ApplyTo(Config cfg)
@@ -351,6 +365,8 @@ namespace NightShift
             cfg.StartWithWindows = startup.Checked;                               // starting with Windows
             cfg.ResumeOnStartup = resumeStartup.Checked;
             cfg.FfmpegPath = ffmpegPath.Text.Trim();                              // FFmpeg
+            cfg.PythonPath = string.IsNullOrWhiteSpace(pythonPath.Text) ? Config.DefaultPython : pythonPath.Text.Trim();
+            cfg.OllamaModel = string.IsNullOrWhiteSpace(ollamaModel.Text) ? Config.DefaultOllamaModel : ollamaModel.Text.Trim();
             cfg.Theme = (ThemeMode)theme.SelectedIndex;                           // theme
         }
 

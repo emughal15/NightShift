@@ -1,5 +1,43 @@
 # NightShift
 
+**NightShift watches Twitch streams live and turns the best moments into ready-to-post vertical clips for YouTube Shorts, TikTok and Reels, all on your own PC.**
+
+Point it at up to three channels and leave it running. NightShift:
+- keeps a rolling 10-minute buffer of each stream and reads Twitch chat (anonymously; it never posts);
+- spots a moment when chat suddenly speeds up and fills with hype, and cuts the video around it;
+- uses local AI (Whisper for captions, Ollama for judgement) to drop spam, trim to clean sentence boundaries and write a title, description and hashtags;
+- renders a 1080×1920 clip with burned-in captions, either a split view with the streamer's facecam on top or the full stream fitted to vertical;
+- writes a credit line with the streamer's Twitch link next to every clip, and can copy the best ones (by score) into a `to-upload` folder ready to drag into YouTube Studio or TikTok.
+
+NightShift also has a general job queue for long GPU work such as overnight renders. It pauses for games, keeps to set hours, rests a hot GPU, checks each job's output and sends you a morning report. The queue is described [further down](#the-job-queue).
+
+## Live clipping: quick start
+
+1. Set up Clipper's Python environment and FFmpeg ([Clipper setup](tools/clipper/README.md#windows-setup)), install Streamlink with the command below, and run [Ollama](https://ollama.com) with a chat model such as `gemma4:12b`.
+
+   ```powershell
+   .\tools\clipper\.venv\Scripts\python.exe -m pip install -r .\tools\clipper\requirements.txt
+   ```
+2. Open **Clips → Live watch** (or **From template → Live watch**) and fill in the form:
+
+   | Field | Example | What it does |
+   |---|---|---|
+   | Channel | `kaicenat, theburntpeanut` | 1–3 Twitch names or links |
+   | Seconds before / after | `70` / `30` | Video kept around each chat spike (up to 540 s in total) |
+   | Min clip seconds | `65` | Shortest clip to keep. Use 61 or more for TikTok's over-a-minute rewards; it can't be more than before + after |
+   | Stage clips scoring | `3.5` | Copy clips at or above this score, with their post text, into `to-upload` beside `nightshift.json`. Leave blank to turn off |
+   | Sensitivity | `high` | How big a chat spike has to be (low, normal or high) |
+   | Max clips per hour | `6` | Hourly cap. A spike that beats every clip made in the last hour still gets through after the cap is full |
+   | Watch for hours | `6` | How long to watch |
+   | Use AI | `yes` | Let Ollama review, trim and title each moment |
+   | Layout | `split` | `split` (facecam on top), `fit` (whole stream) or `both` |
+   | Facecam box | `0,40,20,20; 15,68,13,32` | Facecam position as left, top, width and height in % of the frame, one box per channel separated by `;` |
+3. Start the queue. Clips show up on the **Clips** page as they render. Each one gets a score, the AI's reason, a `.txt` post with title, description, credit and hashtags, and a review page.
+
+A live job ignores game pauses, run hours and GPU breaks; manual Pause and the thermal guard still apply. Restarting keeps the saved clips and the original deadline, with a fresh video buffer. Only clip channels that allow it or whose clipping program you're in, and always credit the streamer.
+
+## The job queue
+
 NightShift runs PowerShell scripts and Windows programs in order, usually long GPU jobs such as overnight video renders. It pauses the queue when a configured game starts and resumes after the game closes. It can also limit jobs to set hours, rest the GPU, alert you when jobs finish, warn about other programs holding GPU memory, check each job's output, and track progress from a job's log.
 
 ## Build and open
@@ -103,6 +141,24 @@ In the job window, set a **Check command**: any command line, run in the job's f
 
 `{Field}` becomes what you type. `{Field:safe}` becomes a file-name version of it (`Too Broke to Fly... So He Mailed Himself` becomes `Too_Broke_to_Fly_So_He_Mailed_Himself`). Any job setting can use them.
 
+### Clipper
+
+Clipper turns a YouTube video or Twitch VOD into 1080×1920 clips for Shorts, TikTok, and Reels. It scores audio peaks and chat replay when available, burns in timed captions, and normalizes the audio. Local Ollama can rank highlights, trim to sentence boundaries, and write titles.
+
+1. Install Python 3.10 or later and FFmpeg. The easiest setup is Clipper's own environment in `tools\clipper\.venv` (see [Clipper setup](tools/clipper/README.md#windows-setup)): with **Settings → Clipper → Python path** left at `python`, NightShift finds and uses it automatically. Configure **FFmpeg path** if FFmpeg is outside `PATH`. For AI, run Ollama locally; if the configured model isn't installed, Clipper uses another installed chat model. Works on NVIDIA, AMD and Intel GPUs: video encoding uses NVENC, AMF or the CPU, and transcription uses CUDA on NVIDIA or the CPU otherwise.
+2. Choose **From template → Clipper**. Paste the link, set the clip count and the shortest and longest lengths, and choose **Use AI**. Defaults are eight clips, 20–60 seconds each, with AI enabled. Start the queue when ready.
+3. When the job finishes, right-click it and choose **Open clip review** or **Open Output Folder**. Each job gets a dated folder under `clips` beside `nightshift.json`. The review page shows each video, score, source range, and reason for selection. The morning report shows how many clips the job made.
+
+Clipper resumes from its saved results after a pause or retry. Only clip content you have permission to use, such as your own videos or VODs covered by a streamer's official clipping program.
+
+#### Clips page
+
+Open **Clips** on the sidebar to browse runs, newest first. Each finished video has a preview thumbnail, length, score, and selection reason. Use **Play**, **Show in folder**, or **Copy title** on any card. **New clip job** opens the Clipper template, and **Open clips folder** opens the output directory. The page updates when you open it or when a Clipper job finishes. Use **Refresh** to pick up changes made outside NightShift.
+
+### Live watch
+
+See [Live clipping: quick start](#live-clipping-quick-start) for setup and every field. Twitch chat is read anonymously over TLS and logged locally in each run's `chat.log`. Without Ollama, a chat spike gets a simple title and keeps its whole captured window. The defaults are 40 seconds before and 20 after a spike, clips of at least 30 seconds, and up to six clips per hour for six hours.
+
 ## Settings reference (`nightshift.json`)
 
 | Setting | Default | Meaning |
@@ -121,6 +177,7 @@ In the job window, set a **Check command**: any command line, run in the job's f
 | `GpuIdleWarnMinutes`, `GpuIdlePercent` | `10`, `5` | Warn when a running job leaves the GPU under this % this long |
 | `StartWithWindows`, `ResumeOnStartup` | off, off | Open at sign-in; start the queue a minute later |
 | `Templates` | empty | Job templates for **From template** |
+| `PythonPath`, `OllamaModel` | `python`, `llama3.1` | Python executable and optional local AI model used by Clipper |
 | Per job: `PauseAfter` | off | Pause the queue when this job ends |
 | Per job: `CheckCommand`, `CheckPassPattern` | empty | Output check after success, and the regex its output must match |
 
@@ -134,7 +191,7 @@ Keep your own, personal queue files in `private\` in the project folder: git ign
 
 ## Run the engine checks
 
-Run this command in PowerShell from the project folder. It uses the demo script and renamed copies of `ping.exe`, needs no GPU work, and changes nothing outside a temporary folder. It checks:
+Run this command in PowerShell from the project folder. It uses the demo script and named test processes in a temporary folder and needs no network or GPU work. It checks:
 - settings load and save correctly, including the example file;
 - manual pause and resume, automatic game pause and resume, the one-time retry and skipping finished jobs;
 - every feature above. For alerts it shows a test Windows pop-up and prints the Discord and ntfy messages without sending them. For start with Windows it adds and removes a separate test entry.

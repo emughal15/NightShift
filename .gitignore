@@ -4,3 +4,11 @@ obj/
 logs/
 nightshift.json
 private/
+tools/clipper/.venv/
+
+.codex/
+.vscode/
+to-upload/
+*.mp4
+tools/clipper/__pycache__/
+tools/clipper/leonida-*.png
