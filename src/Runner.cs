@@ -41,6 +41,8 @@ namespace NightShift
         Regex progressRx;                                                // the job's progress pattern
         DateTime phaseStart;                                             // when the current "x/y" count started
         int phaseStartCount, phaseTotal = -1;                            // its first number and its total
+        DateTime? reportedFinish;                                        // finish time from the job's own "Approx. N min left" line
+        static readonly Regex ReportedLeft = new Regex(@"\bApprox\.? (\d{1,5}) min(?:utes)? left\b", RegexOptions.IgnoreCase);
         DateTime? cachedFinish;                                          // last computed finish estimate (stable between updates)
         DateTime lastProgressUpdate = DateTime.MinValue;                 // when progress last advanced (for stable ETA)
         List<double> stepIntervals = new List<double>();                 // recent step times (seconds per step)
@@ -624,6 +626,7 @@ namespace NightShift
             phaseStartCount = 0;
             phaseStart = DateTime.MinValue;
             cachedFinish = null;
+            reportedFinish = null;
             lastProgressUpdate = DateTime.MinValue;
             stepIntervals.Clear();
             job.ProgressCurrent = job.ProgressTotal = 0;                  // no progress yet
@@ -1064,6 +1067,11 @@ namespace NightShift
             if (tail == null) return;
             var lines = tail.ReadNew();
             if (lines.Count > 0) lastLogActivity = now;                   // log is growing: job is alive
+            foreach (string line in lines)
+            {
+                var left = ReportedLeft.Match(line);
+                if (left.Success) reportedFinish = now.AddMinutes(int.Parse(left.Groups[1].Value));
+            }
             if (progressRx == null) return;                               // no pattern set
             var job = Current;
             foreach (string line in lines)
@@ -1112,8 +1120,14 @@ namespace NightShift
                 double avgPerStep = stepIntervals.Average();  // use smoothed average
                 byProgress = lastProgressUpdate.AddSeconds(avgPerStep * (job.ProgressTotal - job.ProgressCurrent));  // anchored to last progress timestamp
             }
-            if (byProgress == null && job.EstimateMinutes > 0)  // only fall back to configured estimate if no progress data yet
-                byEstimate = runStart.AddSeconds(Math.Max(60, job.EstimateMinutes * 60));  // anchored to job start, not DateTime.Now
+            if (byProgress == null)                                       // not enough steps timed yet
+            {
+                if (reportedFinish != null) return reportedFinish;        // the job's own guess is fresher than a fixed length
+                if (job.EstimateMinutes > 0)
+                    byEstimate = runStart.AddSeconds(Math.Max(60, job.EstimateMinutes * 60));  // anchored to job start, not DateTime.Now
+                else if (FinishedAlikeSeconds(job) is int typical)
+                    byEstimate = runStart.AddSeconds(Math.Max(60, typical - baseElapsed));
+            }
             if (byProgress != null)
             {
                 cachedFinish = byProgress;
@@ -1126,6 +1140,25 @@ namespace NightShift
                 return byEstimate;
             }
             return null;  // Still estimating
+        }
+
+        /// Expected total length of a queued job in seconds, or 0 if there's no way to tell.
+        public int EstimatedSeconds(Job job)
+        {
+            if (job.EstimateMinutes > 0) return job.EstimateMinutes * 60;
+            if (FinishedAlikeSeconds(job) is int typical) return typical;
+            if (Current != null && Alike(job, Current) && CurrentFinish() is DateTime end)
+                return baseElapsed + (int)(end - runStart).TotalSeconds;  // same render as the running one
+            return 0;
+        }
+
+        // The same script with the same progress pattern: one kind of render with different arguments.
+        static bool Alike(Job a, Job b) => !string.IsNullOrWhiteSpace(a.ProgressRegex) && a.Run == b.Run && a.ProgressRegex == b.ProgressRegex;
+
+        int? FinishedAlikeSeconds(Job job)                                // average of finished ones; under a minute means it had nothing to do
+        {
+            var times = cfg.Jobs.Where(j => j.Status == JobStatus.Done && j.ElapsedSeconds >= 60 && Alike(j, job)).Select(j => j.ElapsedSeconds).ToList();
+            return times.Count > 0 ? (int)times.Average() : (int?)null;
         }
 
         Regex MakeRegex(Job job)

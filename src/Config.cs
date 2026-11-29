@@ -62,6 +62,7 @@ namespace NightShift
     /// Everything in nightshift.json.
     public class Config
     {
+        public bool AutoPostReels { get; set; }
         static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
             PropertyNameCaseInsensitive = true,
@@ -120,11 +121,16 @@ namespace NightShift
         public bool ResumeOnStartup { get; set; }                    // and start the queue a minute later
 
         // FFmpeg
-        public string FfmpegPath { get; set; } = "";                 // path to ffmpeg.exe (empty = try PATH)
+        public string FfmpegPath { get; set; } = "";                 // empty uses bundled FFmpeg or PATH
         public const string DefaultPython = "python";
         public const string DefaultOllamaModel = "llama3.1";
         public string PythonPath { get; set; } = DefaultPython;     // Python used by Clipper
         public string OllamaModel { get; set; } = DefaultOllamaModel;
+        public bool OllamaNoticeShown { get; set; }
+
+        public static string BundledFfmpeg => Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffmpeg.exe");
+        public string FfmpegFor() => !string.IsNullOrWhiteSpace(FfmpegPath) ? ProgramPath(FfmpegPath)
+            : File.Exists(BundledFfmpeg) ? BundledFfmpeg : "";
 
         public List<JobTemplate> Templates { get; set; } = new List<JobTemplate>();  // ready-made job sets for "Add from template"
         public List<Job> Jobs { get; set; } = new List<Job>();       // the queue, in order
@@ -161,9 +167,19 @@ namespace NightShift
         {
             bool exists = File.Exists(path);
             string json = exists ? File.ReadAllText(path) : "";
-            Config c = string.IsNullOrWhiteSpace(json)
-                ? new Config()
-                : JsonSerializer.Deserialize<Config>(json, JsonOptions) ?? new Config();
+            Config c;
+            try
+            {
+                if (json.IndexOf('\0') >= 0) throw new JsonException("file is zero bytes (crash during save)");
+                c = string.IsNullOrWhiteSpace(json)
+                    ? new Config()
+                    : JsonSerializer.Deserialize<Config>(json, JsonOptions) ?? new Config();
+            }
+            catch (JsonException) when (File.Exists(path + ".prev"))                    // broken by a crash: use the last good copy
+            {
+                File.Copy(path, path + ".broken-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"), true);
+                c = JsonSerializer.Deserialize<Config>(File.ReadAllText(path + ".prev"), JsonOptions) ?? new Config();
+            }
             if (c.Games == null) c.Games = new List<string>();                           // fill in lists the file left out
             if (c.CloseBeforeJob == null) c.CloseBeforeJob = new List<string>();
             if (c.Jobs == null) c.Jobs = new List<Job>();
@@ -203,8 +219,16 @@ namespace NightShift
             Directory.CreateDirectory(Folder);                                           // make the folder if needed
             string json = JsonSerializer.Serialize(this, JsonOptions);
             string tmp = FilePath + ".tmp";                                              // temporary file next to it
-            File.WriteAllText(tmp, json + Environment.NewLine); // write the temporary file
-            if (File.Exists(FilePath)) File.Replace(tmp, FilePath, null);                // swap it in for the old file
+            // Flush(true) forces the bytes onto the disk before the swap. Without it a power loss or
+            // hard crash right after a save left nightshift.json as all zero bytes (2026-11-29).
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var w = new StreamWriter(fs, new System.Text.UTF8Encoding(false)))
+            {
+                w.Write(json + Environment.NewLine);                                     // write the temporary file
+                w.Flush();
+                fs.Flush(true);                                                          // and make sure it is really on disk
+            }
+            if (File.Exists(FilePath)) File.Replace(tmp, FilePath, FilePath + ".prev");  // swap it in, keeping the last good copy
             else File.Move(tmp, FilePath);                                               // or just rename it if there was none
         }
 

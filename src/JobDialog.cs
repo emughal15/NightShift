@@ -330,7 +330,7 @@ namespace NightShift
                         else box = new TextBox
                         {
                             BorderStyle = BorderStyle.FixedSingle, Text = value,
-                            PlaceholderText = liveWatch != null && field == LiveWatchTemplate.Channel ? "e.g. theburntpeanut, xqc" :
+                            PlaceholderText = liveWatch != null && field == LiveWatchTemplate.Channel ? "e.g. fanum, https://youtube.com/@ohnepixel/live" :
                                 liveWatch != null && field == ClipperTemplate.FacecamBox ? "Optional, e.g. 17,70,14,30 or one per channel: 12,66,22,34; 0,42,20,23" :
                                 clipTemplate && field == ClipperTemplate.FacecamBox ? "Optional, e.g. 17,70,14,30" : ""
                         };
@@ -869,7 +869,8 @@ namespace NightShift
             }
 
             // Build FFmpeg arguments (no -y flag, so it refuses to overwrite)
-            string args = BuildFfmpegArgs(src, dst, start, hasEnd ? end : (TimeSpan?)null, reencode);
+            string args = BuildFfmpegArgs(src, dst, start, hasEnd ? end : (TimeSpan?)null, reencode,
+                string.Equals(ffmpeg, Config.BundledFfmpeg, StringComparison.OrdinalIgnoreCase));
 
             // Run export in background with progress window
             RunExport(owner, ffmpeg, args, S);
@@ -898,11 +899,8 @@ namespace NightShift
 
         static string FindFfmpeg(Config cfg)
         {
-            if (!string.IsNullOrWhiteSpace(cfg.FfmpegPath))
-            {
-                string p = cfg.ProgramPath(cfg.FfmpegPath);
-                if (File.Exists(p)) return p;
-            }
+            string configured = cfg.FfmpegFor();
+            if (File.Exists(configured)) return configured;
             // Try PATH
             string pathVar = Environment.GetEnvironmentVariable("PATH");
             if (!string.IsNullOrEmpty(pathVar))
@@ -923,9 +921,10 @@ namespace NightShift
         static string FindFfprobe(Config cfg)
         {
             // First, check the configured ffmpeg path's directory for ffprobe
-            if (!string.IsNullOrWhiteSpace(cfg.FfmpegPath))
+            string ffmpeg = cfg.FfmpegFor();
+            if (ffmpeg.Length > 0)
             {
-                string ffmpegDir = Path.GetDirectoryName(cfg.ProgramPath(cfg.FfmpegPath));
+                string ffmpegDir = Path.GetDirectoryName(ffmpeg);
                 if (!string.IsNullOrEmpty(ffmpegDir))
                 {
                     string p = Path.Combine(ffmpegDir, "ffprobe.exe");
@@ -1014,7 +1013,7 @@ namespace NightShift
             return null;
         }
 
-        static string BuildFfmpegArgs(string src, string dst, TimeSpan start, TimeSpan? end, bool reencode)
+        static string BuildFfmpegArgs(string src, string dst, TimeSpan start, TimeSpan? end, bool reencode, bool bundled)
         {
             var sb = new StringBuilder();
             // No -y flag: refuse to overwrite existing file
@@ -1029,7 +1028,9 @@ namespace NightShift
                     TimeSpan duration = end.Value - start;
                     sb.Append("-t ").Append(duration.ToString(@"hh\:mm\:ss")).Append(" ");
                 }
-                sb.Append("-c:v libx264 -preset medium -crf 20 -c:a aac -b:a 192k ");
+                sb.Append(bundled ? "-c:v h264_mf -hw_encoding 0 -b:v 8M -pix_fmt yuv420p "
+                    : "-c:v libx264 -preset medium -crf 20 ");
+                sb.Append("-c:a aac -b:a 192k ");
             }
             else
             {

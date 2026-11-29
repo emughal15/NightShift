@@ -13,8 +13,9 @@ namespace NightShift
         public static bool _crashShutdown;            // true during crash-induced shutdown - suppresses "job running" prompt
 
         [STAThread]                                                                  // windows need this mode
-        static void Main(string[] args)
+        static int Main(string[] args)
         {
+            if (args.Length == 1 && args[0] == "--self-check") return PortableCheck.Run();
             ApplicationConfiguration.Initialize();  // MUST be first - before any IWin32Window is created
 
             // BUG 2: Global exception handlers - log crashes instead of dying silently
@@ -41,9 +42,9 @@ namespace NightShift
             {
                 if (!first)                                                          // another copy holds it
                 {
-                    if (byWindows) return;                                           // at sign-in, just quietly do nothing
+                    if (byWindows) return 0;                                         // at sign-in, just quietly do nothing
                     MessageBox.Show("NightShift is already open.", "NightShift");    // say so
-                    return;                                                          // and quit (two queues would fight over the GPU)
+                    return 0;                                                        // and quit (two queues would fight over the GPU)
                 }
                 _mainForm = new MainForm(byWindows);
 
@@ -56,6 +57,7 @@ namespace NightShift
 
                 Application.Run(_mainForm);                                          // open the main window (minimized if Windows started it) and wait until it closes
             }
+            return 0;
         }
 
         static void HandleCrash(Exception ex, string threadKind)

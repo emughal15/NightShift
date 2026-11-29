@@ -1,0 +1,13 @@
+NightShift Portable third-party notices
+
+FFmpeg is supplied as an LGPL shared build from FFmpeg-Builds. The exact FFmpeg
+source, build recipes, configure flags and license texts are in FFmpeg\.
+PyAV is built from its pinned source against the same FFmpeg shared libraries.
+
+Python and Node.js license and bundled component notices are included here.
+Python-packages\INDEX.txt lists the pinned package versions and license labels.
+The associated folders contain notices or package metadata from their wheels.
+
+The .NET and Windows Desktop runtime notices are included here.
+The app also includes Microsoft Visual C++ Redistributable runtime DLLs.
+https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files

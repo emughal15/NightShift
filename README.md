@@ -51,6 +51,26 @@ Install the [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.
 
 The build copies the examples next to the executable. NightShift reads existing `nightshift.json` files beside the executable, with `%APPDATA%\NightShift` as the fallback. Use **Open folder** in the sidebar to locate the active settings and logs. **Settings** opens the queue preferences, and **Save settings** applies your changes.
 
+## Package NightShift Portable
+
+On the packaging PC, install the .NET 10 SDK, PowerShell 7.4 or later, 64-bit
+Python 3.13, and Visual Studio Build Tools with **Desktop development with C++**.
+Open the x64 Developer PowerShell with PowerShell 7 and run this from the repo.
+
+~~~powershell
+.\package.ps1 -Version 1.0.0
+~~~
+
+The script needs internet access to fetch the Windows runtimes and pinned Python
+packages. It builds PyAV 17.1.0 against the LGPL FFmpeg DLLs and tests an offline
+copy of the result from a path with spaces and a stripped PATH. It writes the
+folder and ZIP under dist. The audit checks the Git-configured email. Add
+-OwnerEmail if there is another email to screen for.
+
+Edit the placeholder in tools/portable/EULA.txt before packaging for sale.
+For a separate package check, run tests/Test-Portable.ps1 against the extracted
+folder.
+
 ## Try the demo
 
 1. Select **Add job** and choose **PowerShell script (.ps1)**. Give the job a name and select `examples\demo-job.ps1` beside the executable.
@@ -159,6 +179,21 @@ Open **Clips** on the sidebar to browse runs, newest first. Each finished video 
 
 See [Live clipping: quick start](#live-clipping-quick-start) for setup and every field. Twitch chat is read anonymously over TLS and logged locally in each run's `chat.log`. Without Ollama, a chat spike gets a simple title and keeps its whole captured window. The defaults are 40 seconds before and 20 after a spike, clips of at least 30 seconds, and up to six clips per hour for six hours.
 
+### Auto-post Reels
+
+Off by default. Turn on **Auto-post Reels** in Settings to post clips to Facebook and Instagram Reels beside the queue. It isn't a job and uses no GPU.
+
+- Every 15 minutes NightShift looks in the `to-reels` folder beside `nightshift.json`. It posts only clips you put there yourself; Clipper and Live watch never write to it.
+- It needs `metapost.json` (your Meta app and page details) in the same folder. Until that file exists, the events log says so once and nothing is posted.
+- Setup, including how to get the Meta tokens, is in [tools/meta_reels/SETUP.md](tools/meta_reels/SETUP.md). Both `to-reels` and `metapost.json` are git-ignored.
+
+### Crash-safe settings
+
+The queue and settings in `nightshift.json` survive a power cut or a PC crash:
+- each save writes a temporary file, forces it onto the disk, then swaps it in;
+- the copy it replaces is kept as `nightshift.json.prev`;
+- if NightShift opens and finds `nightshift.json` broken (for example all zero bytes after a crash), it loads `nightshift.json.prev` instead and keeps the broken file as `nightshift.json.broken-<date>`.
+
 ## Settings reference (`nightshift.json`)
 
 | Setting | Default | Meaning |
@@ -178,6 +213,8 @@ See [Live clipping: quick start](#live-clipping-quick-start) for setup and every
 | `StartWithWindows`, `ResumeOnStartup` | off, off | Open at sign-in; start the queue a minute later |
 | `Templates` | empty | Job templates for **From template** |
 | `PythonPath`, `OllamaModel` | `python`, `llama3.1` | Python executable and optional local AI model used by Clipper |
+| `FfmpegPath` | empty | ffmpeg.exe to use; empty uses the bundled copy (portable package) or `PATH` |
+| `AutoPostReels` | off | Post clips from `to-reels` to Facebook and Instagram Reels (see [Auto-post Reels](#auto-post-reels)) |
 | Per job: `PauseAfter` | off | Pause the queue when this job ends |
 | Per job: `CheckCommand`, `CheckPassPattern` | empty | Output check after success, and the regex its output must match |
 
@@ -198,4 +235,10 @@ Run this command in PowerShell from the project folder. It uses the demo script 
 
 ```powershell
 dotnet run --project .\tests\EngineTest.csproj -- .\examples\demo-job.ps1
+```
+
+The Python tests cover Live watch's AI clip picks, YouTube Live links and chat, and the Reels poster. They need no network and use the Clipper's own Python:
+
+```powershell
+foreach ($t in Get-ChildItem .\tests\test_*.py) { .\tools\clipper\.venv\Scripts\python.exe $t.FullName }
 ```

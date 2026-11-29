@@ -1,0 +1,9 @@
+NightShift Portable
+End User License Agreement placeholder
+
+Replace this placeholder with the terms for your distribution before listing
+NightShift for sale. The NightShift source license is in LICENSES\NightShift.txt.
+
+NightShift uses FFmpeg under the GNU Lesser General Public License. FFmpeg and
+other bundled components retain their respective licenses. Those licenses and
+the FFmpeg build and source information are in LICENSES.

@@ -45,6 +45,7 @@ namespace NightShift
                 Clipper();
                 LiveWatch();
                 LiveWatchGroups();
+                LiveWatchYouTube();
                 ClipTemplateLayouts();
                 ChatLogTailing();
                 ClipLibraryRuns();
@@ -59,8 +60,10 @@ namespace NightShift
                 OutputCheck();                      // feature 6
                 StartWithWindows();                 // feature 7
                 ProgressEtaStability();             // ETA stability regression test
+                ReportedFinish();                   // finish time before any step has been timed
                 MorningReport();                    // morning report feature
                 ThermalGuard();                     // thermal guard feature
+                ReelsAutoPost();                    // auto-post runs beside the queue
                 Console.WriteLine("Settings compatibility, the four engine checks and all new feature checks passed.");
                 return 0;
             }
@@ -492,6 +495,48 @@ namespace NightShift
             var run = ClipLibrary.Load(Path.Combine(folder, "clips"), job.WorkingFolder)[0];
             Check(run.Live && run.Status == ClipRunStatus.Running, "The Clips page needs the running status and live manifest flag.");
             Console.WriteLine("PASS Live watch template, Twitch channel validation, saved job flag and live metadata");
+        }
+
+        static void LiveWatchYouTube()
+        {
+            const string handle = "https://www.youtube.com/@ohnepixel";
+            const string video = "https://www.youtube.com/watch?v=AbC_123-xYz";
+            const string channel = "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv/live";
+            foreach (var (link, expected) in new[]
+            {
+                (handle, handle), ("https://youtube.com/@OhnePixel/live", handle), (channel, channel),
+                ("https://youtube.com/watch?list=unused&v=AbC_123-xYz&si=ignored", video),
+                ("https://youtu.be/AbC_123-xYz?si=ignored", video),
+                ("https://www.youtube.com/@%E7%8C%AB/live", "https://www.youtube.com/@%E7%8C%AB")
+            })
+                Check(LiveWatchTemplate.ChannelName(link) == expected, "YouTube link was rejected or normalized incorrectly: " + link);
+
+            foreach (string invalid in new[]
+            {
+                "https://youtube.com.evil/@ohnepixel", "https://youtube.com@evil.test/@ohnepixel",
+                "https://youtube.com/watch?list=abc", "https://youtube.com/watch?v=bad",
+                "https://youtube.com/watch?v=AbC_123-xYz&v=AbC_123-xYa",
+                "https://youtu.be/AbC_123-xYz/extra", "https://youtube.com/@foo%2fbar",
+                "https://youtube.com/channel/UCshort/live", "https://youtube.com/@ohnepixel/videos"
+            })
+                Check(LiveWatchTemplate.ChannelName(invalid) == null, "Invalid YouTube link accepted: " + invalid);
+
+            var mixed = LiveWatchTemplate.ChannelNames("fanum, " + handle + "/live FANUM " + handle + " " + video);
+            Check(string.Join(",", mixed) == "fanum," + handle + "," + video,
+                "Mixed channels should retain order and collapse duplicates.");
+            var template = new LiveWatchTemplate(Config.Load(Path.Combine(root, "youtube-live-config.json")));
+            Job group = template.Make(new Dictionary<string, string>
+            {
+                ["Channel"] = "fanum, " + handle + "/live", ["Layout"] = "both",
+                ["Facecam box"] = "12,66,22,34;0,42,20,23"
+            })[0];
+            Check(group.Arguments.Contains("--channel fanum," + handle + " --out ") &&
+                group.Arguments.Contains("--facecam \"12,66,22,34;0,42,20,23\""),
+                "A mixed group should pass the normalized channels and matching facecam boxes to Python.");
+            Job single = template.Make(new Dictionary<string, string> { ["Channel"] = video })[0];
+            Check(Path.GetFileName(single.WorkingFolder).EndsWith("_live_youtube-AbC_123-xYz", StringComparison.Ordinal),
+                "A YouTube watch should use the video ID in a Windows-safe output folder.");
+            Console.WriteLine("PASS YouTube Live channel validation, mixed group, facecam order and output folder");
         }
 
         static void LiveWatchGroups()
@@ -976,6 +1021,40 @@ namespace NightShift
             Console.WriteLine("PASS progress ETA stability (stable between updates, recalculates on advance)");
         }
 
+        static void ReportedFinish()                // a render with no rough length that prints its own time left
+        {
+            string script = Path.Combine(root, "reported.ps1");
+            File.WriteAllLines(script, new[] { "Write-Output ''", "Write-Output 'Rendering shot 1/9. Approx. 180 min left for this video before export.'", "Start-Sleep -Seconds 20" });
+            var job = new Job { Name = "reported", Run = script, ProgressRegex = @"Shot (\d+)/(\d+) saved" };
+            var next = new Job { Name = "reported next", Run = script, ProgressRegex = job.ProgressRegex };
+            Runner runner = CreateRunner(new List<Job> { job, next }, new List<string>());
+            try
+            {
+                runner.Start();
+                WaitFor(runner, () => runner.CurrentFinish() != null, "the script's own time left to become the finish time");
+                double minutes = (runner.CurrentFinish().Value - DateTime.Now).TotalMinutes;
+                Check(minutes > 178 && minutes < 181, "The finish should follow the script's 180 min, got " + minutes);
+                Check(Math.Abs(runner.EstimatedSeconds(next) - 180 * 60) < 120, "A waiting job like the running one should borrow its length.");
+                Check(runner.EstimatedSeconds(new Job { Name = "other", Run = "other.ps1", ProgressRegex = job.ProgressRegex }) == 0, "A different script should stay unknown.");
+                next.EstimateMinutes = 7;
+                Check(runner.EstimatedSeconds(next) == 420, "A rough length should win over a borrowed one.");
+            }
+            finally { runner.Shutdown(); }
+
+            var done = new Job { Name = "done one", Run = script, ProgressRegex = job.ProgressRegex, Status = JobStatus.Done, ElapsedSeconds = 9000 };
+            File.WriteAllText(script, "Start-Sleep -Seconds 20");         // now it prints nothing
+            var silent = new Job { Name = "silent", Run = script, ProgressRegex = job.ProgressRegex };
+            runner = CreateRunner(new List<Job> { done, silent }, new List<string>());
+            try
+            {
+                runner.Start();
+                WaitFor(runner, () => runner.Current == silent, "the silent job to start");
+                Check(runner.CurrentFinish() is DateTime end && Math.Abs((end - DateTime.Now).TotalMinutes - 150) < 2, "With no output yet, use the finished jobs' length.");
+            }
+            finally { runner.Shutdown(); }
+            Console.WriteLine("PASS finish time from the job's own output");
+        }
+
         static void MorningReport()                 // morning report triggers and content
         {
             // 1. MorningReportAt fixed time - the job outlasts the wait (up to 60 s), so only the fixed time can trigger it
@@ -1282,6 +1361,103 @@ namespace NightShift
                 "Bad thermal values should fall back to safe ones.");
             Check(!new Config().ThermalGuardOn && new Config().ThermalPauseC == 85, "Thermal guard should default to off, 85 °C.");
             Console.WriteLine("PASS thermal guard settings load safely");
+        }
+
+        static void ReelsAutoPost()                 // auto-post runs beside the queue, never as one of its jobs
+        {
+            string folder = Path.Combine(root, "reels"), staged = Path.Combine(folder, "to-upload"), approved = Path.Combine(folder, "to-reels");
+            Directory.CreateDirectory(staged);
+            File.WriteAllText(Path.Combine(staged, "clip.mp4"), "fixture");
+            string script = Path.Combine(folder, "stand-in.py"), mode = Path.Combine(folder, "mode"), runs = Path.Combine(folder, "runs");
+            File.WriteAllText(script, """
+                import pathlib, sys, time
+                here = pathlib.Path(__file__).parent
+                with (here / "runs").open("a") as log:
+                    log.write(sys.argv[-1] + "\n")
+                mode = (here / "mode").read_text()
+                if mode == "hang":
+                    time.sleep(60)
+                print("Token expired" if mode == "fail" else "Posted clip.mp4 to instagram (1).")
+                sys.exit(mode == "fail")
+                """);
+            File.WriteAllText(mode, "ok");
+
+            var cfg = new Config { FilePath = Path.Combine(folder, "nightshift.json"), Games = new List<string>() };
+            var said = new List<string>();
+            var failures = new List<string>();
+            var poster = new ReelsPoster(cfg, script);
+            poster.Logged += said.Add;
+            poster.Failed += failures.Add;
+            Job job = Demo("beside-reels", 8);
+            Runner runner = CreateRunner(job);
+            var alerts = new List<string>();
+            runner.Alerted += (kind, title, text) => alerts.Add(title);
+            DateTime at = DateTime.Now;
+            int Runs() => File.Exists(runs) ? File.ReadAllLines(runs).Length : 0;
+            void Pass()
+            {
+                at = at.AddMinutes(16);
+                poster.Tick(at);
+                WaitFor(runner, () => { poster.Tick(at); return !poster.Running; }, "auto-post pass");
+            }
+            try
+            {
+                runner.Start();
+                WaitFor(runner, () => runner.JobRunning, "job beside auto-post");
+
+                Pass();
+                Check(Runs() == 0, "Auto-post must stay off until it is switched on.");
+
+                cfg.AutoPostReels = true;
+                Directory.CreateDirectory(approved);
+                File.WriteAllText(Path.Combine(approved, "early.mp4"), "fixture");
+                Pass();
+                Pass();
+                File.Delete(Path.Combine(approved, "early.mp4"));
+                Check(Runs() == 0 && said.FindAll(s => s.Contains("metapost.json")).Count == 1,
+                    "Without metapost.json nothing should run, and the warning should appear once.");
+
+                File.WriteAllText(Path.Combine(folder, "metapost.json"), "{}");
+                Pass();
+                Check(Runs() == 0 && Directory.Exists(approved),
+                    "A staged clip must wait for approval, and to-reels should be ready for it.");
+                File.Copy(Path.Combine(staged, "clip.mp4"), Path.Combine(approved, "clip.mp4"));
+                Pass();
+                Check(Runs() == 1 && File.ReadAllLines(runs)[0] == approved, "Only to-reels should be handed to the publisher.");
+                Check(Runs() == 1 && runner.JobRunning && cfg.Jobs.Count == 0,
+                    "Auto-post should work while a render runs, without becoming a queue job.");
+                Check(failures.Count == 0 && alerts.Count == 0 && said.Exists(s => s.Contains("Posted clip.mp4")),
+                    "A successful pass should be logged without any alert.");
+
+                poster.Tick(at.AddMinutes(14));
+                Check(!poster.Running && Runs() == 1, "Auto-post should check only every 15 minutes.");
+
+                cfg.Games.Add(Process.GetCurrentProcess().ProcessName);
+                Pass();
+                Check(Runs() == 1, "Auto-post should wait while a game runs.");
+                cfg.Games.Clear();
+
+                File.WriteAllText(mode, "fail");
+                Pass();
+                Pass();
+                Check(Runs() == 3 && failures.Count == 1 && failures[0].Contains("Token expired"),
+                    "A repeated failure should alert once, with its reason.");
+                File.WriteAllText(mode, "ok");
+                Pass();
+                File.WriteAllText(mode, "fail");
+                Pass();
+                Check(failures.Count == 2, "A failure after a success should alert again.");
+
+                File.WriteAllText(mode, "hang");
+                at = at.AddMinutes(16);
+                poster.Tick(at);
+                WaitFor(runner, () => Runs() == 6, "long upload to start");
+                cfg.AutoPostReels = false;
+                poster.Tick(at);
+                Check(!poster.Running && failures.Count == 2, "Switching auto-post off should stop it quietly.");
+            }
+            finally { poster.Stop(); runner.Shutdown(); }
+            Console.WriteLine("PASS Reels auto-post runs beside the queue without alert spam");
         }
 
         static Process StartTestProcess(string name)

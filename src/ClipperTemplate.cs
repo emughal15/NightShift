@@ -60,7 +60,7 @@ namespace NightShift
                 "--min", min.ToString(CultureInfo.InvariantCulture),
                 "--max", max.ToString(CultureInfo.InvariantCulture)
             };
-            if (!string.IsNullOrWhiteSpace(cfg.FfmpegPath)) args.AddRange(new[] { "--ffmpeg", Quote(cfg.ProgramPath(cfg.FfmpegPath)) });
+            AddFfmpegArgument(cfg, args);
             AddLayoutArguments(args, Value(Layout), Value(FacecamBox));
             if (useAi) args.AddRange(new[] { "--ollama-model", Quote(cfg.OllamaModel) });
             else args.Add("--no-ai");
@@ -83,21 +83,28 @@ namespace NightShift
             };
         }
 
-        /// The Python to run Clipper with: the one set in Settings, or (with the default "python") Clipper's own
-        /// tools\clipper\.venv when it exists, next to the exe or in the source folder the exe was built from.
+        internal static void AddFfmpegArgument(Config cfg, List<string> args)
+        {
+            string ffmpeg = cfg.FfmpegFor();
+            if (ffmpeg.Length > 0) args.AddRange(new[] { "--ffmpeg", Quote(ffmpeg) });
+        }
+
+        /// Settings override the bundled Python. Development builds can use Clipper's source venv.
         public static string PythonFor(Config cfg)
         {
             if (!string.Equals((cfg.PythonPath ?? "").Trim(), Config.DefaultPython, StringComparison.OrdinalIgnoreCase) &&
                 !string.IsNullOrWhiteSpace(cfg.PythonPath))
                 return cfg.ProgramPath(cfg.PythonPath);                          // the user chose one
             string exeDir = AppContext.BaseDirectory;
+            string bundled = Path.Combine(exeDir, "python", "python.exe");
+            if (File.Exists(bundled)) return bundled;
             foreach (var root in new[] { exeDir, Path.Combine(exeDir, "..", ".."), cfg.Folder })   // bin\Release -> the project folder
             {
                 if (string.IsNullOrEmpty(root)) continue;
                 string venv = Path.GetFullPath(Path.Combine(root, "tools", "clipper", ".venv", "Scripts", "python.exe"));
                 if (File.Exists(venv)) return venv;
             }
-            return cfg.ProgramPath(cfg.PythonPath ?? Config.DefaultPython);       // plain "python" from PATH
+            return cfg.ProgramPath(Config.DefaultPython);                        // plain "python" from PATH
         }
 
         static bool ValidLink(string link)

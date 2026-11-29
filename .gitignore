@@ -9,6 +9,9 @@ tools/clipper/.venv/
 .codex/
 .vscode/
 to-upload/
+to-reels/
+metapost.json
 *.mp4
 tools/clipper/__pycache__/
 tools/clipper/leonida-*.png
+dist/

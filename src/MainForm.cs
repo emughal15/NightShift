@@ -4,7 +4,9 @@ using System.Diagnostics;           // opening folders
 using System.Drawing;               // colours, fonts, sizes
 using System.IO;                    // files
 using System.Linq;                  // Any()
+using System.Net.Http;
 using System.Runtime.InteropServices; // P/Invoke for SetWindowTheme
+using System.Threading.Tasks;
 using System.Windows.Forms;         // windows and controls
 
 namespace NightShift
@@ -34,6 +36,7 @@ namespace NightShift
     {
         Config cfg;                                                   // settings and jobs
         Runner runner;                                                // the queue engine
+        ReelsPoster reels;
         float k = 1;                                                  // screen scale (1 = 100%, 1.5 = 150%)
         readonly ThemedListView list = new ThemedListView();          // the job list
         readonly DesktopButton startBtn = new DesktopButton(), pauseBtn = new DesktopButton(), resumeBtn = new DesktopButton();
@@ -93,7 +96,7 @@ namespace NightShift
             timer.Interval = 1000;                                    // once a second...
             timer.Tick += (s, e) => OnTimer();                        // ...run OnTimer
             timer.Start();
-            Shown += (s, e) => { PlaceSplitter(); RefreshAll(); ApplyTheme(); };
+            Shown += async (s, e) => { PlaceSplitter(); RefreshAll(); ApplyTheme(); await ShowOllamaNotice(); };
             Resize += (s, e) => { if (!splitterPlaced) PlaceSplitter(); };  // started minimized: place it the first time the window opens up
 
             // Subscribe to theme changes
@@ -475,10 +478,44 @@ namespace NightShift
 
         string ClipsFolder => Path.Combine(cfg.Folder, "clips");
 
+        async Task ShowOllamaNotice()
+        {
+            if (cfg.OllamaNoticeShown) return;
+            using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+                { Timeout = TimeSpan.FromSeconds(2) };
+            try
+            {
+                using var response = await http.GetAsync("http://localhost:11434/api/tags");
+                if (response.IsSuccessStatusCode) return;
+            }
+            catch (HttpRequestException) { }                            // the local server is unavailable
+            catch (TaskCanceledException) { }                           // the local server did not respond
+            if (closing || IsDisposed) return;
+
+            var visit = new TaskDialogButton("Open ollama.com");
+            var page = new TaskDialogPage
+            {
+                Caption = "NightShift",
+                Heading = "Ollama is optional",
+                Text = "NightShift can make clips while Ollama is offline. For AI titles and clip selection, " +
+                    "install or start Ollama, then run this in PowerShell:\n\nollama pull gemma4:12b",
+                AllowCancel = true,
+                Buttons = { visit, TaskDialogButton.OK }
+            };
+            var choice = TaskDialog.ShowDialog(this, page);
+            cfg.OllamaNoticeShown = true;
+            Save();
+            if (choice == visit)
+            {
+                try { Process.Start(new ProcessStartInfo("https://ollama.com/") { UseShellExecute = true })?.Dispose(); }
+                catch (System.ComponentModel.Win32Exception ex) { AddEvent("Could not open ollama.com: " + ex.Message); }
+            }
+        }
+
         void RefreshClips()
         {
             lastClipsRefresh = Environment.TickCount64;
-            string ffmpeg = cfg.ProgramPath(cfg.FfmpegPath);
+            string ffmpeg = cfg.FfmpegFor();
             clipsPage.RefreshRuns(ClipsFolder, ffmpeg == "" ? "ffmpeg.exe" : ffmpeg, runningClipFolder);
         }
 
@@ -517,6 +554,14 @@ namespace NightShift
                 SendAlert(cfg, title, msg);
             };
             runner.MorningReportReady += (shortText, html) => ShowMorningReportInWindow(shortText, html);  // morning report
+            reels = new ReelsPoster(cfg);                              // auto-post, beside the queue
+            reels.Logged += AddEvent;
+            reels.Failed += reason =>
+            {
+                if (!Notifier.Wanted(cfg, AlertKind.JobFailed)) return;
+                popupReport = null;
+                SendAlert(cfg, "Auto-post failed", reason);
+            };
             eventsPath = Path.Combine(cfg.LogsFolder, "nightshift-events.log");
             AddEvent("Settings file: " + cfg.FilePath);
 
@@ -539,6 +584,7 @@ namespace NightShift
 
         void OnTimer()                                                 // once a second
         {
+            reels.Tick(DateTime.Now);
             if (autoStartAt.HasValue && DateTime.Now >= autoStartAt.Value)  // the minute after a Windows start is up
             {
                 autoStartAt = null;
@@ -641,9 +687,10 @@ namespace NightShift
                 }
                 else if (running && JobStatus.CanRun(j.Status))        // a job still to come
                 {
-                    if (cursor.HasValue && j.EstimateMinutes > 0)
+                    int length = cursor.HasValue ? runner.EstimatedSeconds(j) : 0;
+                    if (length > 0)
                     {
-                        cursor = cursor.Value.AddSeconds(Math.Max(60, j.EstimateMinutes * 60 - j.ElapsedSeconds));
+                        cursor = cursor.Value.AddSeconds(Math.Max(60, length - j.ElapsedSeconds));
                         eta = "~" + When(cursor.Value);
                     }
                     else cursor = null;                                // one unknown length makes later times unknown
@@ -1229,6 +1276,7 @@ namespace NightShift
             closing = true;                                           // stop reading the GPU
             alertIcon.Visible = false;                                // no icon left behind
             alertIcon.Dispose();
+            reels?.Stop();                                            // stop an upload in progress
             if (runner != null) runner.Shutdown();                    // stop the job and let the PC sleep again
             if (cfg != null) Save();
             base.OnFormClosing(e);

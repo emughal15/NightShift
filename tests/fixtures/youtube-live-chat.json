@@ -1,0 +1,30 @@
+{
+  "continuationContents": {
+    "liveChatContinuation": {
+      "actions": [
+        {"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {
+          "id": "message-1", "timestampUsec": "1700000000000000", "authorName": {"simpleText": "Viewer One"},
+          "message": {"runs": [
+            {"text": "LMAO 😂 :pog: "},
+            {"emoji": {"emojiId": "custom1", "shortcuts": [":celebrate:"]}}
+          ]}
+        }}}},
+        {"addChatItemAction": {"item": {"liveChatPaidMessageRenderer": {
+          "id": "message-2", "timestampUsec": "1700000000000000", "authorName": {"simpleText": "Supporter"},
+          "purchaseAmountText": {"simpleText": "$5.00"}, "message": {"runs": [{"text": "Great stream!"}]}
+        }}}},
+        {"addChatItemAction": {"item": {"liveChatPaidStickerRenderer": {
+          "id": "message-3", "timestampUsec": "1700000000000000", "authorName": {"simpleText": "Sticker Fan"},
+          "purchaseAmountText": {"simpleText": "$2.00"},
+          "sticker": {"accessibility": {"accessibilityData": {"label": "Dancing fox"}}}
+        }}}},
+        {"removeChatItemAction": {"targetItemId": "gone"}},
+        {"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {
+          "id": "message-4", "timestampUsec": "1700000000000000", "authorName": {"simpleText": "Another viewer"},
+          "message": {"runs": [{"emoji": {"emojiId": "🔥", "shortcuts": [":fire:"]}}]}
+        }}}}
+      ],
+      "continuations": [{"timedContinuationData": {"continuation": "next-token", "timeoutMs": 1500}}]
+    }
+  }
+}

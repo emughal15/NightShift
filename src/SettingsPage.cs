@@ -15,6 +15,7 @@ namespace NightShift
         readonly List<Label> descriptions = new List<Label>();
         readonly DesktopSwitch awake = new DesktopSwitch { AccessibleName = "Keep the PC awake" };
         readonly DesktopSwitch retry = new DesktopSwitch { AccessibleName = "Retry failed jobs" };
+        readonly DesktopSwitch autoPost = new DesktopSwitch { AccessibleName = "Auto-post to Reels" };
         readonly TextBox powerShell = new TextBox { AccessibleName = "PowerShell program" };
         readonly TextBox games = new TextBox { AccessibleName = "Game process names", Multiline = true, ScrollBars = ScrollBars.Vertical };
         readonly TextBox closeBefore = new TextBox { AccessibleName = "Programs to close before jobs", Multiline = true, ScrollBars = ScrollBars.Vertical };
@@ -150,12 +151,13 @@ namespace NightShift
             AddSetting("\uE768", "Resume the queue at startup", "One minute after Windows starts it, run the queue if jobs are left.", resumeStartup);
 
             Section("FFmpeg");                                                        // feature: trim & export
-            AddSetting("\uE756", "FFmpeg path", "Full path to ffmpeg.exe (leave empty to use PATH). Used by Trim & Export and Clipper.\nDownload: https://ffmpeg.org/download.html",
+            AddSetting("\uE756", "FFmpeg path", "Leave empty to use bundled FFmpeg or search PATH. Used by Trim & Export and Clipper.",
                 field: Input(ffmpegPath, 34));
             Section("Clipper");
-            AddSetting("\uE756", "Python path", "Python 3.10 or later with the Clipper packages installed. Use python from PATH, or enter the path to python.exe.",
+            AddSetting("\uE898", "Auto-post to Reels", "Publish only the clips you copy into the to-reels folder to Instagram and your Facebook Page, best score first. Staged clips wait for you. Waits for games. Set up metapost.json first.", autoPost);
+            AddSetting("\uE756", "Python path", "Leave empty to use bundled Python when available, or enter the path to a Python with the Clipper packages installed.",
                 field: Input(pythonPath, 34));
-            AddSetting("\uE756", "Ollama model", "Local model used when a Clipper job has Use AI enabled. The default is llama3.1.",
+            AddSetting("\uE756", "Ollama model", "Local model used when a Clipper job has Use AI enabled.",
                 field: Input(ollamaModel, 34));
 
             Section("Appearance");                                                        // feature: theme
@@ -281,6 +283,7 @@ namespace NightShift
             if (!string.IsNullOrWhiteSpace(cfg.FilePath)) configFolder = Path.GetDirectoryName(cfg.FilePath);
             awake.Checked = cfg.KeepAwake;
             retry.Checked = cfg.RetryOnce;
+            autoPost.Checked = cfg.AutoPostReels;
             delay.Value = Math.Clamp(cfg.ResumeDelaySeconds, 0, 3600);
             powerShell.Text = cfg.PowerShell;
             games.Lines = cfg.Games.ToArray();
@@ -340,6 +343,7 @@ namespace NightShift
         {
             cfg.KeepAwake = awake.Checked;
             cfg.RetryOnce = retry.Checked;
+            cfg.AutoPostReels = autoPost.Checked;
             cfg.ResumeDelaySeconds = (int)delay.Value;
             cfg.PowerShell = string.IsNullOrWhiteSpace(powerShell.Text) ? "powershell.exe" : powerShell.Text.Trim();
             cfg.Games = ParseLines(games);

@@ -108,7 +108,8 @@ def valid_url(value):
 
 
 def find_ffmpeg(value):
-    path = shutil.which(value or "ffmpeg")
+    bundled = Path(__file__).resolve().parents[2] / "ffmpeg" / "ffmpeg.exe"
+    path = shutil.which(value or (str(bundled) if bundled.is_file() else "ffmpeg"))
     if not path:
         raise ClipperError("FFmpeg was not found. Install it or set --ffmpeg to ffmpeg.exe.")
     path = str(Path(path).resolve())
@@ -132,7 +133,10 @@ def download(url, folder, ffmpeg):
         "--ffmpeg-location", ffmpeg, "--socket-timeout", "20", "--retries", "3",
         "--fragment-retries", "3", "--newline", "--output", "video.%(ext)s"
     ]
-    if shutil.which("node"):
+    node = Path(__file__).resolve().parents[2] / "node" / "node.exe"
+    if node.is_file():
+        common += ["--js-runtimes", f"node:{node}"]
+    elif shutil.which("node"):
         common += ["--js-runtimes", "node"]
     code, detail = logged_command(common + [
         "-f", "bv[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4",
@@ -173,6 +177,46 @@ def media_info(source, ffmpeg):
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds), " Audio: " in result.stderr
 
 
+def whisper_model_path(name):
+    from huggingface_hub import snapshot_download
+    from tqdm.auto import tqdm
+
+    app = Path(__file__).resolve().parents[2]
+    folder = app / "models" / "whisper" / name
+    complete = folder / ".complete"
+    required = ("model.bin", "config.json", "tokenizer.json")
+    if complete.is_file() and all(ready(folder / entry) for entry in required):
+        return str(folder)
+
+    if not (app / "python" / "python.exe").is_file():
+        # Keep using an existing development cache if the model is already available.
+        from faster_whisper.utils import download_model
+        try:
+            cached = Path(download_model(name, local_files_only=True))
+            if all(ready(cached / entry) for entry in required):
+                return str(cached)
+        except (OSError, ValueError):
+            pass
+
+    class DownloadProgress(tqdm):
+        def display(self, msg=None, pos=None):
+            if self.total and self.n:
+                label = "files" if self.unit == "it" else "download"
+                say(f"Whisper model {name}: {self.n * 100 / self.total:.0f}% {label}")
+
+    say(f"Whisper model {name}: downloading for first use. Internet access is required.")
+    snapshot_download(
+        f"Systran/faster-whisper-{name}", local_dir=folder, token=False,
+        allow_patterns=[*required, "preprocessor_config.json", "vocabulary.*"],
+        tqdm_class=DownloadProgress,
+    )
+    if not all(ready(folder / entry) for entry in required):
+        raise ClipperError(f"The Whisper {name} model download did not finish. Retry the job.")
+    complete.touch()
+    say(f"Whisper model {name}: download complete.")
+    return str(folder)
+
+
 def whisper_worker(source, target, ffmpeg, name, device, compute):
     try:
         from ctranslate2 import get_cuda_device_count
@@ -186,7 +230,7 @@ def whisper_worker(source, target, ffmpeg, name, device, compute):
         if device == "cuda" and get_cuda_device_count() == 0:
             return 3
         threads = whisper_threads() if device == "cpu" else 0
-        model = WhisperModel(name, device=device, compute_type=compute, cpu_threads=threads)
+        model = WhisperModel(whisper_model_path(name), device=device, compute_type=compute, cpu_threads=threads)
         words = []
         next_log = 60
         language = None
@@ -238,7 +282,7 @@ def transcribe(source, target, has_audio, ffmpeg):
         say(f"Transcribing with {name} on {device.upper()}")
         code, detail = logged_command(
             [sys.executable, str(Path(__file__).resolve()), "--transcribe-worker",
-             str(source), str(target), ffmpeg, name, device, compute], "Transcribed ")
+             str(source), str(target), ffmpeg, name, device, compute], ("Transcribed ", "Whisper model "))
         if code == 0 and ready(target):
             return read_json(target)["words"]
         if code == 4:
@@ -704,10 +748,12 @@ def source_credit(folder, url):
     return f"🎥 Credit: {name or 'original creator'}" + (f" — {link}" if link else "")
 
 
-VIDEO_ENCODERS = [  # tried in order: NVIDIA, AMD, then the CPU (always works)
+VIDEO_ENCODERS = [  # NVIDIA and AMD first, then software H.264 encoders
     ("h264_nvenc", ["-preset", "p5", "-cq", "20", "-b:v", "0"]),
     ("h264_amf", ["-quality", "quality", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22"]),
     ("libx264", ["-preset", "fast", "-crf", "19"]),
+    ("libopenh264", ["-b:v", "8M"]),
+    ("h264_mf", ["-hw_encoding", "0", "-b:v", "8M"]),
 ]
 
 
@@ -993,7 +1039,7 @@ def make_fixture(folder, ffmpeg):
             "-f", "lavfi", "-i", "testsrc=size=320x180:rate=15",
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
             "-af", "volume='if(between(t,3,5)+between(t,9,11),1,0.2)':eval=frame", "-t", "14",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(temporary)
+            "-c:v", "mpeg4", "-q:v", "4", "-pix_fmt", "yuv420p", "-c:a", "aac", str(temporary)
         ])
         if result.returncode or not ready(temporary):
             raise ClipperError("FFmpeg could not create the self-test video. " + one_line(result.stderr))
@@ -1192,6 +1238,7 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     if len(sys.argv) == 8 and sys.argv[1] == "--transcribe-worker":
         sys.exit(whisper_worker(*sys.argv[2:]))
     try:
