@@ -1566,7 +1566,7 @@ namespace NightShift
 
                 answers["ffmpeg -hide_banner -version"] = new SetupTools.ToolRun { ExitCode = 0, Output = "ffmpeg version n8.1-3-gabc Copyright" };
                 answers["ffmpeg -hide_banner -h filter=subtitles"] = new SetupTools.ToolRun { ExitCode = 0, Output = "Filter subtitles" };
-                Check(Ff().Status == SetupStatus.Broken, "FFmpeg without ffprobe should be Broken.");
+                Check(Ff().Status == SetupStatus.Found, "FFmpeg without ffprobe should still be Found (ffprobe is optional).");
                 answers["ffprobe -hide_banner -version"] = new SetupTools.ToolRun { ExitCode = 0, Output = "ffprobe version n8.1" };
                 answers["ffmpeg -hide_banner -h filter=subtitles"] = new SetupTools.ToolRun { ExitCode = 0, Output = "Unknown filter 'subtitles'." };
                 Check(Ff().Status == SetupStatus.Broken, "FFmpeg that can't burn captions should be Broken.");

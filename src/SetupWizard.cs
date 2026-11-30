@@ -131,9 +131,9 @@ namespace NightShift
                 return new SetupResult(SetupStatus.Broken, "This FFmpeg can't burn in captions (no subtitles filter). Fix downloads one that can.");
             string probe = Path.IsPathRooted(ffmpeg) ? Path.Combine(Path.GetDirectoryName(ffmpeg), "ffprobe.exe") : "ffprobe";
             var p = await Run(probe, new[] { "-hide_banner", "-version" }, TimeSpan.FromSeconds(30), null, token);
-            if (p.ExitCode != 0) return new SetupResult(SetupStatus.Broken, "ffprobe is missing next to FFmpeg. Fix downloads a complete FFmpeg.");
             string version = LastLine(r.Output.Split('\n')[0]).Replace("ffmpeg version ", "");
-            return new SetupResult(SetupStatus.Found, "FFmpeg " + version.Split(' ')[0] + " with ffprobe and captions");
+            // ffprobe is optional: video lengths fall back to ffmpeg itself.
+            return new SetupResult(SetupStatus.Found, "FFmpeg " + version.Split(' ')[0] + " with captions" + (p.ExitCode == 0 ? " and ffprobe" : ""));
         }
 
         public static async Task<SetupResult> CheckNode(CancellationToken token)
