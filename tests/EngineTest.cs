@@ -81,6 +81,7 @@ namespace NightShift
 #if PRO
                 ReelsAutoPost();                    // auto-post runs beside the queue
 #endif
+                SetupWizardChecks();                // first-run setup wizard
                 Console.WriteLine("Settings compatibility, the four engine checks and all new feature checks passed.");
                 return 0;
             }
@@ -1524,6 +1525,74 @@ namespace NightShift
         }
 #endif
 
+        static void SetupWizardChecks()                 // first-run setup: detection, the startup rule and the test clip (no real installs or downloads)
+        {
+            var cfg = new Config { FilePath = Path.Combine(root, "setup", "nightshift.json") };
+            Directory.CreateDirectory(Path.GetDirectoryName(cfg.FilePath));
+            Check(!cfg.SetupDone, "SetupDone should default to false.");
+            cfg.SetupDone = true; cfg.Save();
+            Check(Config.Load(cfg.FilePath).SetupDone, "SetupDone should be saved to nightshift.json.");
+
+            var saved = SetupTools.Run;
+            string savedFolder = SetupTools.AppFolder;
+            var answers = new Dictionary<string, SetupTools.ToolRun>(StringComparer.OrdinalIgnoreCase);
+            var calls = new List<string>();
+            SetupTools.AppFolder = Path.Combine(root, "setup", "app");
+            SetupTools.Run = (file, args, timeout, log, token) =>
+            {
+                string key = Path.GetFileNameWithoutExtension(file) + " " + string.Join(" ", args);
+                calls.Add(key);
+                foreach (var a in answers) if (key.StartsWith(a.Key, StringComparison.OrdinalIgnoreCase)) return System.Threading.Tasks.Task.FromResult(a.Value);
+                return System.Threading.Tasks.Task.FromResult(new SetupTools.ToolRun { ExitCode = -1, Output = "not installed" });
+            };
+            SetupResult Py() => SetupTools.CheckPython(cfg, default).Result;
+            SetupResult Ff() => SetupTools.CheckFfmpeg(cfg, default).Result;
+            try
+            {
+                cfg.PythonPath = "python"; cfg.FfmpegPath = "";
+                Check(Py().Status == SetupStatus.Missing, "No Python should be Missing.");
+                Check(Ff().Status == SetupStatus.Missing, "No FFmpeg should be Missing.");
+                cfg.SetupDone = false;
+                Check(SetupWizard.NeededAtStartup(cfg).Result, "A first run with nothing installed should open the wizard.");
+
+                answers["python -c"] = new SetupTools.ToolRun { ExitCode = 1, Output = "ModuleNotFoundError: No module named 'faster_whisper'" };
+                var broken = Py();
+                Check(broken.Status == SetupStatus.Broken && broken.Detail.Contains("faster_whisper"), "Python without the packages should be Broken and name the package.");
+                answers["python -c"] = new SetupTools.ToolRun { ExitCode = 9009, Output = "Python was not found; run without arguments to install from the Microsoft Store" };
+                Check(Py().Status == SetupStatus.Missing, "The Microsoft Store Python shortcut is not a real Python.");
+                answers["python -c"] = new SetupTools.ToolRun { ExitCode = 0, Output = "PY 3.13.5" };
+                var py = Py();
+                Check(py.Status == SetupStatus.Found && py.Detail.Contains("3.13.5"), "A working Python should be Found with its version.");
+
+                answers["ffmpeg -hide_banner -version"] = new SetupTools.ToolRun { ExitCode = 0, Output = "ffmpeg version n8.1-3-gabc Copyright" };
+                answers["ffmpeg -hide_banner -h filter=subtitles"] = new SetupTools.ToolRun { ExitCode = 0, Output = "Filter subtitles" };
+                Check(Ff().Status == SetupStatus.Broken, "FFmpeg without ffprobe should be Broken.");
+                answers["ffprobe -hide_banner -version"] = new SetupTools.ToolRun { ExitCode = 0, Output = "ffprobe version n8.1" };
+                answers["ffmpeg -hide_banner -h filter=subtitles"] = new SetupTools.ToolRun { ExitCode = 0, Output = "Unknown filter 'subtitles'." };
+                Check(Ff().Status == SetupStatus.Broken, "FFmpeg that can't burn captions should be Broken.");
+                answers["ffmpeg -hide_banner -h filter=subtitles"] = new SetupTools.ToolRun { ExitCode = 0, Output = "Filter subtitles" };
+                var ff = Ff();
+                Check(ff.Status == SetupStatus.Found && ff.Detail.Contains("n8.1"), "A complete FFmpeg should be Found.");
+                Check(!SetupWizard.NeededAtStartup(cfg).Result, "With Python and FFmpeg working, the wizard should not open by itself.");
+                cfg.SetupDone = true;
+                answers.Clear();
+                Check(!SetupWizard.NeededAtStartup(cfg).Result, "After Finish, the wizard should never open by itself.");
+
+                Check(SetupTools.WhisperModelFor("NVIDIA GeForce RTX 4080") == "large-v3" && SetupTools.WhisperModelFor("AMD Radeon RX 7900 XT") == "medium",
+                    "Whisper should use large-v3 only where it can run on the GPU (NVIDIA).");
+                Check(SetupTools.CheckWhisper("medium").Status == SetupStatus.Missing, "No model folder should be Missing.");
+                string model = SetupTools.WhisperFolder("medium");
+                Directory.CreateDirectory(model); File.WriteAllText(Path.Combine(model, ".complete"), "");
+                Check(SetupTools.CheckWhisper("medium").Status == SetupStatus.Found, "A finished model download should be Found.");
+                Check(SetupTools.DescribeGpu("AMD Radeon RX 7900 XT", 20L << 30).Detail.Contains("captions run on the CPU"), "AMD cards should say captions use the CPU.");
+
+                var job = SetupTools.TestClipJob(cfg);
+                Check(job.Arguments.Contains("--self-test") && job.Arguments.Contains("--no-ai") && job.Arguments.Contains("--out") &&
+                      !job.Arguments.Contains("http"), "The test clip should be Clipper's offline self-test, with no download.");
+            }
+            finally { SetupTools.Run = saved; SetupTools.AppFolder = savedFolder; }
+            Console.WriteLine("PASS setup wizard: detection, startup rule, Whisper choice and the offline test clip");
+        }
         static Process StartTestProcess(string name)
         {
             string folder = Path.Combine(root, "test processes");

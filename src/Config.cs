@@ -127,6 +127,7 @@ namespace NightShift
         public string PythonPath { get; set; } = DefaultPython;     // Python used by Clipper
         public string OllamaModel { get; set; } = DefaultOllamaModel;
         public bool OllamaNoticeShown { get; set; }
+        public bool SetupDone { get; set; }
 
         public static string BundledFfmpeg => Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffmpeg.exe");
         public string FfmpegFor() => !string.IsNullOrWhiteSpace(FfmpegPath) ? ProgramPath(FfmpegPath)

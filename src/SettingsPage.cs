@@ -65,6 +65,7 @@ namespace NightShift
         public event EventHandler SaveRequested;
         public event EventHandler CancelRequested;
         public event EventHandler TestAlertRequested;           // the "Test alerts" button (the main window shows the preview)
+        public event EventHandler SetupAgainRequested;          // "Run setup again" button
 
         public SettingsPage(Func<int, int> scale)
         {
@@ -171,6 +172,10 @@ namespace NightShift
             proButton.Click += (s, e) => Edition.ShowProOffer(FindForm(), "Live watch and Reels auto-post", Edition.LiveWatchPitch + " " + Edition.ReelsPitch);
             AddSetting("", "NightShift Pro", "Adds Live watch and Reels auto-post for " + Edition.ProPrice + ", with a " + Edition.TrialDays + "-day free trial. The rest of NightShift stays free and open source.", proButton);
 #endif
+
+            var setupAgainBtn = new DesktopButton { Text = "Run setup again", AccessibleName = "Run the first-time setup wizard again" };
+            setupAgainBtn.Click += (s, e) => SetupAgainRequested?.Invoke(this, EventArgs.Empty);
+            AddSetting("", "First-run setup", "Re-run the setup wizard to check components and install missing tools.", setupAgainBtn);
 
             Section("Appearance");                                                        // feature: theme
             theme.Items.AddRange(new object[] { "System", "Light", "Dark" });

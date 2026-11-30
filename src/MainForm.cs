@@ -101,7 +101,17 @@ namespace NightShift
             timer.Interval = 1000;                                    // once a second...
             timer.Tick += (s, e) => OnTimer();                        // ...run OnTimer
             timer.Start();
-            Shown += async (s, e) => { PlaceSplitter(); RefreshAll(); ApplyTheme(); await ShowOllamaNotice(); };
+            Shown += async (s, e) =>
+            {
+                PlaceSplitter();
+                RefreshAll();
+                ApplyTheme();
+                await ShowOllamaNotice();
+
+                // First-run setup wizard
+                if (await SetupWizard.NeededAtStartup(cfg))            // first run, and Python or FFmpeg is missing
+                    ShowSetupWizard();
+            };
             Resize += (s, e) => { if (!splitterPlaced) PlaceSplitter(); };  // started minimized: place it the first time the window opens up
 
             // Subscribe to theme changes
@@ -188,6 +198,7 @@ namespace NightShift
             };
             settingsPage.TestAlertRequested += (s, e) => TestAlerts();
             settingsPage.CancelRequested += (s, e) => ShowQueue();
+            settingsPage.SetupAgainRequested += (s, e) => ShowSetupWizard();
             clipsPage = new ClipsPage(S, () => AddFromTemplate(typeof(ClipperTemplate)), AddLiveWatch,
                 RefreshClips, OpenClipsFolder, () => ClipperTemplate.PythonFor(cfg))
                 { Dock = DockStyle.Fill, Visible = false };
@@ -494,6 +505,20 @@ namespace NightShift
             ApplyConfiguredTheme();                                 // undo an unsaved theme preview from Settings
             ShowPage(clipsPage, clipsNav, "Clips");
             RefreshClips();
+        }
+
+        void ShowSetupWizard()
+        {
+            var wizard = new SetupWizard(cfg, S);
+            wizard.SetupComplete += (s, e) =>
+            {
+                if (e.MadeTestClip)
+                {
+                    // Open the Tonight page to show the test clip
+                    ShowTonight();
+                }
+            };
+            wizard.ShowDialog(this);
         }
 
         string ClipsFolder => Path.Combine(cfg.Folder, "clips");
