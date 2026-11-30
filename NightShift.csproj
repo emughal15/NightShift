@@ -11,11 +11,16 @@
     <Copyright>MIT License</Copyright>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
-    <DefaultItemExcludes>$(DefaultItemExcludes);tools\clipper\.venv\**;private\**;bin\**;obj\**;dist\**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tools\clipper\.venv\**;private\**;bin\**;obj\**;dist\**;pro\**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="System.Management" Version="10.0.0" />    <Compile Include="src\*.cs" />
     <None Update="examples\*.*" CopyToOutputDirectory="PreserveNewest" Condition="'$(NightShiftPortable)' != 'true'" />
     <None Update="tools\clipper\*.py;tools\clipper\requirements.txt;tools\clipper\README.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="'$(NightShiftPortable)' != 'true'" />
+  </ItemGroup>
+  <!-- NightShift Pro (see Directory.Build.props): its code, and its scripts beside the free ones in tools\clipper -->
+  <ItemGroup Condition="'$(NightShiftPro)' == 'true'">
+    <Compile Include="pro\src\*.cs" />
+    <None Include="pro\tools\clipper\*.py" Link="tools\clipper\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="'$(NightShiftPortable)' != 'true'" />
   </ItemGroup>
 </Project>

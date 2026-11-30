@@ -36,7 +36,9 @@ namespace NightShift
     {
         Config cfg;                                                   // settings and jobs
         Runner runner;                                                // the queue engine
-        ReelsPoster reels;
+#if PRO
+        ReelsPoster reels;                                             // NightShift Pro: Reels auto-post
+#endif
         float k = 1;                                                  // screen scale (1 = 100%, 1.5 = 150%)
         readonly ThemedListView list = new ThemedListView();          // the job list
         readonly DesktopButton startBtn = new DesktopButton(), pauseBtn = new DesktopButton(), resumeBtn = new DesktopButton();
@@ -55,6 +57,9 @@ namespace NightShift
         readonly DesktopProgress bar = new DesktopProgress();         // the bar (drawn by us so it follows the theme)
         readonly TextBox jobLog = new TextBox(), events = new TextBox();  // the two log views
         readonly SplitContainer split = new SplitContainer();         // list on top, logs below
+        readonly CardPanel listCard = new CardPanel(), bottomCard = new CardPanel();  // the rounded cards they sit on
+        TonightPage tonightPage;                                      // the dashboard
+        readonly DesktopButton tonightNav = new DesktopButton();
         readonly ToolStripStatusLabel status = new ToolStripStatusLabel();  // the line at the bottom
         readonly ToolStripStatusLabel awakeLabel = new ToolStripStatusLabel();  // "PC kept awake"
         readonly ToolStripStatusLabel reportLabel = new ToolStripStatusLabel();  // "Last report" link
@@ -183,11 +188,18 @@ namespace NightShift
             };
             settingsPage.TestAlertRequested += (s, e) => TestAlerts();
             settingsPage.CancelRequested += (s, e) => ShowQueue();
-            clipsPage = new ClipsPage(S, () => AddFromTemplate(typeof(ClipperTemplate)), () => AddFromTemplate(typeof(LiveWatchTemplate)),
+            clipsPage = new ClipsPage(S, () => AddFromTemplate(typeof(ClipperTemplate)), AddLiveWatch,
                 RefreshClips, OpenClipsFolder, () => ClipperTemplate.PythonFor(cfg))
                 { Dock = DockStyle.Fill, Visible = false };
 
+            tonightPage = new TonightPage(S) { Dock = DockStyle.Fill };
+            tonightPage.OpenQueue += ShowQueue;
+            tonightPage.OpenClips += ShowClips;
+            queuePage.Visible = false;                                   // NightShift opens on the Tonight dashboard
+            pageTitle.Text = "Tonight";
+
             var pages = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = p.Surface };
+            pages.Controls.Add(tonightPage);
             pages.Controls.Add(settingsPage);
             pages.Controls.Add(clipsPage);
             pages.Controls.Add(queuePage);
@@ -208,14 +220,17 @@ namespace NightShift
             var brand = new Label
             {
                 Text = "NightShift", Font = new Font("Segoe UI Semibold", 14f), TextAlign = ContentAlignment.MiddleLeft,
-                Padding = new Padding(S(12), 0, 0, 0), Size = new Size(S(154), S(45)), Margin = new Padding(0, 0, 0, S(9)),
+                Padding = new Padding(S(46), 0, 0, 0), Size = new Size(S(154), S(45)), Margin = new Padding(0, 0, 0, S(9)),
                 ForeColor = p.Ink
             };
+            brand.Paint += (s, e) => DesktopStyle.PaintMoon(e.Graphics, new RectangleF(S(12), (brand.Height - S(26)) / 2f, S(26), S(26)));
             nav.Controls.Add(brand);
+            ConfigureNav(tonightNav, "Tonight", "\uE80F", (s, e) => ShowTonight());
             ConfigureNav(queueNav, "Queue", "\uE8FD", (s, e) => ShowQueue());
             ConfigureNav(settingsNav, "Settings", "\uE713", (s, e) => ShowSettings());
             ConfigureNav(clipsNav, "Clips", "\uE714", (s, e) => ShowClips());
-            queueNav.Selected = true;
+            tonightNav.Selected = true;
+            nav.Controls.Add(tonightNav);
             nav.Controls.Add(queueNav);
             nav.Controls.Add(clipsNav);
 
@@ -334,7 +349,7 @@ namespace NightShift
             emptyQueue.Text = "Your queue is empty\r\n\r\nSelect Add job to schedule a script or program.";
             emptyQueue.TextAlign = ContentAlignment.MiddleCenter;
             emptyQueue.ForeColor = p.Muted;
-            emptyQueue.BackColor = p.Rail;
+            emptyQueue.BackColor = p.Card;
 
             progressText.AutoSize = true;
             progressText.ForeColor = p.Muted;
@@ -359,7 +374,7 @@ namespace NightShift
             jobLog.AccessibleName = "Job log";
             events.AccessibleName = "NightShift events";
 
-            var logArea = new Panel { Dock = DockStyle.Fill, BackColor = p.Rail, Padding = new Padding(S(10)) };
+            var logArea = new Panel { Dock = DockStyle.Fill, BackColor = p.TextBoxBack, Padding = new Padding(S(10)) };
             logArea.Controls.Add(events);
             logArea.Controls.Add(jobLog);
             var logButtons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(0, S(5), 0, S(4)) };
@@ -385,7 +400,7 @@ namespace NightShift
             gpuText.Text = "GPU: reading...";
             gpuText.AccessibleName = "Graphics card";
 
-            var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Margin = Padding.Empty, BackColor = p.Surface };
+            var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Margin = Padding.Empty, BackColor = p.Card };
             bottom.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             bottom.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, S(13)));
@@ -397,16 +412,23 @@ namespace NightShift
             bottom.Controls.Add(logButtons, 0, 3);
             bottom.Controls.Add(logArea, 0, 4);
 
+            listCard.Dock = DockStyle.Fill;                                  // the job list sits on a rounded card
+            listCard.Padding = new Padding(S(12), S(10), S(12), S(12));
+            listCard.Controls.Add(list);
+            listCard.Controls.Add(emptyQueue);
+            bottomCard.Dock = DockStyle.Fill;                                // GPU, progress and logs on a second card
+            bottomCard.Padding = new Padding(S(16), S(6), S(16), S(14));
+            bottomCard.Controls.Add(bottom);
+
             split.Dock = DockStyle.Fill;
             split.Orientation = Orientation.Horizontal;
-            split.SplitterWidth = S(5);
-            split.BackColor = p.Rail;
+            split.SplitterWidth = S(10);
+            split.BackColor = p.Surface;
             split.Panel1.BackColor = p.Surface;
             split.Panel2.BackColor = p.Surface;
-            split.Panel2.BackColor = p.Surface;
-            split.Panel1.Controls.Add(list);
-            split.Panel1.Controls.Add(emptyQueue);
-            split.Panel2.Controls.Add(bottom);
+            split.Panel1.Controls.Add(listCard);
+            split.Panel2.Controls.Add(bottomCard);
+            list.SmallImageList = new ImageList { ImageSize = new Size(1, S(30)) };  // taller, airier rows
 
             var strip = new StatusStrip { BackColor = p.StatusStripBack, ForeColor = p.StatusStripFore, SizingGrip = false };
             status.Spring = true;
@@ -440,43 +462,96 @@ namespace NightShift
             row.Controls.Add(button);
         }
 
+        void ShowPage(Control page, DesktopButton nav, string title)  // show one page, light up its sidebar button
+        {
+            foreach (var other in new Control[] { tonightPage, queuePage, settingsPage, clipsPage }) other.Visible = other == page;
+            foreach (var button in new[] { tonightNav, queueNav, settingsNav, clipsNav }) button.Selected = button == nav;
+            pageTitle.Text = title;
+        }
+
+        void ShowTonight()
+        {
+            ApplyConfiguredTheme();                                    // undo an unsaved theme preview from Settings
+            ShowPage(tonightPage, tonightNav, "Tonight");
+            UpdateTonight(clipsToo: true);
+        }
+
         void ShowQueue()
         {
             ApplyConfiguredTheme();                                    // undo an unsaved theme preview from Settings
-            settingsPage.Visible = false;
-            clipsPage.Visible = false;
-            queuePage.Visible = true;
-            queueNav.Selected = true;
-            settingsNav.Selected = false;
-            clipsNav.Selected = false;
-            pageTitle.Text = "Queue";
+            ShowPage(queuePage, queueNav, "Queue");
         }
 
         void ShowSettings()
         {
             if (settingsPage.Visible) return;
             settingsPage.LoadFrom(cfg);
-            queuePage.Visible = false;
-            clipsPage.Visible = false;
-            settingsPage.Visible = true;
-            queueNav.Selected = false;
-            settingsNav.Selected = true;
-            clipsNav.Selected = false;
-            pageTitle.Text = "Settings";
+            ShowPage(settingsPage, settingsNav, "Settings");
         }
 
         void ShowClips()
         {
             ApplyConfiguredTheme();                                 // undo an unsaved theme preview from Settings
-            queuePage.Visible = settingsPage.Visible = false;
-            clipsPage.Visible = true;
-            queueNav.Selected = settingsNav.Selected = false;
-            clipsNav.Selected = true;
-            pageTitle.Text = "Clips";
+            ShowPage(clipsPage, clipsNav, "Clips");
             RefreshClips();
         }
 
         string ClipsFolder => Path.Combine(cfg.Folder, "clips");
+
+        void UpdateTonight(bool clipsToo = false)                     // feed the dashboard (once a second, even while hidden, for the GPU chart)
+        {
+            if (cfg == null || tonightPage == null) return;
+            var s = new TonightSnapshot { Gpu = gpuNow, JobCount = cfg.Jobs.Count };
+            s.State = runner.State switch
+            {
+                QueueState.Running => "Queue running",
+                QueueState.Paused => "Paused",
+                QueueState.WaitingForGame => "Waiting for a game",
+                QueueState.WaitingForHours => "Outside run hours",
+                QueueState.Resting => "GPU break",
+                QueueState.CoolingDown => "Cooling down",
+                _ => "Idle"
+            };
+            var cur = runner.Current;
+            var next = cur ?? cfg.Jobs.FirstOrDefault(j => JobStatus.CanRun(j.Status));
+            if (next != null)
+            {
+                s.Running = cur != null;
+                s.JobName = next.Name;
+                s.JobNumber = cfg.Jobs.IndexOf(next) + 1;
+                s.Elapsed = next.ElapsedSeconds;
+                if (cur != null)
+                {
+                    var parts = new System.Collections.Generic.List<string>();
+                    if (cur.ProgressTotal > 0)
+                    {
+                        parts.Add((string.IsNullOrWhiteSpace(cur.ProgressLabel) ? "step" : cur.ProgressLabel.Trim()) + " " + cur.ProgressCurrent + " of " + cur.ProgressTotal);
+                        s.Progress = (double)cur.ProgressCurrent / cur.ProgressTotal;
+                    }
+                    parts.Add("started " + DateTime.Now.AddSeconds(-cur.ElapsedSeconds).ToString("h:mm tt"));
+                    s.JobDetail = string.Join("  ·  ", parts);
+                    var fin = runner.CurrentFinish();
+                    s.Finish = fin.HasValue ? "~" + fin.Value.ToString("h:mm tt") : "";
+                }
+                else s.JobDetail = runner.State == QueueState.Idle ? "Next up. Press Start on the Queue page to run it." : progressText.Text;
+            }
+            int at = cur != null ? cfg.Jobs.IndexOf(cur) : -1;
+            var lastDone = cfg.Jobs.LastOrDefault(j => j.Status == JobStatus.Done);
+            if (cur != null) s.Rows.Add(new TonightRow(at + 1, cur.Name, cur.Status,
+                cur.ProgressTotal > 0 ? "Rendering " + (cur.ProgressCurrent * 100 / cur.ProgressTotal) + "%" : "Running"));
+            foreach (var j in cfg.Jobs.Where(j => j != cur && JobStatus.CanRun(j.Status)).Take(3))
+            {
+                int est = runner.EstimatedSeconds(j);
+                s.Rows.Add(new TonightRow(cfg.Jobs.IndexOf(j) + 1, j.Name, j.Status,
+                    j.Status == JobStatus.Paused ? "Paused" : est > 0 ? "Queued  ·  ~" + Span(est) : "Queued"));
+            }
+            if (lastDone != null) s.Rows.Add(new TonightRow(cfg.Jobs.IndexOf(lastDone) + 1, lastDone.Name, lastDone.Status,
+                "Done  ·  " + Span(lastDone.ElapsedSeconds)));
+            tonightPage.ShowSnapshot(s);
+            if (clipsToo) tonightPage.LoadClips(ClipsFolder, Path.Combine(cfg.Folder, "to-upload"));
+        }
+
+        static string Span(int seconds) => seconds >= 3600 ? (seconds / 3600) + "h " + (seconds % 3600 / 60) + "m" : Math.Max(1, seconds / 60) + "m";
 
         async Task ShowOllamaNotice()
         {
@@ -554,6 +629,7 @@ namespace NightShift
                 SendAlert(cfg, title, msg);
             };
             runner.MorningReportReady += (shortText, html) => ShowMorningReportInWindow(shortText, html);  // morning report
+#if PRO
             reels = new ReelsPoster(cfg);                              // auto-post, beside the queue
             reels.Logged += AddEvent;
             reels.Failed += reason =>
@@ -562,6 +638,7 @@ namespace NightShift
                 popupReport = null;
                 SendAlert(cfg, "Auto-post failed", reason);
             };
+#endif
             eventsPath = Path.Combine(cfg.LogsFolder, "nightshift-events.log");
             AddEvent("Settings file: " + cfg.FilePath);
 
@@ -584,7 +661,9 @@ namespace NightShift
 
         void OnTimer()                                                 // once a second
         {
+#if PRO
             reels.Tick(DateTime.Now);
+#endif
             if (autoStartAt.HasValue && DateTime.Now >= autoStartAt.Value)  // the minute after a Windows start is up
             {
                 autoStartAt = null;
@@ -604,6 +683,7 @@ namespace NightShift
             if (runner.JobRunning && (DateTime.Now - lastSave).TotalSeconds >= 60) Save();  // save the elapsed time every minute
             UpdateLogView();                                           // new log lines
             RefreshAll();                                              // redraw
+            UpdateTonight(clipsToo: tonightPage.Visible);              // the dashboard (clip counts reload at most once a minute)
         }
 
         Job Selected { get { return list.SelectedIndices.Count == 1 && list.SelectedIndices[0] < cfg.Jobs.Count ? cfg.Jobs[list.SelectedIndices[0]] : null; } }  // the selected job
@@ -827,18 +907,20 @@ namespace NightShift
                     divider.BackColor = p.Line;
             }
 
-            // Split container
-            split.BackColor = p.Rail;
+            // Split container and its two cards
+            split.BackColor = p.Surface;
             split.Panel1.BackColor = p.Surface;
             split.Panel2.BackColor = p.Surface;
+            listCard.Invalidate();
+            bottomCard.Invalidate();
 
             // ListView
-            list.BackColor = p.Surface;
+            list.BackColor = p.Card;
             list.ForeColor = p.Ink;
 
             // Empty queue label
             emptyQueue.ForeColor = p.Muted;
-            emptyQueue.BackColor = p.Rail;
+            emptyQueue.BackColor = p.Card;
 
             // Progress text
             progressText.ForeColor = p.Muted;
@@ -852,14 +934,15 @@ namespace NightShift
             }
 
             // Log area panel
-            foreach (Control c in split.Panel2.Controls)
+            foreach (Control c in bottomCard.Controls)
             {
                 if (c is TableLayoutPanel bottom)
                 {
-                    bottom.BackColor = p.Surface;
+                    bottom.BackColor = p.Card;
                     foreach (Control bc in bottom.Controls)
                     {
-                        if (bc is Panel logArea) logArea.BackColor = p.Rail;
+                        if (bc is Panel logArea) logArea.BackColor = p.TextBoxBack;
+                        if (bc is FlowLayoutPanel || bc is Label) bc.BackColor = p.Card;
                         if (bc is FlowLayoutPanel logBtns)
                         {
                             foreach (Control lc in logBtns.Controls)
@@ -898,7 +981,7 @@ namespace NightShift
         void DrawListHeader(object sender, DrawListViewColumnHeaderEventArgs e)  // a column header in the current palette
         {
             var p = DesktopStyle.Current;
-            using (var back = new SolidBrush(p.ListViewHeaderBack)) e.Graphics.FillRectangle(back, e.Bounds);
+            using (var back = new SolidBrush(p.Card)) e.Graphics.FillRectangle(back, e.Bounds);
             using (var line = new Pen(p.Line))
             {
                 e.Graphics.DrawLine(line, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
@@ -915,9 +998,37 @@ namespace NightShift
             var p = DesktopStyle.Current;
             var bounds = e.Bounds;
             if (e.ColumnIndex == 0) bounds.Width = list.Columns[0].Width;   // the first cell's bounds cover the whole row
-            using (var back = new SolidBrush(e.Item.Selected ? p.Selected : p.Surface)) e.Graphics.FillRectangle(back, bounds);
+            using (var back = new SolidBrush(p.Card)) e.Graphics.FillRectangle(back, bounds);
+            if (e.Item.Selected)                                           // a rounded blue highlight across the row
+            {
+                var row = e.Item.Bounds;
+                row.Width = Math.Min(row.Width, list.ClientSize.Width) - 1;
+                e.Graphics.SetClip(bounds);
+                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using var path = DesktopStyle.Rounded(new RectangleF(row.X + 1, row.Y + 2, row.Width - 2, row.Height - 4), S(8));
+                using var fill = new SolidBrush(p.AccentTint);
+                e.Graphics.FillPath(fill, path);
+                e.Graphics.ResetClip();
+            }
+            else if (e.ItemIndex < list.Items.Count - 1)                  // a faint divider between rows
+                using (var line = new Pen(Color.FromArgb(DesktopStyle.CurrentMode == ThemeMode.Dark ? 60 : 255, p.CardLine)))
+                    e.Graphics.DrawLine(line, bounds.Left, bounds.Bottom - 1, bounds.Right, bounds.Bottom - 1);
             var text = Rectangle.Inflate(bounds, -S(6), 0);
-            TextRenderer.DrawText(e.Graphics, e.SubItem.Text, list.Font, text, e.Item.ForeColor,
+            if (e.ColumnIndex == 1 && e.SubItem.Text.Length > 0)          // status as a small pill
+            {
+                var size = TextRenderer.MeasureText(e.SubItem.Text, list.Font);
+                var pill = new RectangleF(text.X - S(2), bounds.Y + (bounds.Height - S(22)) / 2f, Math.Min(size.Width + S(10), text.Width + S(4)), S(22));
+                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using var pp = DesktopStyle.Rounded(pill, S(11));
+                using var pb = new SolidBrush(Color.FromArgb(DesktopStyle.CurrentMode == ThemeMode.Dark ? 34 : 28, e.Item.ForeColor));
+                e.Graphics.FillPath(pb, pp);
+                text = Rectangle.Round(new RectangleF(pill.X + S(5), bounds.Y, pill.Width, bounds.Height));
+            }
+            bool runningRow = e.Item.ForeColor == p.StatusRunning;
+            Color color = e.ColumnIndex == 1 ? e.Item.ForeColor                  // the status pill keeps the status colour
+                : e.ColumnIndex == 0 ? (runningRow ? p.AccentLight : p.Ink)     // job names stay readable
+                : runningRow ? p.Ink : p.Muted;                                  // details are quieter
+            TextRenderer.DrawText(e.Graphics, e.SubItem.Text, list.Font, text, color,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
         }
 
@@ -1078,6 +1189,15 @@ namespace NightShift
             RefreshAll();
         }
 
+        void AddLiveWatch()                                            // Clips page > "Live watch"
+        {
+#if PRO
+            if (!ProLicense.Require(this, "Live watch")) return;
+            AddFromTemplate(typeof(LiveWatchTemplate));
+#else
+            Edition.ShowProOffer(this, "Live watch", Edition.LiveWatchPitch);
+#endif
+        }
         void AddFromTemplate(Type initialTemplate = null)              // "From template": a few fields in, a set of jobs out
         {
             var jobs = JobDialog.FromTemplate(this, cfg, initialTemplate);
@@ -1276,7 +1396,9 @@ namespace NightShift
             closing = true;                                           // stop reading the GPU
             alertIcon.Visible = false;                                // no icon left behind
             alertIcon.Dispose();
+#if PRO
             reels?.Stop();                                            // stop an upload in progress
+#endif
             if (runner != null) runner.Shutdown();                    // stop the job and let the PC sleep again
             if (cfg != null) Save();
             base.OnFormClosing(e);

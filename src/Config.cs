@@ -257,7 +257,12 @@ namespace NightShift
         public List<JobTemplate> TemplatesForPicker()
         {
             var templates = new List<JobTemplate>(Templates);                           // keep the built-in out of nightshift.json
-            foreach (var builtIn in new JobTemplate[] { new ClipperTemplate(this), new LiveWatchTemplate(this) })
+#if PRO
+            var builtIns = new JobTemplate[] { new ClipperTemplate(this), new LiveWatchTemplate(this) };   // Live watch is a NightShift Pro feature
+#else
+            var builtIns = new JobTemplate[] { new ClipperTemplate(this) };
+#endif
+            foreach (var builtIn in builtIns)
             {
                 while (templates.Exists(t => string.Equals(t.Name, builtIn.Name, StringComparison.OrdinalIgnoreCase)))
                     builtIn.Name += " (built-in)";

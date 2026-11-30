@@ -89,7 +89,7 @@ try {
     # All MSBuild intermediates and outputs are isolated from the existing app.
     $publishArgs = @('publish', (Join-Path $repo 'NightShift.csproj'), '-c', 'Release', '-r', 'win-x64',
         '--self-contained', 'true', '--artifacts-path', (Join-Path $work 'dotnet'), '--output', $stage,
-        '-p:NightShiftPortable=true', '-p:DebugType=None', '-p:DebugSymbols=false',
+        '-p:NightShiftPortable=true', '-p:NightShiftOwner=false', '-p:DebugType=None', '-p:DebugSymbols=false',
         '-p:SatelliteResourceLanguages=en', "-p:Version=$Version")
     dotnet @publishArgs
 
@@ -152,8 +152,12 @@ try {
     $crtFiles | Copy-Item -Destination $stage -Force
     Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $licenses 'NightShift.txt')
 
-    foreach ($file in @('clipper.py', 'livewatch.py', 'metapost.py')) {
-        Copy-Item -LiteralPath (Join-Path $repo "tools\clipper\$file") -Destination $scripts
+    Copy-Item -LiteralPath (Join-Path $repo 'tools\clipper\clipper.py') -Destination $scripts
+    $proScripts = Join-Path $repo 'pro\tools\clipper'                  # NightShift Pro, when its checkout is in .\pro
+    if (Test-Path -LiteralPath (Join-Path $repo 'pro\src')) {
+        foreach ($file in @('livewatch.py', 'metapost.py')) {
+            Copy-Item -LiteralPath (Join-Path $proScripts $file) -Destination $scripts
+        }
     }
     Copy-Item -LiteralPath (Join-Path $inputs 'default-config.json') -Destination (Join-Path $stage 'nightshift.json')
     foreach ($file in @('README.txt', 'EULA.txt')) {

@@ -422,6 +422,16 @@ namespace NightShift
                         }
                         continue;
                     }
+#if PRO
+                    if (ProLicense.NeedsPro(j) && !ProLicense.Allowed)    // Live watch after the trial, without a key
+                    {
+                        j.Status = JobStatus.Failed;
+                        j.Note = "needs NightShift Pro (Settings > NightShift Pro)";
+                        Log(j.Name + " was skipped: Live watch needs NightShift Pro. " + ProLicense.Status);
+                        Fire();
+                        continue;
+                    }
+#endif
                     next = j;                                             // this one runs
                     break;
                 }
@@ -879,7 +889,11 @@ namespace NightShift
             job.Note = baseNote + (pass ? ", check PASS" : ", check FAIL: " + Short(detail, 160));
             if (pass && !string.IsNullOrWhiteSpace(job.ClipReview))
             {
+                #if PRO
                 var result = Regex.Match(detail, job.KeepRunningDuringGames ? LiveWatchTemplate.ResultPattern : ClipperTemplate.ResultPattern);
+#else
+                var result = Regex.Match(detail, ClipperTemplate.ResultPattern);
+#endif
                 if (result.Success) job.Note += ", " + result.Groups[1].Value + " clips made";  // also shown in the morning report
             }
             // Record check result for morning report

@@ -15,3 +15,6 @@ metapost.json
 tools/clipper/__pycache__/
 tools/clipper/leonida-*.png
 dist/
+
+# NightShift Pro lives in its own private repository, checked out here
+pro/

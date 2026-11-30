@@ -175,7 +175,8 @@ namespace NightShift
                     grid.ResumeLayout(false);
                     section.Controls.Add(grid);
                 }
-                if (run.Live && run.Status == ClipRunStatus.Running)
+#if PRO
+                if (run.Live && run.Status == ClipRunStatus.Running)   // NightShift Pro: chat beside a live run
                 {
                     if (!liveChats.TryGetValue(run.Folder, out var chat))
                     {
@@ -185,6 +186,7 @@ namespace NightShift
                     section.Controls.Add(chat);
                     attachedChats.Add(run.Folder);
                 }
+#endif
                 runsPanel.Controls.Add(section);
             }
             foreach (string key in liveChats.Keys.Where(key => !attachedChats.Contains(key)).ToArray())
@@ -433,8 +435,9 @@ namespace NightShift
             var card = new FlowLayoutPanel
             {
                 AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown,
-                WrapContents = false, Margin = new Padding(0, 0, S(10), S(10)), Padding = new Padding(S(10)), Tag = "card"
+                WrapContents = false, Margin = new Padding(0, 0, S(12), S(12)), Padding = new Padding(S(12)), Tag = "card"
             };
+            card.Paint += (s, e) => DesktopStyle.PaintCard(e.Graphics, new RectangleF(0.5f, 0.5f, card.Width - 2, card.Height - 2), S(14));  // a rounded card
             int width = S(190);
             var thumbnail = new PictureBox
             {
@@ -636,7 +639,15 @@ namespace NightShift
                     chat.ApplyTheme();
                     return;
                 }
-                control.BackColor = control is PictureBox ? p.Line : Equals(control.Tag, "card") ? p.Rail : background;
+                bool card = Equals(control.Tag, "card");
+                control.BackColor = control is PictureBox ? p.Line : background;   // a card keeps the page colour behind its rounded corners
+                if (card)
+                {
+                    control.ForeColor = p.Ink;
+                    foreach (Control child in control.Controls) Recolor(child, p.Card);
+                    control.Invalidate();
+                    return;
+                }
                 control.ForeColor = control.Tag switch
                 {
                     "muted" or ClipRunStatus.NotStarted or ClipRunStatus.Stopped => p.Muted,
@@ -649,7 +660,7 @@ namespace NightShift
                     link.LinkColor = link.VisitedLinkColor = link.ActiveLinkColor = p.PrimaryFill;
                 if (control is CheckBox check)
                 {
-                    check.BackColor = p.Rail;
+                    check.BackColor = p.Card;
                     check.FlatAppearance.BorderColor = p.Muted;
                     check.FlatAppearance.CheckedBackColor = p.Selected;
                 }
@@ -676,4 +687,14 @@ namespace NightShift
             }
         }
     }
+
+#if !PRO
+    /// The free edition never shows live chat (that is NightShift Pro); this keeps ClipsPage's bookkeeping compiling.
+    sealed class LiveChatPanel : Control
+    {
+        public void Start() { }
+        public void Stop() { }
+        public void ApplyTheme() { }
+    }
+#endif
 }

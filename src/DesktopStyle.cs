@@ -37,34 +37,46 @@ namespace NightShift
             ScrollBarThumb = Color.FromArgb(225, 226, 229),
             StatusStripBack = Color.White,
             StatusStripFore = Color.FromArgb(102, 107, 116),
+            Card = Color.White,
+            CardLine = Color.FromArgb(225, 226, 229),
+            Accent = Color.FromArgb(37, 99, 235),
+            AccentLight = Color.FromArgb(96, 145, 245),
+            AccentText = Color.White,
+            AccentTint = Color.FromArgb(232, 239, 253),
         };
 
-        // Dark palette - easy on the eyes at night
+        // Dark palette - midnight blue: near-black navy, raised cards, a blue that glows
         static readonly Palette DarkPalette = new Palette
         {
-            Ink = Color.FromArgb(235, 237, 240),           // soft off-white text
-            Muted = Color.FromArgb(148, 152, 161),         // readable muted text
-            Rail = Color.FromArgb(30, 32, 36),             // slightly lighter than surface
-            Line = Color.FromArgb(60, 64, 72),             // subtle borders
-            Selected = Color.FromArgb(45, 50, 60),         // selected nav/item
-            Surface = Color.FromArgb(18, 19, 22),          // near-black, not pure black
-            PrimaryFill = Color.FromArgb(58, 134, 255),    // accent blue
-            PrimaryHover = Color.FromArgb(90, 155, 255),
-            PrimaryText = Color.White,
-            StatusRunning = Color.FromArgb(100, 180, 255), // lighter blue
-            StatusPaused = Color.FromArgb(255, 180, 80),   // softer orange
-            StatusDone = Color.FromArgb(100, 220, 140),    // softer green
-            StatusFailed = Color.FromArgb(255, 100, 100),  // softer red
-            ListViewHeaderBack = Color.FromArgb(30, 32, 36),
-            ListViewHeaderFore = Color.FromArgb(235, 237, 240),
-            TextBoxBack = Color.FromArgb(25, 27, 31),
-            TextBoxFore = Color.FromArgb(235, 237, 240),
-            ComboBoxBack = Color.FromArgb(25, 27, 31),
-            ComboBoxFore = Color.FromArgb(235, 237, 240),
-            ScrollBarBack = Color.FromArgb(18, 19, 22),
-            ScrollBarThumb = Color.FromArgb(60, 64, 72),
-            StatusStripBack = Color.FromArgb(18, 19, 22),
-            StatusStripFore = Color.FromArgb(148, 152, 161),
+            Ink = Color.FromArgb(238, 242, 251),           // soft blue-white text
+            Muted = Color.FromArgb(141, 151, 173),         // readable muted text
+            Rail = Color.FromArgb(9, 12, 21),              // sidebar, a step darker than cards
+            Line = Color.FromArgb(34, 42, 62),             // subtle borders
+            Selected = Color.FromArgb(22, 34, 62),         // selected nav/item
+            Surface = Color.FromArgb(6, 8, 15),            // midnight, not pure black
+            PrimaryFill = Color.FromArgb(91, 155, 255),    // accent blue
+            PrimaryHover = Color.FromArgb(130, 178, 255),
+            PrimaryText = Color.FromArgb(6, 16, 31),       // dark text on the bright blue
+            StatusRunning = Color.FromArgb(169, 200, 255), // light blue
+            StatusPaused = Color.FromArgb(255, 190, 100),  // soft amber
+            StatusDone = Color.FromArgb(98, 211, 154),     // soft green
+            StatusFailed = Color.FromArgb(239, 107, 107),  // soft red
+            ListViewHeaderBack = Color.FromArgb(14, 18, 30),
+            ListViewHeaderFore = Color.FromArgb(238, 242, 251),
+            TextBoxBack = Color.FromArgb(9, 12, 21),
+            TextBoxFore = Color.FromArgb(205, 214, 235),
+            ComboBoxBack = Color.FromArgb(14, 18, 30),
+            ComboBoxFore = Color.FromArgb(238, 242, 251),
+            ScrollBarBack = Color.FromArgb(6, 8, 15),
+            ScrollBarThumb = Color.FromArgb(34, 42, 62),
+            StatusStripBack = Color.FromArgb(6, 8, 15),
+            StatusStripFore = Color.FromArgb(141, 151, 173),
+            Card = Color.FromArgb(14, 18, 30),
+            CardLine = Color.FromArgb(30, 38, 58),
+            Accent = Color.FromArgb(91, 155, 255),
+            AccentLight = Color.FromArgb(169, 200, 255),
+            AccentText = Color.FromArgb(6, 16, 31),
+            AccentTint = Color.FromArgb(20, 34, 66),
         };
 
         static Palette current = LightPalette;
@@ -99,6 +111,12 @@ namespace NightShift
             public Color ScrollBarThumb;    // ScrollBar thumb
             public Color StatusStripBack;   // StatusStrip background
             public Color StatusStripFore;   // StatusStrip text
+            public Color Card;              // raised card background
+            public Color CardLine;          // card outline
+            public Color Accent;            // the theme's blue (gradients start here)
+            public Color AccentLight;       // the light end of the blue gradient
+            public Color AccentText;        // text on an accent gradient
+            public Color AccentTint;        // a faint blue wash (selected nav, pills)
         }
 
         // Switch theme and notify listeners
@@ -150,6 +168,85 @@ namespace NightShift
             path.CloseFigure();
             return path;
         }
+
+        /// A rounded card: soft shadow, card fill, hairline outline, and an optional blue glow for the card that matters most.
+        public static void PaintCard(Graphics g, RectangleF r, float radius, bool glow = false)
+        {
+            var p = Current;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            bool dark = CurrentMode == ThemeMode.Dark;
+            if (glow && dark)                                             // a few widening, fading outlines read as a glow
+                for (int i = 6; i >= 1; i--)
+                {
+                    using var halo = Rounded(RectangleF.Inflate(r, i * 1.5f, i * 1.5f), radius + i * 1.5f);
+                    using var pen = new Pen(Color.FromArgb(9 - i, p.Accent), 3f);
+                    g.DrawPath(pen, halo);
+                }
+            using (var path = Rounded(r, radius))
+            {
+                using (var fill = new LinearGradientBrush(r, Lighten(p.Card, dark ? 6 : 0), p.Card, LinearGradientMode.Vertical))
+                    g.FillPath(fill, path);
+                using var outline = new Pen(glow ? Color.FromArgb(dark ? 90 : 140, p.Accent) : p.CardLine);
+                g.DrawPath(outline, path);
+            }
+        }
+
+        /// The accent gradient used by primary buttons and progress fills.
+        public static LinearGradientBrush AccentBrush(RectangleF r, bool vertical = true)
+        {
+            var p = Current;
+            if (r.Width < 1) r.Width = 1;
+            if (r.Height < 1) r.Height = 1;
+            return new LinearGradientBrush(r, vertical ? p.AccentLight : p.Accent, vertical ? p.Accent : p.AccentLight,
+                vertical ? LinearGradientMode.Vertical : LinearGradientMode.Horizontal);
+        }
+
+        public static Color Lighten(Color c, int amount) =>
+            Color.FromArgb(c.A, Math.Min(255, c.R + amount), Math.Min(255, c.G + amount), Math.Min(255, c.B + amount));
+
+        /// Draws the NightShift crescent moon in the accent gradient.
+        public static void PaintMoon(Graphics g, RectangleF r)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using var moon = new GraphicsPath();
+            moon.AddEllipse(r);
+            using var bite = new GraphicsPath();
+            bite.AddEllipse(r.X + r.Width * .36f, r.Y - r.Height * .22f, r.Width * .82f, r.Height * .82f);
+            using var region = new Region(moon);
+            region.Exclude(bite);
+            using var brush = AccentBrush(r);
+            g.FillRegion(brush, region);
+        }
+    }
+
+    /// A panel drawn as a rounded card. Its children should use Palette.Card as their background.
+    class CardPanel : Panel
+    {
+        [DefaultValue(false)]
+        public bool Glow { get; set; }
+
+        public CardPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            DesktopStyle.ThemeChanged += Repaint;
+        }
+
+        void Repaint() { if (IsHandleCreated) BeginInvoke(new Action(Invalidate)); }
+
+        protected override void OnPaintBackground(PaintEventArgs e) => e.Graphics.Clear(Parent?.BackColor ?? DesktopStyle.Current.Surface);
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            float scale = DeviceDpi / 96f;
+            float inset = Glow ? 10 * scale : 1;
+            DesktopStyle.PaintCard(e.Graphics, new RectangleF(inset, inset, Width - 2 * inset - 1, Height - 2 * inset - 1), 14 * scale, Glow);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) DesktopStyle.ThemeChanged -= Repaint;
+            base.Dispose(disposing);
+        }
     }
 
     enum ButtonStyle { Secondary, Primary, Navigation }
@@ -189,25 +286,44 @@ namespace NightShift
             if (Width < 3 || Height < 3) return;
             float scale = DeviceDpi / 96f;
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using var outline = DesktopStyle.Rounded(new RectangleF(1, 1, Width - 3, Height - 3), 7 * scale);
+            var shape = new RectangleF(1, 1, Width - 3, Height - 3);
+            using var outline = DesktopStyle.Rounded(shape, 9 * scale);
+            Color parentBack = Parent?.BackColor ?? p.Surface;
             Color background = Style switch
             {
                 ButtonStyle.Primary when Enabled => hovered ? p.PrimaryHover : p.PrimaryFill,
                 ButtonStyle.Primary => p.Line,                          // disabled primary
-                ButtonStyle.Navigation when Selected || hovered => p.Selected,
-                ButtonStyle.Navigation => Parent?.BackColor ?? p.Surface,
-                _ when hovered && Enabled => p.Rail,                    // secondary hover
-                _ => p.Surface                                          // secondary normal
+                ButtonStyle.Navigation when Selected => p.AccentTint,
+                ButtonStyle.Navigation when hovered => p.Selected,
+                ButtonStyle.Navigation => parentBack,
+                _ when hovered && Enabled => p.Selected,                // secondary hover
+                _ => DesktopStyle.Lighten(parentBack, DesktopStyle.CurrentMode == ThemeMode.Dark ? 5 : 0)  // secondary normal
             };
-            using var fill = new SolidBrush(background);
-            graphics.FillPath(fill, outline);
+            if (Style == ButtonStyle.Primary && Enabled)                  // the blue gradient, lighter on hover
+            {
+                using var gradient = DesktopStyle.AccentBrush(shape);
+                if (hovered) gradient.Blend = new Blend { Factors = new[] { 0f, .55f }, Positions = new[] { 0f, 1f } };
+                graphics.FillPath(gradient, outline);
+            }
+            else
+            {
+                using var fill = new SolidBrush(background);
+                graphics.FillPath(fill, outline);
+            }
             if (Style == ButtonStyle.Secondary || (Style == ButtonStyle.Primary && !Enabled))
             {
-                using var pen = new Pen(p.Line);
+                using var pen = new Pen(hovered && Enabled ? Color.FromArgb(120, p.Accent) : p.CardLine);
+                graphics.DrawPath(pen, outline);
+            }
+            else if (Style == ButtonStyle.Navigation && Selected)
+            {
+                using var pen = new Pen(Color.FromArgb(90, p.Accent));
                 graphics.DrawPath(pen, outline);
             }
 
-            Color textColor = !Enabled ? p.Muted : Style == ButtonStyle.Primary ? p.PrimaryText : p.Ink;
+            Color textColor = !Enabled ? p.Muted : Style == ButtonStyle.Primary ? p.AccentText
+                : Style == ButtonStyle.Navigation && Selected ? p.AccentLight
+                : Style == ButtonStyle.Navigation ? p.Muted : p.Ink;
             var bounds = ClientRectangle;
             var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
             if (Style == ButtonStyle.Navigation)
@@ -310,8 +426,16 @@ namespace NightShift
             }
             else fill = new RectangleF(track.X, track.Y, track.Width * value / maximum, h);
             if (fill.Width < 1) return;
+            if (DesktopStyle.CurrentMode == ThemeMode.Dark)                // a soft glow under the fill
+                for (int i = 3; i >= 1; i--)
+                {
+                    var halo = RectangleF.Inflate(fill, i * 1.5f, i * 1.2f);
+                    using var hp = DesktopStyle.Rounded(halo, halo.Height / 2);
+                    using var hb = new SolidBrush(Color.FromArgb(18, DesktopStyle.Current.Accent));
+                    g.FillPath(hb, hp);
+                }
             using (var path = DesktopStyle.Rounded(fill, Math.Min(h, fill.Width) / 2))
-            using (var brush = new SolidBrush(p.StatusDone))
+            using (var brush = DesktopStyle.AccentBrush(new RectangleF(track.X, track.Y, track.Width, h), vertical: false))
                 g.FillPath(brush, path);
         }
 
@@ -344,10 +468,19 @@ namespace NightShift
             float x = (Width - width) / 2;
             float y = (Height - height) / 2;
             using var track = DesktopStyle.Rounded(new RectangleF(x, y, width, height), height / 2);
-            using var brush = new SolidBrush(Checked ? p.PrimaryFill : p.Line);
-            e.Graphics.FillPath(brush, track);
+            if (Checked)
+            {
+                using var on = DesktopStyle.AccentBrush(new RectangleF(x, y, width, height), vertical: false);
+                e.Graphics.FillPath(on, track);
+            }
+            else
+            {
+                using var off = new SolidBrush(p.Line);
+                e.Graphics.FillPath(off, track);
+            }
             float knob = 14 * scale;
-            e.Graphics.FillEllipse(new SolidBrush(p.Surface), Checked ? x + width - knob - 3 * scale : x + 3 * scale,
+            using var knobBrush = new SolidBrush(Checked ? Color.White : p.Muted);
+            e.Graphics.FillEllipse(knobBrush, Checked ? x + width - knob - 3 * scale : x + 3 * scale,
                 y + 3 * scale, knob, knob);
             if (Focused && ShowFocusCues)
                 ControlPaint.DrawFocusRectangle(e.Graphics, ClientRectangle);

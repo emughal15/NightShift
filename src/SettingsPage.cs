@@ -154,11 +154,23 @@ namespace NightShift
             AddSetting("\uE756", "FFmpeg path", "Leave empty to use bundled FFmpeg or search PATH. Used by Trim & Export and Clipper.",
                 field: Input(ffmpegPath, 34));
             Section("Clipper");
+#if PRO
             AddSetting("\uE898", "Auto-post to Reels", "Publish only the clips you copy into the to-reels folder to Instagram and your Facebook Page, best score first. Staged clips wait for you. Waits for games. Set up metapost.json first.", autoPost);
+#endif
             AddSetting("\uE756", "Python path", "Leave empty to use bundled Python when available, or enter the path to a Python with the Clipper packages installed.",
                 field: Input(pythonPath, 34));
             AddSetting("\uE756", "Ollama model", "Local model used when a Clipper job has Use AI enabled.",
                 field: Input(ollamaModel, 34));
+
+            Section(Edition.Name);                                                              // open core: Live watch and Reels auto-post
+            var proButton = new DesktopButton { Text = Edition.IsPro ? "License" : "Get Pro", AccessibleName = Edition.IsPro ? "NightShift Pro license" : "Get NightShift Pro" };
+#if PRO
+            proButton.Click += (s, e) => ProLicense.ShowLicense(FindForm());
+            AddSetting("", "NightShift Pro", "Live watch and Reels auto-post. " + Edition.TrialDays + "-day free trial, then " + Edition.ProPrice + ". See your trial or enter your Gumroad license key.", proButton);
+#else
+            proButton.Click += (s, e) => Edition.ShowProOffer(FindForm(), "Live watch and Reels auto-post", Edition.LiveWatchPitch + " " + Edition.ReelsPitch);
+            AddSetting("", "NightShift Pro", "Adds Live watch and Reels auto-post for " + Edition.ProPrice + ", with a " + Edition.TrialDays + "-day free trial. The rest of NightShift stays free and open source.", proButton);
+#endif
 
             Section("Appearance");                                                        // feature: theme
             theme.Items.AddRange(new object[] { "System", "Light", "Dark" });
@@ -283,7 +295,9 @@ namespace NightShift
             if (!string.IsNullOrWhiteSpace(cfg.FilePath)) configFolder = Path.GetDirectoryName(cfg.FilePath);
             awake.Checked = cfg.KeepAwake;
             retry.Checked = cfg.RetryOnce;
+#if PRO
             autoPost.Checked = cfg.AutoPostReels;
+#endif
             delay.Value = Math.Clamp(cfg.ResumeDelaySeconds, 0, 3600);
             powerShell.Text = cfg.PowerShell;
             games.Lines = cfg.Games.ToArray();
@@ -343,7 +357,9 @@ namespace NightShift
         {
             cfg.KeepAwake = awake.Checked;
             cfg.RetryOnce = retry.Checked;
+#if PRO
             cfg.AutoPostReels = autoPost.Checked;
+#endif
             cfg.ResumeDelaySeconds = (int)delay.Value;
             cfg.PowerShell = string.IsNullOrWhiteSpace(powerShell.Text) ? "powershell.exe" : powerShell.Text.Trim();
             cfg.Games = ParseLines(games);

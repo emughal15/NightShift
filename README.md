@@ -11,7 +11,15 @@ Point it at up to three channels and leave it running. NightShift:
 
 NightShift also has a general job queue for long GPU work such as overnight renders. It pauses for games, keeps to set hours, rests a hot GPU, checks each job's output and sends you a morning report. The queue is described [further down](#the-job-queue).
 
+## Free and Pro
+
+NightShift is open core. This repository is the free edition (MIT): the job queue, the Tonight dashboard, Clipper for YouTube videos and Twitch VODs, the Clips page, alerts, the morning report and everything else below.
+
+**NightShift Pro** adds **Live watch** (live Twitch and YouTube clipping, with live chat beside each run) and **Auto-post Reels**. It is $19.99 a year with a 7-day free trial; enter the Gumroad license key under **Settings → NightShift Pro**. One key works on up to three PCs, and a checked key keeps working offline for 14 days. Sections that need Pro say so.
+
 ## Live clipping: quick start
+
+*Live watch is part of NightShift Pro.*
 
 1. Set up Clipper's Python environment and FFmpeg ([Clipper setup](tools/clipper/README.md#windows-setup)), install Streamlink with the command below, and run [Ollama](https://ollama.com) with a chat model such as `gemma4:12b`.
 
@@ -175,17 +183,17 @@ Clipper resumes from its saved results after a pause or retry. Only clip content
 
 Open **Clips** on the sidebar to browse runs, newest first. Each finished video has a preview thumbnail, length, score, and selection reason. Use **Play**, **Show in folder**, or **Copy title** on any card. **New clip job** opens the Clipper template, and **Open clips folder** opens the output directory. The page updates when you open it or when a Clipper job finishes. Use **Refresh** to pick up changes made outside NightShift.
 
-### Live watch
+### Live watch (Pro)
 
 See [Live clipping: quick start](#live-clipping-quick-start) for setup and every field. Twitch chat is read anonymously over TLS and logged locally in each run's `chat.log`. Without Ollama, a chat spike gets a simple title and keeps its whole captured window. The defaults are 40 seconds before and 20 after a spike, clips of at least 30 seconds, and up to six clips per hour for six hours.
 
-### Auto-post Reels
+### Auto-post Reels (Pro)
 
 Off by default. Turn on **Auto-post Reels** in Settings to post clips to Facebook and Instagram Reels beside the queue. It isn't a job and uses no GPU.
 
 - Every 15 minutes NightShift looks in the `to-reels` folder beside `nightshift.json`. It posts only clips you put there yourself; Clipper and Live watch never write to it.
 - It needs `metapost.json` (your Meta app and page details) in the same folder. Until that file exists, the events log says so once and nothing is posted.
-- Setup, including how to get the Meta tokens, is in [tools/meta_reels/SETUP.md](tools/meta_reels/SETUP.md). Both `to-reels` and `metapost.json` are git-ignored.
+- Setup, including how to get the Meta tokens, is in the NightShift Pro guide (`tools/meta_reels/SETUP.md` in the Pro download). Both `to-reels` and `metapost.json` are git-ignored.
 
 ### Crash-safe settings
 
@@ -237,8 +245,8 @@ Run this command in PowerShell from the project folder. It uses the demo script 
 dotnet run --project .\tests\EngineTest.csproj -- .\examples\demo-job.ps1
 ```
 
-The Python tests cover Live watch's AI clip picks, YouTube Live links and chat, and the Reels poster. They need no network and use the Clipper's own Python:
+With the NightShift Pro checkout in `.\pro`, the same command builds and tests Pro too. Its Python tests cover Live watch's AI clip picks, YouTube Live links and chat, and the Reels poster. They need no network and use the Clipper's own Python:
 
 ```powershell
-foreach ($t in Get-ChildItem .\tests\test_*.py) { .\tools\clipper\.venv\Scripts\python.exe $t.FullName }
+.\tools\clipper\.venv\Scripts\python.exe -m unittest discover -s .\pro\tests -p "test_*.py"
 ```

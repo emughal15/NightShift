@@ -303,7 +303,11 @@ namespace NightShift
                 {
                     var tp = templates[pick.SelectedIndex];
                     var clipper = tp as ClipperTemplate;
+#if PRO
                     var liveWatch = tp as LiveWatchTemplate;
+#else
+                    object liveWatch = null;                                      // Live watch is in NightShift Pro
+#endif
                     fieldsPanel.SuspendLayout();
                     while (fieldsPanel.Controls.Count > 0) fieldsPanel.Controls[0].Dispose();
                     fieldsPanel.RowCount = 0;
@@ -311,13 +315,19 @@ namespace NightShift
                     foreach (var field in tp.Fields)
                     {
                         Control box;
+#if PRO
                         string value = clipper?.DefaultValue(field) ?? liveWatch?.DefaultValue(field) ?? "";
+#else
+                        string value = clipper?.DefaultValue(field) ?? "";
+#endif
                         bool clipTemplate = clipper != null || liveWatch != null;
                         string[] choices = field switch
                         {
                             ClipperTemplate.UseAi when clipTemplate => new[] { "yes", "no" },
                             ClipperTemplate.Layout when clipTemplate => new[] { "fit", "split", "crop", "both" },
+#if PRO
                             LiveWatchTemplate.Sensitivity when liveWatch != null => new[] { "normal", "low", "high" },
+#endif
                             _ => null
                         };
                         if (choices != null)
@@ -330,7 +340,7 @@ namespace NightShift
                         else box = new TextBox
                         {
                             BorderStyle = BorderStyle.FixedSingle, Text = value,
-                            PlaceholderText = liveWatch != null && field == LiveWatchTemplate.Channel ? "e.g. fanum, https://youtube.com/@ohnepixel/live" :
+                            PlaceholderText = liveWatch != null && field == "Channel" ? "e.g. fanum, https://youtube.com/@ohnepixel/live" :
                                 liveWatch != null && field == ClipperTemplate.FacecamBox ? "Optional, e.g. 17,70,14,30 or one per channel: 12,66,22,34; 0,42,20,23" :
                                 clipTemplate && field == ClipperTemplate.FacecamBox ? "Optional, e.g. 17,70,14,30" : ""
                         };
@@ -368,7 +378,7 @@ namespace NightShift
                     var template = templates[pick.SelectedIndex];
                     foreach (var kv in boxes)
                     {
-                        bool optional = kv.Key == ClipperTemplate.FacecamBox && (template is ClipperTemplate || template is LiveWatchTemplate);
+                        bool optional = kv.Key == ClipperTemplate.FacecamBox && (template is ClipperTemplate || template.Name.StartsWith("Live watch"));
                         if (!optional && kv.Value.Text.Trim() == "") { MessageBox.Show(f, "Fill in \"" + kv.Key + "\".", "NightShift"); kv.Value.Focus(); return; }
                         values[kv.Key] = kv.Value.Text.Trim();
                     }

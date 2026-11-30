@@ -31,6 +31,10 @@ namespace NightShift
             Directory.CreateDirectory(root);
             string originalTemp = Environment.GetEnvironmentVariable("TEMP");
             Environment.SetEnvironmentVariable("TEMP", root);
+#if PRO
+            ProLicense.StateFolder = Path.Combine(root, "license");      // never the real trial or key
+            ProLicense.UseRegistry = false;
+#endif
 
             try
             {
@@ -43,11 +47,19 @@ namespace NightShift
                 SkipCompletedJob();
                 NewSettingsAndTemplates();          // feature 8 (templates) and the new settings
                 Clipper();
+#if PRO
                 LiveWatch();
+#endif
+#if PRO
                 LiveWatchGroups();
+#endif
+#if PRO
                 LiveWatchYouTube();
+#endif
                 ClipTemplateLayouts();
+#if PRO
                 ChatLogTailing();
+#endif
                 ClipLibraryRuns();
                 ClipLibraryDeleted();
                 ClipLibraryVariants();
@@ -63,7 +75,12 @@ namespace NightShift
                 ReportedFinish();                   // finish time before any step has been timed
                 MorningReport();                    // morning report feature
                 ThermalGuard();                     // thermal guard feature
+#if PRO && !PRO_OWNER                                       // owner builds have no trial to test
+                ProLicenseChecks();                 // NightShift Pro trial and Gumroad replies
+#endif
+#if PRO
                 ReelsAutoPost();                    // auto-post runs beside the queue
+#endif
                 Console.WriteLine("Settings compatibility, the four engine checks and all new feature checks passed.");
                 return 0;
             }
@@ -376,8 +393,8 @@ namespace NightShift
             var custom = new JobTemplate { Name = "Clipper" };
             cfg.Templates.Add(custom);
             var templates = cfg.TemplatesForPicker();
-            Check(templates.Count == 3 && templates[0] == custom && templates[1].Name == "Clipper (built-in)" &&
-                templates[2] is LiveWatchTemplate && cfg.Templates.Count == 1,
+            Check(templates.Count == (Edition.IsPro ? 3 : 2) && templates[0] == custom && templates[1].Name == "Clipper (built-in)" &&
+                (!Edition.IsPro || templates[2].Name.StartsWith("Live watch")) && cfg.Templates.Count == 1,
                 "The built-in Clipper should be available without changing a saved template with the same name.");
 
             string python = Path.Combine(folder, "Python env", "python.exe");
@@ -451,6 +468,7 @@ namespace NightShift
             Console.WriteLine("PASS Clipper template, settings validation, output check and report");
         }
 
+#if PRO
         static void LiveWatch()
         {
             string folder = Path.Combine(root, "live watch config");
@@ -612,10 +630,15 @@ namespace NightShift
                 "Finished group members should appear as ordinary runs.");
         }
 
+#endif
         static void ClipTemplateLayouts()
         {
             var cfg = Config.Load(Path.Combine(root, "layouts.json"));
-            foreach (JobTemplate template in new JobTemplate[] { new ClipperTemplate(cfg), new LiveWatchTemplate(cfg) })
+            foreach (JobTemplate template in new JobTemplate[] { new ClipperTemplate(cfg),
+#if PRO
+                new LiveWatchTemplate(cfg),
+#endif
+            })
             {
                 Check(template.Fields.Contains("Layout") && template.Fields.Contains("Facecam box"),
                     template.Name + " should expose both layout fields.");
@@ -723,6 +746,7 @@ namespace NightShift
             Check(remaining.Count == 1 && remaining[0].Number == 2, "One tombstone should hide both files without renumbering other clips.");
         }
 
+#if PRO
         static void ChatLogTailing()
         {
             string folder = Directory.CreateDirectory(Path.Combine(root, "live-chat")).FullName;
@@ -764,6 +788,7 @@ namespace NightShift
             Console.WriteLine("PASS live chat log incremental reads, split UTF-8, spike marker and rotation");
         }
 
+#endif
         static void PauseAfterJob()                 // "Pause the queue after this one"
         {
             Job first = Demo("pa-first", 2), second = Demo("pa-second", 2);
@@ -1363,6 +1388,44 @@ namespace NightShift
             Console.WriteLine("PASS thermal guard settings load safely");
         }
 
+#if PRO
+        static void ProLicenseChecks()              // the 7-day trial, Gumroad's replies, and the Live watch gate
+        {
+            ProLicense.ResetForTests();
+            Check(ProLicense.InTrial && ProLicense.Allowed && !ProLicense.Licensed, "A first run should start the free trial.");
+            Check(ProLicense.NeedsPro(new Job { Run = "python.exe", Arguments = "\"tools\\clipper\\livewatch.py\" --channel x" }) &&
+                  !ProLicense.NeedsPro(new Job { Run = "python.exe", Arguments = "\"tools\\clipper\\clipper.py\"" }), "Only Live watch jobs need Pro.");
+
+            string good = "{\"success\":true,\"uses\":1,\"purchase\":{\"email\":\"a@example.com\",\"refunded\":false,\"chargebacked\":false,\"subscription_ended_at\":null,\"subscription_failed_at\":null}}";
+            var ok = ProLicense.Read(good);
+            Check(ok.Ok && ok.Reached && ok.Email == "a@example.com", "A good Gumroad reply should be accepted.");
+            Check(!ProLicense.Read(good.Replace("\"refunded\":false", "\"refunded\":true")).Ok, "A refunded key should be refused.");
+            Check(!ProLicense.Read(good.Replace("\"subscription_ended_at\":null", "\"subscription_ended_at\":\"2026-01-01\"")).Ok, "An ended subscription should be refused.");
+            Check(!ProLicense.Read(good.Replace("\"uses\":1", "\"uses\":4")).Ok, "A key on too many computers should be refused.");
+            var bad = ProLicense.Read("{\"success\":false,\"message\":\"That license does not exist for the provided product.\"}");
+            Check(!bad.Ok && bad.Reached && bad.Why.Contains("does not exist"), "Gumroad's own reason should be shown.");
+
+            // an expired trial: the gate closes, a good key opens it, a refund closes it again
+            string file = Path.Combine(ProLicense.StateFolder, "pro-license.json");
+            File.WriteAllText(file, "{\"TrialStartedUtc\":\"" + DateTime.UtcNow.AddDays(-8).ToString("o") + "\"}");
+            ProLicense.ResetForTests();
+            Check(!ProLicense.InTrial && !ProLicense.Allowed, "The trial should end after 7 days.");
+            var saved = ProLicense.Verifier;
+            try
+            {
+                ProLicense.Verifier = (key, count) => System.Threading.Tasks.Task.FromResult(ProLicense.Read(good));
+                Check(ProLicense.Activate("TEST-KEY").Result == null && ProLicense.Licensed && ProLicense.Allowed, "A good key should unlock Pro.");
+                ProLicense.ResetForTests();
+                Check(ProLicense.Licensed, "The key should be remembered.");
+                ProLicense.Verifier = (key, count) => System.Threading.Tasks.Task.FromResult(new ProLicense.VerifyResult { Reached = false });
+                Check(ProLicense.Activate("OTHER-KEY").Result != null && ProLicense.Licensed, "Being offline should not lose a working key.");
+            }
+            finally { ProLicense.Verifier = saved; }
+            File.Delete(file);
+            ProLicense.ResetForTests();                     // leave a fresh trial for the tests after this one
+        }
+#endif
+#if PRO
         static void ReelsAutoPost()                 // auto-post runs beside the queue, never as one of its jobs
         {
             string folder = Path.Combine(root, "reels"), staged = Path.Combine(folder, "to-upload"), approved = Path.Combine(folder, "to-reels");
@@ -1459,6 +1522,7 @@ namespace NightShift
             finally { poster.Stop(); runner.Shutdown(); }
             Console.WriteLine("PASS Reels auto-post runs beside the queue without alert spam");
         }
+#endif
 
         static Process StartTestProcess(string name)
         {

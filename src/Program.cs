@@ -38,7 +38,12 @@ namespace NightShift
 
             bool byWindows = Array.Exists(args, a => string.Equals(a, Startup.Flag, StringComparison.OrdinalIgnoreCase));  // started at sign-in?
             bool first;                                                              // true if no other NightShift is open
-            using (var one = new Mutex(true, @"Local\NightShift-single-instance", out first))  // a name only one copy can hold
+#if PREVIEW
+            const string instanceName = @"Local\NightShift-preview";                // a design-preview build can open beside the real one
+#else
+            const string instanceName = @"Local\NightShift-single-instance";
+#endif
+            using (var one = new Mutex(true, instanceName, out first))               // a name only one copy can hold
             {
                 if (!first)                                                          // another copy holds it
                 {

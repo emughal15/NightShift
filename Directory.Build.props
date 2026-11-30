@@ -1,0 +1,13 @@
+<Project>
+  <!-- NightShift is open core. When the private NightShift Pro checkout sits in .\pro, every build here
+       (the app and the engine tests) includes it and defines PRO. Without it you get the free edition. -->
+  <PropertyGroup>
+    <NightShiftProFolder>$(MSBuildThisFileDirectory)pro\</NightShiftProFolder>
+    <NightShiftPro Condition="'$(NightShiftPro)' == '' and Exists('$(NightShiftProFolder)src')">true</NightShiftPro>
+    <DefineConstants Condition="'$(NightShiftPro)' == 'true'">$(DefineConstants);PRO</DefineConstants>
+    <!-- Your own copy: pro\owner-unlock (never committed) unlocks Pro with no trial or key.
+         package.ps1 passes NightShiftOwner=false, so copies you sell always use the trial and Gumroad key. -->
+    <NightShiftOwner Condition="'$(NightShiftOwner)' == '' and '$(NightShiftPro)' == 'true' and Exists('$(NightShiftProFolder)owner-unlock')">true</NightShiftOwner>
+    <DefineConstants Condition="'$(NightShiftOwner)' == 'true'">$(DefineConstants);PRO_OWNER</DefineConstants>
+  </PropertyGroup>
+</Project>
