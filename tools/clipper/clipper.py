@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from urllib.parse import parse_qs, quote, urlsplit
 
 
@@ -351,21 +352,25 @@ def chat_weight(text, recent=None, second=None):
         return 0.0
     key = text.casefold()
     letters = sum(ch.isalpha() for ch in text)
-    # Identical lines piled into a short window are a raid/copypasta, not a real spike.
-    if recent is not None and second is not None:
+    hype = bool(HYPE.search(text))
+    # Copypasta: the same long message pasted again and again. Short repeats ("W", "LETS GO", "KEKW")
+    # from a crowd are the spike itself, so only long, non-hype lines are muted.
+    if recent is not None and second is not None and not hype and letters >= 20:
         stamp, count = recent.get(key, (-10**9, 0))
         count = count + 1 if second - stamp <= 12 else 1
         recent[key] = (second, count)
         if count > 2:
             return 0.05
-    if SPAM_NOISE.fullmatch(text) and not HYPE.search(text):
+    if hype or any(unicodedata.category(ch) == "So" for ch in text):   # hype words and emoji reactions
+        return 1.0 + hype
+    if SPAM_NOISE.fullmatch(text):
         return 0.1
     compact = re.sub(r"\s+", "", key)
-    if letters < 6 and len(set(compact)) <= 2 and not HYPE.search(text):
+    if letters < 6 and len(set(compact)) <= 2:
         return 0.1
-    if letters < 2 and not HYPE.search(text):
+    if letters < 2:
         return 0.15
-    return 1.0 + bool(HYPE.search(text))
+    return 1.0
 
 
 def chat_levels(path, seconds):
@@ -1753,9 +1758,12 @@ def check_chat_quality():
     recent = {}
     if chat_weight("let's go") < 1.5 or chat_weight("pogchamp") < 1.5 or chat_weight("!!!!!!") > 0.2 or chat_weight("") != 0:
         raise ClipperError("Chat weighting did not boost hype or crush empty/noise spam.")
-    weights = [chat_weight("FREE ROBUX NOW", recent, 20 + i) for i in range(5)]
+    weights = [chat_weight("FREE ROBUX NOW at the link in my bio", recent, 20 + i) for i in range(5)]
     if weights[0] < 1 or weights[3] > 0.1 or weights[4] > 0.1:
         raise ClipperError("Repeated copypasta was not treated as spam: " + repr(weights))
+    crowd = [chat_weight(line, recent, 40 + i // 5) for i, line in enumerate(["LETS GO", "W", "KEKW", "😂😂"] * 10)]
+    if min(crowd) < 1:
+        raise ClipperError("A crowd repeating short reactions was muted like copypasta: " + repr(sorted(set(crowd))))
     strong = {"start": 100, "end": 140, "score": 9}
     twin = {"start": 105, "end": 145, "score": 8}
     other = {"start": 300, "end": 340, "score": 7}

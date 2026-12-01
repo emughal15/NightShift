@@ -407,13 +407,15 @@ namespace NightShift
             {
                 if (hadPreview) File.Copy(preview, backup, true);
                 choice = ClipDialogs.Recut(this, S, clip.Title, layout, hadPreview ? preview : null,
-                    async (box, token) =>
+                    async (box, shiftStart, shiftEnd, token) =>
                     {
                         var args = new List<string>
                         {
                             "--ffmpeg", ffmpegPath, "--preview-reedit", run.Folder,
                             "--number", clip.Number.ToString(CultureInfo.InvariantCulture),
-                            "--layout", "split", "--facecam", box, "--preview-layout", live
+                            "--layout", "split", "--facecam", box, "--preview-layout", live,
+                            "--shift-start", shiftStart.ToString(CultureInfo.InvariantCulture),
+                            "--shift-end", shiftEnd.ToString(CultureInfo.InvariantCulture)
                         };
                         await RunClipper(args, token);
                         token.ThrowIfCancellationRequested();
