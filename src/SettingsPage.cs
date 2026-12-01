@@ -55,12 +55,16 @@ namespace NightShift
         // Starting with Windows
         readonly DesktopSwitch startup = new DesktopSwitch { AccessibleName = "Start with Windows" };
         readonly DesktopSwitch resumeStartup = new DesktopSwitch { AccessibleName = "Resume the queue at startup" };
+        // Auto-update
+        readonly DesktopSwitch checkUpdates = new DesktopSwitch { AccessibleName = "Check for updates" };
+        readonly DesktopButton checkNowBtn = new DesktopButton { Text = "Check now", AccessibleName = "Check for updates now" };
         // FFmpeg
         readonly TextBox ffmpegPath = new TextBox { AccessibleName = "FFmpeg path" };
         readonly TextBox pythonPath = new TextBox { AccessibleName = "Python path" };
         readonly TextBox ollamaModel = new TextBox { AccessibleName = "Ollama model" };
         string configFolder = AppContext.BaseDirectory;
         readonly ComboBox theme = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Theme" };
+        Config cfg;
 
         public event EventHandler SaveRequested;
         public event EventHandler CancelRequested;
@@ -150,6 +154,10 @@ namespace NightShift
             Section("Starting with Windows");                                                    // feature: start with Windows
             AddSetting("\uE7E8", "Start with Windows", "Open NightShift minimized when you sign in.", startup);
             AddSetting("\uE768", "Resume the queue at startup", "One minute after Windows starts it, run the queue if jobs are left.", resumeStartup);
+
+            Section("Auto-update");                                                   // feature: check for app updates
+            AddSetting("\uE8A5", "Check for updates", "Automatically check for new NightShift versions once a day.", checkUpdates,
+                field: checkNowBtn);
 
             Section("FFmpeg");                                                        // feature: trim & export
             AddSetting("\uE756", "FFmpeg path", "Leave empty to use bundled FFmpeg or search PATH. Used by Trim & Export and Clipper.",
@@ -297,6 +305,7 @@ namespace NightShift
 
         public void LoadFrom(Config cfg)
         {
+            this.cfg = cfg;
             if (!string.IsNullOrWhiteSpace(cfg.FilePath)) configFolder = Path.GetDirectoryName(cfg.FilePath);
             awake.Checked = cfg.KeepAwake;
             retry.Checked = cfg.RetryOnce;
@@ -335,6 +344,8 @@ namespace NightShift
             gracefulPauseMaxMinutes.Value = Math.Clamp(cfg.GracefulPauseMaxMinutes, 0, 600);
             startup.Checked = cfg.StartWithWindows;                               // starting with Windows
             resumeStartup.Checked = cfg.ResumeOnStartup;
+            checkUpdates.Checked = cfg.CheckForUpdates;                         // auto-update
+            checkNowBtn.Click += (s, e) => CheckForUpdatesClicked();
             ffmpegPath.Text = cfg.FfmpegPath;                                     // FFmpeg
             pythonPath.Text = cfg.PythonPath;
             ollamaModel.Text = cfg.OllamaModel;
@@ -389,10 +400,36 @@ namespace NightShift
             cfg.GracefulPauseMaxMinutes = (int)gracefulPauseMaxMinutes.Value;
             cfg.StartWithWindows = startup.Checked;                               // starting with Windows
             cfg.ResumeOnStartup = resumeStartup.Checked;
+            cfg.CheckForUpdates = checkUpdates.Checked;                         // auto-update
             cfg.FfmpegPath = ffmpegPath.Text.Trim();                              // FFmpeg
             cfg.PythonPath = string.IsNullOrWhiteSpace(pythonPath.Text) ? Config.DefaultPython : pythonPath.Text.Trim();
             cfg.OllamaModel = string.IsNullOrWhiteSpace(ollamaModel.Text) ? Config.DefaultOllamaModel : ollamaModel.Text.Trim();
             cfg.Theme = (ThemeMode)theme.SelectedIndex;                           // theme
+        }
+
+        async void CheckForUpdatesClicked()
+        {
+            checkNowBtn.Enabled = false;
+            var result = await UpdateChecker.CheckNowAsync(cfg);
+            checkNowBtn.Enabled = true;
+            if (result.Error != "")
+            {
+                MessageBox.Show(FindForm(), "Update check failed: " + result.Error, "NightShift");
+            }
+            else if (result.UpdateAvailable)
+            {
+                var manifest = result.Manifest;
+                var asset = manifest.ForCurrentEdition();
+                var msg = "NightShift " + manifest.Version + " is ready.\n\n" + manifest.Notes + "\n\nUpdate now?";
+                if (MessageBox.Show(FindForm(), msg, "Update available", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                {
+                    UpdateChecker.RequestInstall(asset, FindForm());
+                }
+            }
+            else
+            {
+                MessageBox.Show(FindForm(), "You're on the latest version.", "NightShift");
+            }
         }
 
         /// Copies just the alert boxes (the "Test alerts" button uses this on a throwaway copy of the settings).

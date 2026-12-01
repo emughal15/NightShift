@@ -111,6 +111,9 @@ namespace NightShift
                 // First-run setup wizard
                 if (await SetupWizard.NeededAtStartup(cfg))            // first run, and Python or FFmpeg is missing
                     ShowSetupWizard();
+
+                // Schedule auto-update check (1 min delay so it doesn't slow launch)
+                UpdateChecker.ScheduleStartupCheck(cfg);
             };
             Resize += (s, e) => { if (!splitterPlaced) PlaceSplitter(); };  // started minimized: place it the first time the window opens up
 
@@ -206,6 +209,11 @@ namespace NightShift
             tonightPage = new TonightPage(S) { Dock = DockStyle.Fill };
             tonightPage.OpenQueue += ShowQueue;
             tonightPage.OpenClips += ShowClips;
+            tonightPage.UpdateNowRequested += asset =>
+            {
+                if (asset != null)
+                    UpdateChecker.RequestInstall(asset, this);
+            };
             queuePage.Visible = false;                                   // NightShift opens on the Tonight dashboard
             pageTitle.Text = "Tonight";
 
@@ -709,6 +717,29 @@ namespace NightShift
             UpdateLogView();                                           // new log lines
             RefreshAll();                                              // redraw
             UpdateTonight(clipsToo: tonightPage.Visible);              // the dashboard (clip counts reload at most once a minute)
+
+            // Check for updates periodically (once a day, handled by UpdateChecker)
+            CheckForUpdateBanner();
+        }
+
+        DateTime lastUpdateBannerCheck = DateTime.MinValue;
+        async void CheckForUpdateBanner()
+        {
+            // Only check once every 30 minutes to avoid spamming the manifest
+            if (DateTime.UtcNow - lastUpdateBannerCheck < TimeSpan.FromMinutes(30)) return;
+            lastUpdateBannerCheck = DateTime.UtcNow;
+
+            var result = UpdateChecker.GetLastResult();
+            if (result.UpdateAvailable && result.Manifest != null)
+            {
+                // Show banner on Tonight page
+                tonightPage.ShowUpdateBanner(result);
+            }
+            else if (!string.IsNullOrEmpty(result.Error) && tonightPage.Visible)
+            {
+                // Could log the error to events
+                // AddEvent("Update check: " + result.Error);
+            }
         }
 
         Job Selected { get { return list.SelectedIndices.Count == 1 && list.SelectedIndices[0] < cfg.Jobs.Count ? cfg.Jobs[list.SelectedIndices[0]] : null; } }  // the selected job

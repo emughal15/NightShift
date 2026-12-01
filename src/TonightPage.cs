@@ -41,7 +41,14 @@ namespace NightShift
         DateTime lastClipLoad = DateTime.MinValue;
         Rectangle queueLink, clipsLink, clipsArea;
 
+        // Update banner
+        UpdateCheckResult updateResult;
+        bool showUpdateBanner = true;              // "Later" hides it for this version
+        Rectangle updateBannerRect;
+        Rectangle updateNowBtn, updateLaterBtn;
+
         public event Action OpenQueue, OpenClips;
+        public event Action<UpdateAsset> UpdateNowRequested;
 
         readonly Font small = new Font("Segoe UI Semibold", 8.25f);
         readonly Font body = new Font("Segoe UI", 10f);
@@ -54,13 +61,30 @@ namespace NightShift
             S = scale;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             DesktopStyle.ThemeChanged += Repaint;
-            MouseMove += (s, e) => Cursor = queueLink.Contains(e.Location) || clipsLink.Contains(e.Location) || clipsArea.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
+            MouseMove += (s, e) => Cursor = queueLink.Contains(e.Location) || clipsLink.Contains(e.Location) || clipsArea.Contains(e.Location) || updateNowBtn.Contains(e.Location) || updateLaterBtn.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
             MouseClick += (s, e) =>
             {
                 if (queueLink.Contains(e.Location)) OpenQueue?.Invoke();
                 else if (clipsLink.Contains(e.Location) || clipsArea.Contains(e.Location)) OpenClips?.Invoke();
+                else if (updateNowBtn.Contains(e.Location)) UpdateNowRequested?.Invoke(updateResult?.Manifest?.ForCurrentEdition());
+                else if (updateLaterBtn.Contains(e.Location)) { showUpdateBanner = false; Invalidate(); };
             };
             AccessibleName = "Tonight dashboard";
+        }
+
+        /// Called when an update check finds a new version.
+        public void ShowUpdateBanner(UpdateCheckResult result)
+        {
+            updateResult = result;
+            showUpdateBanner = result.UpdateAvailable && result.Manifest != null;
+            Invalidate();
+        }
+
+        /// Hides the update banner (called when user clicks "Later").
+        public void HideUpdateBanner()
+        {
+            showUpdateBanner = false;
+            Invalidate();
         }
 
         void Repaint() { if (IsHandleCreated) BeginInvoke(new Action(Invalidate)); }
@@ -132,8 +156,15 @@ namespace NightShift
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
+            // Draw update banner at the top if there's an update available
+            int bannerHeight = 0;
+            if (showUpdateBanner && updateResult?.Manifest != null)
+            {
+                bannerHeight = PaintUpdateBanner(g, p);
+            }
+
             int pad = S(30), gap = S(18);
-            var area = new Rectangle(pad - S(10), 0, Width - 2 * pad + S(20), Height - S(14));   // glow needs a little room
+            var area = new Rectangle(pad - S(10), bannerHeight + S(10), Width - 2 * pad + S(20), Height - bannerHeight - S(24));   // glow needs a little room
             int leftW = (int)((area.Width - gap) * 0.6);
             int topH = (int)((area.Height - gap) * 0.56);
             var a = new Rectangle(area.X, area.Y, leftW, topH);
@@ -145,6 +176,75 @@ namespace NightShift
             PaintClipsWeek(g, Rectangle.Inflate(b, -S(10), -S(10)), p);
             PaintUpNext(g, Rectangle.Inflate(c, -S(10), -S(10)), p);
             PaintLatest(g, Rectangle.Inflate(d, -S(10), -S(10)), p);
+        }
+
+        int PaintUpdateBanner(Graphics g, DesktopStyle.Palette p)
+        {
+            int h = S(56);
+            updateBannerRect = new Rectangle(0, 0, Width, h);
+
+            // Background with accent color
+            using (var path = DesktopStyle.Rounded(updateBannerRect, 0))
+            using (var brush = new SolidBrush(Color.FromArgb(230, p.Accent)))
+                g.FillPath(brush, path);
+
+            // Thin bottom border
+            using (var pen = new Pen(Color.FromArgb(180, p.AccentLight)))
+                g.DrawLine(pen, 0, h, Width, h);
+
+            // Icon and text
+            int iconSize = S(24);
+            int iconX = S(20);
+            int iconY = (h - iconSize) / 2;
+            var iconRect = new Rectangle(iconX, iconY, iconSize, iconSize);
+            using (var path = DesktopStyle.Rounded(iconRect, S(6)))
+            using (var brush = new SolidBrush(Color.FromArgb(180, 255, 255, 255)))
+                g.FillPath(brush, path);
+            // Draw download arrow
+            using (var pen = new Pen(Color.FromArgb(30, 30, 40), S(3)) { LineJoin = LineJoin.Round })
+            {
+                var pts = new[]
+                {
+                    new PointF(iconRect.X + iconSize * 0.5f, iconRect.Y + iconSize * 0.25f),
+                    new PointF(iconRect.X + iconSize * 0.5f, iconRect.Y + iconSize * 0.65f),
+                    new PointF(iconRect.X + iconSize * 0.25f, iconRect.Y + iconSize * 0.45f),
+                    new PointF(iconRect.X + iconSize * 0.5f, iconRect.Y + iconSize * 0.65f),
+                    new PointF(iconRect.X + iconSize * 0.75f, iconRect.Y + iconSize * 0.45f)
+                };
+                g.DrawLines(pen, pts);
+            }
+
+            // Text
+            var text = "NightShift " + updateResult.Manifest.Version + " is ready";
+            var notes = updateResult.Manifest.Notes;
+            if (!string.IsNullOrWhiteSpace(notes) && notes.Length > 100) notes = notes.Substring(0, 97) + "...";
+            int textX = iconX + iconSize + S(14);
+            int textY = iconY - S(2);
+            Draw(g, text, bodyBold, Color.FromArgb(30, 30, 40), new Rectangle(textX, textY, Width - textX - S(160), S(28)));
+            if (!string.IsNullOrWhiteSpace(notes))
+                Draw(g, "  ·  " + notes, body, Color.FromArgb(60, 60, 80), new Rectangle(textX, textY + S(24), Width - textX - S(160), S(20)));
+
+            // Buttons
+            int btnW = S(90), btnH = S(30), btnGap = S(8);
+            int btnY = (h - btnH) / 2;
+            int btnX = Width - S(20) - btnW;
+            updateLaterBtn = new Rectangle(btnX, btnY, btnW, btnH);
+            btnX -= btnW + btnGap;
+            updateNowBtn = new Rectangle(btnX, btnY, btnW, btnH);
+
+            // "Update now" button (primary)
+            using (var path = DesktopStyle.Rounded(updateNowBtn, S(8)))
+            using (var brush = new SolidBrush(Color.FromArgb(255, 30, 30, 40)))
+                g.FillPath(brush, path);
+            Draw(g, "Update now", bodyBold, Color.White, updateNowBtn, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+
+            // "Later" button (outline)
+            using (var path = DesktopStyle.Rounded(updateLaterBtn, S(8)))
+            using (var pen = new Pen(Color.FromArgb(180, 255, 255, 255), S(2)))
+                g.DrawPath(pen, path);
+            Draw(g, "Later", bodyBold, Color.White, updateLaterBtn, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+
+            return h;
         }
 
         void Draw(Graphics g, string text, Font font, Color color, Rectangle r, TextFormatFlags extra = 0) =>

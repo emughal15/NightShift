@@ -128,6 +128,7 @@ namespace NightShift
         public string OllamaModel { get; set; } = DefaultOllamaModel;
         public bool OllamaNoticeShown { get; set; }
         public bool SetupDone { get; set; }
+        public bool CheckForUpdates { get; set; } = true;   // check for app updates
 
         public static string BundledFfmpeg => Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffmpeg.exe");
         public string FfmpegFor() => !string.IsNullOrWhiteSpace(FfmpegPath) ? ProgramPath(FfmpegPath)
@@ -149,6 +150,12 @@ namespace NightShift
             if (File.Exists(local)) return local;                                        // use an existing one next to the exe
             if (File.Exists(roaming)) return roaming;                                    // or an existing one in AppData
             return CanWrite(exeDir) ? local : roaming;                                   // new file: next to the exe unless that folder is read-only
+        }
+
+        /// Returns the folder where nightshift.json lives (or will live).
+        public static string FindPathFolder()
+        {
+            return Path.GetDirectoryName(FindPath());
         }
 
         static bool CanWrite(string dir)                                                 // can we create files in this folder?
