@@ -54,6 +54,10 @@ function New-AppFolder($folder) {
         'clips\myclip.mp4'                 = 'clip data'
         'to-upload\upload.mp4'             = 'upload data'
         'to-reels\reel.mp4'                = 'reel data'
+        'to-shorts\short.mp4'              = 'short data'
+        'to-tiktok\tiktok.mp4'             = 'tiktok data'
+        'youtube.json'                     = '{ "refresh_token": "y" }'
+        'tiktok.json'                      = '{ "refresh_token": "t" }'
         'logs\nightshift-events.log'       = 'log data'
         'tools\clipper\clipper.py'         = 'clipper 1.0.0'
         'tools\clipper\.venv\pyvenv.cfg'   = 'venv data'
@@ -117,7 +121,8 @@ try {
     Check 'NightShift.Updater.exe replaced too' ((Get-FileHash "$app\NightShift.Updater.exe").Hash -eq (Get-FileHash $updaterExe).Hash)
     Check 'tools\clipper\clipper.py updated' ((Text "$app\tools\clipper\clipper.py") -eq 'clipper 1.0.1')
     Check 'python\ replaced (stale file gone, new file there)' (-not (Test-Path "$app\python\stale-1.0.0-only.txt") -and (Test-Path "$app\python\python-1.0.1.txt"))
-    foreach ($k in 'nightshift.json', 'metapost.json', 'clips\myclip.mp4', 'to-upload\upload.mp4', 'to-reels\reel.mp4',
+    foreach ($k in 'nightshift.json', 'metapost.json', 'youtube.json', 'tiktok.json', 'clips\myclip.mp4', 'to-upload\upload.mp4',
+                   'to-reels\reel.mp4', 'to-shorts\short.mp4', 'to-tiktok\tiktok.mp4',
                    'logs\nightshift-events.log', 'tools\clipper\.venv\pyvenv.cfg', 'models\whisper\small\model.bin') {
         Check "kept $k" (Test-Path "$app\$k")
     }
@@ -127,6 +132,7 @@ try {
     Check 'previous\ has no .venv, models, user data or previous\' (
         -not (Test-Path "$app\previous\tools\clipper\.venv") -and -not (Test-Path "$app\previous\models") -and
         -not (Test-Path "$app\previous\clips") -and -not (Test-Path "$app\previous\nightshift.json") -and
+        -not (Test-Path "$app\previous\tiktok.json") -and -not (Test-Path "$app\previous\to-shorts") -and
         -not (Test-Path "$app\previous\previous"))
     Check 'updated NightShift was started' ($null -ne (Get-Process NightShift -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$app\*" }))
     Stop-NightShiftIn $app

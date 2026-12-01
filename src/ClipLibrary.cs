@@ -119,7 +119,9 @@ namespace NightShift
             {
                 var detail = number <= details.Length ? details[number - 1] : null;
                 if (detail?.Deleted == true) continue;
-                if (job?.Layout == "both" || detail?.Variants?.Contains("split") == true)
+                // One file only: a re-cut clip, or a "both" run where no facecam was found
+                bool single = detail?.Variants is { Length: 1 } only && only[0] != "split";
+                if ((job?.Layout == "both" && !single) || detail?.Variants?.Contains("split") == true)
                     clips.Add(MakeClip(number, detail, PairedVariants(number, paths, detail?.Title)));
                 else
                     foreach (string path in paths)
@@ -194,10 +196,32 @@ namespace NightShift
             return clip.Title;
         }
 
+        /// The raw footage kept for re-cutting a live clip (moments\NN.mp4 and the times and words it was cut with).
+        static string[] MomentFiles(string folder, int number)
+        {
+            string stem = Path.Combine(folder, "moments", number.ToString("D2", CultureInfo.InvariantCulture));
+            return new[] { stem + ".mp4", stem + ".json" };
+        }
+
+        /// The layout a clip was last rendered with: its own (after a re-cut), else the run's. "both" shows as split.
+        public static string LayoutOf(string folder, int number)
+        {
+            var details = ReadJson<ClipDetails[]>(Path.Combine(folder, "clips.json"));
+            var own = details != null && number >= 1 && number <= details.Length ? details[number - 1]?.Variants : null;
+            string layout = own is { Length: > 0 } ? own[0] : ReadJson<Manifest>(Path.Combine(folder, "clipper-job.json"))?.Layout;
+            return layout == "both" ? "split" : string.IsNullOrEmpty(layout) ? "fit" : layout;
+        }
+
+        /// A clip can be trimmed or re-laid-out when its original footage is still there.
+        public static bool CanRecut(string folder, int number) =>
+            MomentFiles(folder, number).All(File.Exists) || File.Exists(Path.Combine(folder, "source.mp4"));
+
         public static void RecycleClipFiles(string folder, LibraryClip clip, Action<string> recycle)
         {
             string description = DescriptionPath(clip);
             if (File.Exists(description)) recycle(description);
+            foreach (string moment in MomentFiles(folder, clip.Number))
+                if (File.Exists(moment)) recycle(moment);
             foreach (var variant in clip.Variants)
                 if (File.Exists(variant.FilePath)) recycle(variant.FilePath);
             var layouts = clip.Variants[0].Layout == "" ? clip.Variants :

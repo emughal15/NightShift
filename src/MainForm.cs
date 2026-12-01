@@ -37,7 +37,7 @@ namespace NightShift
         Config cfg;                                                   // settings and jobs
         Runner runner;                                                // the queue engine
 #if PRO
-        ReelsPoster reels;                                             // NightShift Pro: Reels auto-post
+        ReelsPoster[] posters = Array.Empty<ReelsPoster>();            // NightShift Pro: auto-post to Reels, Shorts, TikTok drafts
 #endif
         float k = 1;                                                  // screen scale (1 = 100%, 1.5 = 150%)
         readonly ThemedListView list = new ThemedListView();          // the job list
@@ -203,7 +203,12 @@ namespace NightShift
             settingsPage.CancelRequested += (s, e) => ShowQueue();
             settingsPage.SetupAgainRequested += (s, e) => ShowSetupWizard();
             clipsPage = new ClipsPage(S, () => AddFromTemplate(typeof(ClipperTemplate)), AddLiveWatch,
-                RefreshClips, OpenClipsFolder, () => ClipperTemplate.PythonFor(cfg))
+                RefreshClips, OpenClipsFolder, () => ClipperTemplate.PythonFor(cfg), () =>
+                {
+                    var args = new System.Collections.Generic.List<string>();
+                    ClipperTemplate.AddCaptionArguments(cfg, args, quote: false);
+                    return args;
+                })
                 { Dock = DockStyle.Fill, Visible = false };
 
             tonightPage = new TonightPage(S) { Dock = DockStyle.Fill };
@@ -663,14 +668,19 @@ namespace NightShift
             };
             runner.MorningReportReady += (shortText, html) => ShowMorningReportInWindow(shortText, html);  // morning report
 #if PRO
-            reels = new ReelsPoster(cfg);                              // auto-post, beside the queue
-            reels.Logged += AddEvent;
-            reels.Failed += reason =>
+            posters = new[] { PostTarget.Reels, PostTarget.Shorts, PostTarget.TikTok }
+                .Select(target => new ReelsPoster(cfg, target: target)).ToArray();  // auto-post, beside the queue
+            foreach (var poster in posters)
             {
-                if (!Notifier.Wanted(cfg, AlertKind.JobFailed)) return;
-                popupReport = null;
-                SendAlert(cfg, "Auto-post failed", reason);
-            };
+                string title = poster.Target.Prefix + " failed";
+                poster.Logged += AddEvent;
+                poster.Failed += reason =>
+                {
+                    if (!Notifier.Wanted(cfg, AlertKind.JobFailed)) return;
+                    popupReport = null;
+                    SendAlert(cfg, title, reason);
+                };
+            }
 #endif
             eventsPath = Path.Combine(cfg.LogsFolder, "nightshift-events.log");
             AddEvent("Settings file: " + cfg.FilePath);
@@ -695,7 +705,7 @@ namespace NightShift
         void OnTimer()                                                 // once a second
         {
 #if PRO
-            reels.Tick(DateTime.Now);
+            foreach (var poster in posters) poster.Tick(DateTime.Now);
 #endif
             if (autoStartAt.HasValue && DateTime.Now >= autoStartAt.Value)  // the minute after a Windows start is up
             {
@@ -1453,7 +1463,7 @@ namespace NightShift
             alertIcon.Visible = false;                                // no icon left behind
             alertIcon.Dispose();
 #if PRO
-            reels?.Stop();                                            // stop an upload in progress
+            foreach (var poster in posters) poster.Stop();            // stop an upload in progress
 #endif
             if (runner != null) runner.Shutdown();                    // stop the job and let the PC sleep again
             if (cfg != null) Save();

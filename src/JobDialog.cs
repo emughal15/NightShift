@@ -324,7 +324,7 @@ namespace NightShift
                         string[] choices = field switch
                         {
                             ClipperTemplate.UseAi when clipTemplate => new[] { "yes", "no" },
-                            ClipperTemplate.Layout when clipTemplate => new[] { "fit", "split", "crop", "both" },
+                            ClipperTemplate.Layout when clipTemplate => new[] { "fit", "split", "crop", "both", "horizontal" },
 #if PRO
                             LiveWatchTemplate.Sensitivity when liveWatch != null => new[] { "normal", "low", "high" },
 #endif
@@ -341,8 +341,8 @@ namespace NightShift
                         {
                             BorderStyle = BorderStyle.FixedSingle, Text = value,
                             PlaceholderText = liveWatch != null && field == "Channel" ? "e.g. fanum, https://youtube.com/@ohnepixel/live" :
-                                liveWatch != null && field == ClipperTemplate.FacecamBox ? "Optional, e.g. 17,70,14,30 or one per channel: 12,66,22,34; 0,42,20,23" :
-                                clipTemplate && field == ClipperTemplate.FacecamBox ? "Optional, e.g. 17,70,14,30" : ""
+                                liveWatch != null && field == ClipperTemplate.FacecamBox ? "Blank finds it automatically, or e.g. 17,70,14,30, or per channel: 12,66,22,34; auto" :
+                                clipTemplate && field == ClipperTemplate.FacecamBox ? "Blank finds it automatically, or e.g. 17,70,14,30" : ""
                         };
                         box.Dock = DockStyle.Fill;
                         box.AccessibleName = field;

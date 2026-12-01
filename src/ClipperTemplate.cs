@@ -62,6 +62,7 @@ namespace NightShift
             };
             AddFfmpegArgument(cfg, args);
             AddLayoutArguments(args, Value(Layout), Value(FacecamBox));
+            AddCaptionArguments(cfg, args);
             if (useAi) args.AddRange(new[] { "--ollama-model", Quote(cfg.OllamaModel) });
             else args.Add("--no-ai");
 
@@ -82,6 +83,21 @@ namespace NightShift
                 }
             };
         }
+
+        /// Caption look from Settings. The defaults add nothing, so jobs read the same as before.
+        /// quote: true for a job's command line, false for ProcessStartInfo.ArgumentList.
+        internal static void AddCaptionArguments(Config cfg, List<string> args, bool quote = true)
+        {
+            string style = Array.IndexOf(Config.CaptionStyles, cfg.CaptionStyle) >= 0 ? cfg.CaptionStyle : "bold";
+            string position = Array.IndexOf(Config.CaptionPositions, cfg.CaptionPosition) >= 0 ? cfg.CaptionPosition : "auto";
+            if (style != "bold") args.AddRange(new[] { "--caption-style", style });
+            if (position != "auto") args.AddRange(new[] { "--caption-position", position });
+            string keywords = Regex.Replace(cfg.CaptionKeywords ?? "", @"[^\p{L}\p{N}'\- ,]", "").Trim(' ', ',');
+            if (keywords.Length > 0) args.AddRange(new[] { "--caption-keywords", quote ? Quote(keywords) : keywords });
+        }
+
+        /// One facecam box ("x,y,w,h" or "auto"), checked and tidied. Throws ArgumentException with a message to show.
+        internal static string CheckFacecam(string box) => NormalizeBox((box ?? "").Trim().Length == 0 ? "auto" : box.Trim());
 
         internal static void AddFfmpegArgument(Config cfg, List<string> args)
         {
@@ -126,10 +142,15 @@ namespace NightShift
         internal static void AddLayoutArguments(List<string> args, string layout, string facecam, int channels = 1)
         {
             layout = layout.ToLowerInvariant();
-            if (layout != "fit" && layout != "split" && layout != "crop" && layout != "both")
-                throw new ArgumentException("Layout must be fit, split, crop, or both.");
+            if (layout != "fit" && layout != "split" && layout != "crop" && layout != "both" && layout != "horizontal")
+                throw new ArgumentException("Layout must be fit, split, crop, both, or horizontal.");
             args.AddRange(new[] { "--layout", layout });
-            if (facecam.Length == 0) return;
+            if (facecam.Length == 0)
+            {
+                // Blank: split and both find the facecam from the video (the script falls back to fit if there isn't one)
+                if (layout == "split" || layout == "both") args.AddRange(new[] { "--facecam", Quote("auto") });
+                return;
+            }
 
             string[] boxes = facecam.Split(';');
             if (boxes.Length > 1 && boxes.Length != channels)
@@ -142,6 +163,7 @@ namespace NightShift
 
         static string NormalizeBox(string facecam)
         {
+            if (string.Equals(facecam, "auto", StringComparison.OrdinalIgnoreCase)) return "auto";
             string[] fields = facecam.Split(',');
             var box = new double[4];
             const string problem = "Enter four facecam percentages from 0 to 100, such as 17,70,14,30. The box must have a positive size and fit inside the frame.";

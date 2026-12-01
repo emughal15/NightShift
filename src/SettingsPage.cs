@@ -16,6 +16,11 @@ namespace NightShift
         readonly DesktopSwitch awake = new DesktopSwitch { AccessibleName = "Keep the PC awake" };
         readonly DesktopSwitch retry = new DesktopSwitch { AccessibleName = "Retry failed jobs" };
         readonly DesktopSwitch autoPost = new DesktopSwitch { AccessibleName = "Auto-post to Reels" };
+        readonly DesktopSwitch keepFootage = new DesktopSwitch { AccessibleName = "Keep live footage for edits" };
+        readonly DesktopSwitch postShorts = new DesktopSwitch { AccessibleName = "Post to YouTube Shorts" };
+        readonly DesktopSwitch postTikTok = new DesktopSwitch { AccessibleName = "Send to TikTok drafts" };
+        readonly DesktopButton connectYouTube = new DesktopButton { Text = "Connect", AccessibleName = "Connect YouTube" };
+        readonly DesktopButton connectTikTok = new DesktopButton { Text = "Connect", AccessibleName = "Connect TikTok" };
         readonly TextBox powerShell = new TextBox { AccessibleName = "PowerShell program" };
         readonly TextBox games = new TextBox { AccessibleName = "Game process names", Multiline = true, ScrollBars = ScrollBars.Vertical };
         readonly TextBox closeBefore = new TextBox { AccessibleName = "Programs to close before jobs", Multiline = true, ScrollBars = ScrollBars.Vertical };
@@ -62,6 +67,9 @@ namespace NightShift
         readonly TextBox ffmpegPath = new TextBox { AccessibleName = "FFmpeg path" };
         readonly TextBox pythonPath = new TextBox { AccessibleName = "Python path" };
         readonly TextBox ollamaModel = new TextBox { AccessibleName = "Ollama model" };
+        readonly ComboBox captionStyle = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Caption style" };
+        readonly ComboBox captionPosition = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Caption position" };
+        readonly TextBox captionKeywords = new TextBox { AccessibleName = "Caption highlight words" };
         string configFolder = AppContext.BaseDirectory;
         readonly ComboBox theme = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Theme" };
         Config cfg;
@@ -165,20 +173,31 @@ namespace NightShift
             Section("Clipper");
 #if PRO
             AddSetting("\uE898", "Auto-post to Reels", "Publish only the clips you copy into the to-reels folder to Instagram and your Facebook Page, best score first. Staged clips wait for you. Waits for games. Set up metapost.json first.", autoPost);
+            AddSetting("\uE898", "Post to YouTube Shorts", "Upload only the clips you copy into the to-shorts folder to your YouTube channel, best score first. The first line of the clip's .txt is the title. Waits for games. Put your Google app's client ID and secret in youtube.json, then Connect and sign in in your browser.", postShorts,
+                field: ConnectRow(connectYouTube, PostTarget.Shorts, "YouTube"));
+            AddSetting("\uE898", "Send to TikTok drafts", "Send only the clips you copy into the to-tiktok folder to your TikTok inbox as drafts, best score first. Open TikTok to add the caption and post. TikTok holds up to 5 waiting drafts a day. Put your TikTok app's client key and secret in tiktok.json, then Connect.", postTikTok,
+                field: ConnectRow(connectTikTok, PostTarget.TikTok, "TikTok"));
+            AddSetting("\uE7F8", "Keep live footage for edits", "Keep each live clip's raw footage so you can trim it or change its layout on the Clips page. Uses roughly 50\u2013150 MB per clip. Deleting a clip deletes its footage too.", keepFootage);
 #endif
             AddSetting("\uE756", "Python path", "Leave empty to use bundled Python when available, or enter the path to a Python with the Clipper packages installed.",
                 field: Input(pythonPath, 34));
             AddSetting("\uE756", "Ollama model", "Local model used when a Clipper job has Use AI enabled.",
                 field: Input(ollamaModel, 34));
+            captionStyle.Items.AddRange(Config.CaptionStyles);
+            AddSetting("\uE8D2", "Caption style", "bold: white, word by word (the original). yellow: the word being said turns yellow. boxed: on a dark box. clean: smaller and plain. off: no captions. Applies to new clips.", captionStyle);
+            captionPosition.Items.AddRange(Config.CaptionPositions);
+            AddSetting("\uE8D2", "Caption position", "auto puts captions where each layout has room. Top, middle or bottom puts them there in every layout.", captionPosition);
+            AddSetting("\uE8D2", "Highlight words", "Comma-separated words coloured when they're said, such as the streamer's catchphrases. Words in CAPS and big reactions like insane or clutch get coloured too, except in the plain bold style with this box empty.",
+                field: Input(captionKeywords, 34));
 
-            Section(Edition.Name);                                                              // open core: Live watch and Reels auto-post
+            Section(Edition.Name);                                                              // open core: Live watch and auto-post
             var proButton = new DesktopButton { Text = Edition.IsPro ? "License" : "Get Pro", AccessibleName = Edition.IsPro ? "NightShift Pro license" : "Get NightShift Pro" };
 #if PRO
             proButton.Click += (s, e) => ProLicense.ShowLicense(FindForm());
-            AddSetting("", "NightShift Pro", "Live watch and Reels auto-post. " + Edition.TrialDays + "-day free trial, then " + Edition.ProPrice + ". See your trial or enter your Gumroad license key.", proButton);
+            AddSetting("", "NightShift Pro", "Live watch and auto-post. " + Edition.TrialDays + "-day free trial, then " + Edition.ProPrice + ". See your trial or enter your Gumroad license key.", proButton);
 #else
-            proButton.Click += (s, e) => Edition.ShowProOffer(FindForm(), "Live watch and Reels auto-post", Edition.LiveWatchPitch + " " + Edition.ReelsPitch);
-            AddSetting("", "NightShift Pro", "Adds Live watch and Reels auto-post for " + Edition.ProPrice + ", with a " + Edition.TrialDays + "-day free trial. The rest of NightShift stays free and open source.", proButton);
+            proButton.Click += (s, e) => Edition.ShowProOffer(FindForm(), "Live watch and auto-post", Edition.LiveWatchPitch + " " + Edition.ReelsPitch);
+            AddSetting("", "NightShift Pro", "Adds Live watch and auto-post for " + Edition.ProPrice + ", with a " + Edition.TrialDays + "-day free trial. The rest of NightShift stays free and open source.", proButton);
 #endif
 
             var setupAgainBtn = new DesktopButton { Text = "Run setup again", AccessibleName = "Run the first-time setup wizard again" };
@@ -311,6 +330,11 @@ namespace NightShift
             retry.Checked = cfg.RetryOnce;
 #if PRO
             autoPost.Checked = cfg.AutoPostReels;
+            keepFootage.Checked = cfg.KeepLiveFootage;
+            postShorts.Checked = cfg.AutoPostShorts;
+            postTikTok.Checked = cfg.AutoPostTikTok;
+            connectYouTube.Text = PostConnect.IsConnected(cfg, PostTarget.Shorts) ? "Reconnect" : "Connect";
+            connectTikTok.Text = PostConnect.IsConnected(cfg, PostTarget.TikTok) ? "Reconnect" : "Connect";
 #endif
             delay.Value = Math.Clamp(cfg.ResumeDelaySeconds, 0, 3600);
             powerShell.Text = cfg.PowerShell;
@@ -349,6 +373,9 @@ namespace NightShift
             ffmpegPath.Text = cfg.FfmpegPath;                                     // FFmpeg
             pythonPath.Text = cfg.PythonPath;
             ollamaModel.Text = cfg.OllamaModel;
+            captionStyle.SelectedIndex = Math.Max(0, Array.IndexOf(Config.CaptionStyles, cfg.CaptionStyle));
+            captionPosition.SelectedIndex = Math.Max(0, Array.IndexOf(Config.CaptionPositions, cfg.CaptionPosition));
+            captionKeywords.Text = cfg.CaptionKeywords;
             theme.SelectedIndex = (int)cfg.Theme;                                 // theme
         }
 
@@ -375,6 +402,9 @@ namespace NightShift
             cfg.RetryOnce = retry.Checked;
 #if PRO
             cfg.AutoPostReels = autoPost.Checked;
+            cfg.KeepLiveFootage = keepFootage.Checked;
+            cfg.AutoPostShorts = postShorts.Checked;
+            cfg.AutoPostTikTok = postTikTok.Checked;
 #endif
             cfg.ResumeDelaySeconds = (int)delay.Value;
             cfg.PowerShell = string.IsNullOrWhiteSpace(powerShell.Text) ? "powershell.exe" : powerShell.Text.Trim();
@@ -404,8 +434,45 @@ namespace NightShift
             cfg.FfmpegPath = ffmpegPath.Text.Trim();                              // FFmpeg
             cfg.PythonPath = string.IsNullOrWhiteSpace(pythonPath.Text) ? Config.DefaultPython : pythonPath.Text.Trim();
             cfg.OllamaModel = string.IsNullOrWhiteSpace(ollamaModel.Text) ? Config.DefaultOllamaModel : ollamaModel.Text.Trim();
+            cfg.CaptionStyle = Config.CaptionStyles[Math.Max(0, captionStyle.SelectedIndex)];
+            cfg.CaptionPosition = Config.CaptionPositions[Math.Max(0, captionPosition.SelectedIndex)];
+            cfg.CaptionKeywords = captionKeywords.Text.Trim();
             cfg.Theme = (ThemeMode)theme.SelectedIndex;                           // theme
         }
+
+#if PRO
+        /// The Connect button under a posting switch: sign-in happens in your browser, on Google's or TikTok's own page.
+        Control ConnectRow(DesktopButton button, PostTarget target, string name)
+        {
+            button.Size = new Size(S(110), S(32));
+            button.Margin = Padding.Empty;
+            button.Click += async (s, e) =>
+            {
+                if (cfg == null) return;
+                button.Enabled = false;
+                button.Text = "Waiting…";
+                (bool Ok, string Message) result;
+                try { result = await PostConnect.ConnectAsync(cfg, target); }
+                catch (Exception ex) { result = (false, ex.Message); }
+                if (IsDisposed) return;
+                button.Enabled = true;
+                button.Text = PostConnect.IsConnected(cfg, target) ? "Reconnect" : "Connect";
+                string setup = PostConnect.SetupPath(cfg, target);
+                if (result.Ok || !File.Exists(setup) || PostConnect.IsConnected(cfg, target))
+                    MessageBox.Show(FindForm(), result.Message, "Connect " + name);
+                else if (MessageBox.Show(FindForm(), result.Message + "\n\nOpen " + target.SetupFile + " in Notepad?", "Connect " + name,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+                {
+                    var notepad = new System.Diagnostics.ProcessStartInfo("notepad.exe") { UseShellExecute = false };
+                    notepad.ArgumentList.Add(setup);
+                    try { System.Diagnostics.Process.Start(notepad)?.Dispose(); } catch (Exception ex) { MessageBox.Show(FindForm(), ex.Message, "NightShift"); }
+                }
+            };
+            var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false };
+            row.Controls.Add(button);
+            return row;
+        }
+#endif
 
         async void CheckForUpdatesClicked()
         {
@@ -467,8 +534,11 @@ namespace NightShift
             BackColor = p.Surface;
             viewport.BackColor = p.Surface;
             foreach (var (frame, interior, field) in inputs) ThemeInput(frame, interior, field);
-            theme.BackColor = p.ComboBoxBack;
-            theme.ForeColor = p.ComboBoxFore;
+            foreach (var combo in new[] { theme, captionStyle, captionPosition })
+            {
+                combo.BackColor = p.ComboBoxBack;
+                combo.ForeColor = p.ComboBoxFore;
+            }
             foreach (var label in descriptions) label.ForeColor = p.Muted;
             foreach (Control c in rows.Controls)
             {

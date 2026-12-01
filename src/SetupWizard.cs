@@ -42,7 +42,7 @@ namespace NightShift
         /// Where NightShift is installed (tests point this at a temporary folder).
         public static string AppFolder = AppContext.BaseDirectory;
 
-        public const string PythonModules = "faster_whisper, yt_dlp, numpy, requests, streamlink";
+        public const string PythonModules = "faster_whisper, yt_dlp, numpy, requests, streamlink, cv2";   // cv2: facecam auto-detect
         public const string NodeVersion = "22.22.3";                    // the same pinned build package.ps1 bundles
         public const string NodeSha256 = "6c8d54f635feff4df76c2ca80f45332eb2ff57d25226edce36592e51a177ee33";
         const string FfmpegRelease = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/tags/latest";

@@ -63,6 +63,8 @@ namespace NightShift
     public class Config
     {
         public bool AutoPostReels { get; set; }
+        public bool AutoPostShorts { get; set; }                     // Pro: post clips in to-shorts to YouTube
+        public bool AutoPostTikTok { get; set; }                     // Pro: send clips in to-tiktok to TikTok as drafts
         static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
             PropertyNameCaseInsensitive = true,
@@ -129,6 +131,14 @@ namespace NightShift
         public bool OllamaNoticeShown { get; set; }
         public bool SetupDone { get; set; }
         public bool CheckForUpdates { get; set; } = true;   // check for app updates
+
+        // Clip captions (Clipper and Live watch)
+        public static readonly string[] CaptionStyles = { "bold", "yellow", "boxed", "clean", "off" };
+        public static readonly string[] CaptionPositions = { "auto", "top", "middle", "bottom" };
+        public string CaptionStyle { get; set; } = "bold";          // the look of burned-in captions
+        public string CaptionPosition { get; set; } = "auto";       // auto = each layout's own spot
+        public string CaptionKeywords { get; set; } = "";           // comma-separated words coloured when said
+        public bool KeepLiveFootage { get; set; } = true;           // keep each live clip's raw moment so it can be re-cut
 
         public static string BundledFfmpeg => Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffmpeg.exe");
         public string FfmpegFor() => !string.IsNullOrWhiteSpace(FfmpegPath) ? ProgramPath(FfmpegPath)

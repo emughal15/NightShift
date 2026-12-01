@@ -1,5 +1,6 @@
 yt-dlp[default]
 faster-whisper
 numpy
+opencv-python-headless
 requests
 streamlink>=8

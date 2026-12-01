@@ -158,11 +158,17 @@ try {
     Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $licenses 'NightShift.txt')
 
     Copy-Item -LiteralPath (Join-Path $repo 'tools\clipper\clipper.py') -Destination $scripts
+    Copy-Item -LiteralPath (Join-Path $repo 'tools\clipper\face_detection_yunet_2023mar.onnx') -Destination $scripts  # facecam auto-detect
     $proScripts = Join-Path $repo 'pro\tools\clipper'                  # NightShift Pro, when its checkout is in .\pro
     if (Test-Path -LiteralPath (Join-Path $repo 'pro\src')) {
-        foreach ($file in @('livewatch.py', 'metapost.py')) {
+        foreach ($file in @('livewatch.py', 'metapost.py', 'autopost.py')) {
             Copy-Item -LiteralPath (Join-Path $proScripts $file) -Destination $scripts
         }
+        # The Pro setup guides the README points to: Reels, then YouTube Shorts and TikTok drafts
+        $reelsGuide = New-Item -ItemType Directory -Force -Path (Join-Path $stage 'tools\meta_reels')
+        Copy-Item -LiteralPath (Join-Path $repo 'pro\tools\meta_reels\SETUP.md') -Destination $reelsGuide
+        $proDocs = New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs')
+        Copy-Item -LiteralPath (Join-Path $repo 'pro\docs\autopost-setup.md') -Destination $proDocs
     }
     Copy-Item -LiteralPath (Join-Path $inputs 'default-config.json') -Destination (Join-Path $stage 'nightshift.json')
     foreach ($file in @('README.txt', 'EULA.txt')) {

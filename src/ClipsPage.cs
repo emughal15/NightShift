@@ -27,6 +27,7 @@ namespace NightShift
         readonly Font titleFont = new Font("Segoe UI Semibold", 10f);
         readonly Action refreshRuns;
         readonly Func<string> clipperPython;
+        readonly Func<IEnumerable<string>> captionArgs;          // the caption look from Settings, for re-cuts
         readonly List<string> picked = new();
         readonly Dictionary<string, string> selectedVariants = new(StringComparer.OrdinalIgnoreCase);
         readonly List<CheckBox> picks = new();
@@ -42,11 +43,12 @@ namespace NightShift
         string clipsFolder, runningFolder, ffmpegPath;
 
         public ClipsPage(Func<int, int> scale, Action newJob, Action liveWatch, Action refreshRuns, Action openFolder,
-            Func<string> clipperPython)
+            Func<string> clipperPython, Func<IEnumerable<string>> captionArgs = null)
         {
             S = scale;
             this.refreshRuns = refreshRuns;
             this.clipperPython = clipperPython;
+            this.captionArgs = captionArgs ?? (() => Array.Empty<string>());
             Padding = new Padding(S(30), 0, S(30), S(12));
             toolbar.Padding = new Padding(0, 0, 0, S(10));
             AddButton(toolbar, "New clip job", 121, newJob, ButtonStyle.Primary);
@@ -392,6 +394,55 @@ namespace NightShift
             }
         }
 
+        async void RecutRequested(ClipRun run, LibraryClip clip, ClipVariant shown)
+        {
+            if (deleting || combining != null || !CanDelete(run)) return;
+            string layout = shown.Layout is "split" or "fit" ? shown.Layout : ClipLibrary.LayoutOf(run.Folder, clip.Number);
+            var choice = ClipDialogs.Recut(this, S, clip.Title, layout);
+            if (choice == null || !CanDelete(run)) return;
+            using var request = new CancellationTokenSource();
+            combining = request;                                        // one long action at a time; Cancel stops it
+            combineStatus.Text = "Re-cutting " + clip.Title + "...";
+            UpdateActions();
+            try
+            {
+                refresh?.Cancel();
+                try { await thumbnailWork; } catch (OperationCanceledException) { }
+                var args = new List<string>
+                {
+                    "--ffmpeg", ffmpegPath, "--reedit", run.Folder, "--number", clip.Number.ToString(CultureInfo.InvariantCulture),
+                    "--shift-start", choice.ShiftStart.ToString(CultureInfo.InvariantCulture),
+                    "--shift-end", choice.ShiftEnd.ToString(CultureInfo.InvariantCulture), "--layout", choice.Layout
+                };
+                if (choice.Facecam.Length > 0) args.AddRange(new[] { "--facecam", choice.Facecam });
+                args.AddRange(captionArgs());
+                await RunClipper(args, request.Token);
+                selectedVariants.Remove(clip.FilePath);
+                if (!IsDisposed) combineStatus.Text = "Re-cut ready";
+            }
+            catch (OperationCanceledException)
+            {
+                if (!IsDisposed) combineStatus.Text = "Re-cut canceled";
+            }
+            catch (Exception ex) when (IsActionError(ex))
+            {
+                if (!IsDisposed)
+                {
+                    combineStatus.Text = "";
+                    ClipDialogs.Error(this, S, ex.Message);
+                }
+            }
+            finally
+            {
+                combining = null;
+                if (!IsDisposed)
+                {
+                    UpdateActions();
+                    refreshRuns();
+                }
+            }
+        }
+
         async Task RunClipper(IEnumerable<string> args, CancellationToken token, Action<string> progress = null)
         {
             var start = new ProcessStartInfo(clipperPython())
@@ -527,6 +578,20 @@ namespace NightShift
             AddButton(actions, "Copy", 40, () => Clipboard.SetText(ClipLibrary.ShareText(clip)));   // description, credit and hashtags
             AddDeleteButton(actions, "Delete", 46, run, () => DeleteRequested(run, clip, clip.FilePath));
             card.Controls.Add(actions);
+
+            var edits = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, S(2), 0, 0) };
+            var recut = AddButton(edits, "Trim / re-layout", 112, () => RecutRequested(run, clip, selected));
+            string why = !CanDelete(run) ? "Stop the job first"
+                : !ClipLibrary.CanRecut(run.Folder, clip.Number) ? "This clip's original footage wasn't kept" : null;
+            if (why != null)
+            {
+                recut.Enabled = false;
+                var tip = new ToolTip();
+                tip.SetToolTip(edits, why);                             // the disabled button cannot receive hover
+                edits.Disposed += (s, e) => tip.Dispose();
+            }
+            else deleteButtons.Add(recut);                              // busy while deleting or combining, like Delete
+            card.Controls.Add(edits);
             return card;
         }
 
