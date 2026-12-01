@@ -37,9 +37,9 @@ namespace NightShift
 
         /// Trim and re-layout one clip. Returns null when canceled.
         /// layoutPreview: optional still from the run (facecam-preview.jpg) shown when the file is already there.
-        /// renderPreview: given a facecam box, writes a new still (write_layout_preview) and returns its path.
+        /// renderPreview: given a facecam box and the start/end shifts, writes a new still and returns its path.
         public static RecutChoice Recut(IWin32Window owner, Func<int, int> scale, string title, string layout,
-            string layoutPreview = null, Func<string, CancellationToken, Task<string>> renderPreview = null)
+            string layoutPreview = null, Func<string, double, double, CancellationToken, Task<string>> renderPreview = null)
         {
             using var dialog = Create("Re-cut clip");
             var content = Content(dialog, scale);
@@ -149,7 +149,7 @@ namespace NightShift
                 }
                 try
                 {
-                    string path = await renderPreview(box, token);
+                    string path = await renderPreview(box, (double)start.Value, (double)end.Value, token);
                     if (mine != generation || token.IsCancellationRequested || dialog.IsDisposed) return;
                     Bitmap next = LoadStill(path);
                     if (next == null) return;
@@ -163,7 +163,7 @@ namespace NightShift
                 catch (OperationCanceledException)
                 {
                 }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
+                catch (Exception ex)                             // async void: anything escaping here would crash NightShift
                 {
                     if (mine != generation || dialog.IsDisposed) return;
                     problem.Text = ex.Message;
@@ -177,6 +177,7 @@ namespace NightShift
                 debounce.Start();
             }
             facecam.TextChanged += (s, e) => Schedule();
+            start.ValueChanged += (s, e) => Schedule();               // the still is taken at the new start
             layouts.SelectedIndexChanged += (s, e) => { Facecam(); Schedule(); };
             Facecam();
 
