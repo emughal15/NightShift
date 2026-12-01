@@ -92,6 +92,11 @@ try {
         '-p:NightShiftPortable=true', '-p:NightShiftOwner=false', '-p:DebugType=None', '-p:DebugSymbols=false',
         '-p:SatelliteResourceLanguages=en', "-p:Version=$Version")
     dotnet @publishArgs
+    # The auto-updater: one self-contained exe beside NightShift.exe (the app copies it to temp before running it)
+    $updaterArgs = @('publish', (Join-Path $repo 'NightShift.Updater.csproj'), '-c', 'Release',
+        '--artifacts-path', (Join-Path $work 'dotnet-updater'), '--output', $stage,
+        '-p:DebugType=None', '-p:DebugSymbols=false', "-p:Version=$Version")
+    dotnet @updaterArgs
 
     $pythonDir = Join-Path $stage 'python'
     Expand-Archive -LiteralPath $pythonArchive -DestinationPath $pythonDir
