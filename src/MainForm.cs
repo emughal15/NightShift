@@ -45,6 +45,7 @@ namespace NightShift
         readonly DesktopButton addBtn = new DesktopButton { Style = ButtonStyle.Primary }, editBtn = new DesktopButton(), removeBtn = new DesktopButton();
         readonly DesktopButton upBtn = new DesktopButton(), downBtn = new DesktopButton(), resetBtn = new DesktopButton();
         readonly DesktopButton queueNav = new DesktopButton(), settingsNav = new DesktopButton(), clipsNav = new DesktopButton();
+        readonly DesktopButton upNextNav = new DesktopButton();
         readonly Panel queuePage = new Panel { Dock = DockStyle.Fill };
         readonly Label pageTitle = new Label();
         readonly Label emptyQueue = new Label();
@@ -59,6 +60,7 @@ namespace NightShift
         readonly SplitContainer split = new SplitContainer();         // list on top, logs below
         readonly CardPanel listCard = new CardPanel(), bottomCard = new CardPanel();  // the rounded cards they sit on
         TonightPage tonightPage;                                      // the dashboard
+        UpNextPage upNextPage;                                        // Pro: clips waiting to post
         readonly DesktopButton tonightNav = new DesktopButton();
         readonly ToolStripStatusLabel status = new ToolStripStatusLabel();  // the line at the bottom
         readonly ToolStripStatusLabel awakeLabel = new ToolStripStatusLabel();  // "PC kept awake"
@@ -210,6 +212,7 @@ namespace NightShift
                     return args;
                 })
                 { Dock = DockStyle.Fill, Visible = false };
+            upNextPage = new UpNextPage(S) { Dock = DockStyle.Fill, Visible = false };
 
             tonightPage = new TonightPage(S) { Dock = DockStyle.Fill };
             tonightPage.OpenQueue += ShowQueue;
@@ -226,6 +229,7 @@ namespace NightShift
             pages.Controls.Add(tonightPage);
             pages.Controls.Add(settingsPage);
             pages.Controls.Add(clipsPage);
+            pages.Controls.Add(upNextPage);
             pages.Controls.Add(queuePage);
             main.Controls.Add(pages, 0, 1);
             shell.Controls.Add(main, 2, 0);
@@ -253,10 +257,12 @@ namespace NightShift
             ConfigureNav(queueNav, "Queue", "\uE8FD", (s, e) => ShowQueue());
             ConfigureNav(settingsNav, "Settings", "\uE713", (s, e) => ShowSettings());
             ConfigureNav(clipsNav, "Clips", "\uE714", (s, e) => ShowClips());
+            ConfigureNav(upNextNav, "Up next", "\uE724", (s, e) => ShowUpNext());
             tonightNav.Selected = true;
             nav.Controls.Add(tonightNav);
             nav.Controls.Add(queueNav);
             nav.Controls.Add(clipsNav);
+            nav.Controls.Add(upNextNav);
 
             var bottomNav = new FlowLayoutPanel
             {
@@ -489,8 +495,8 @@ namespace NightShift
 
         void ShowPage(Control page, DesktopButton nav, string title)  // show one page, light up its sidebar button
         {
-            foreach (var other in new Control[] { tonightPage, queuePage, settingsPage, clipsPage }) other.Visible = other == page;
-            foreach (var button in new[] { tonightNav, queueNav, settingsNav, clipsNav }) button.Selected = button == nav;
+            foreach (var other in new Control[] { tonightPage, queuePage, settingsPage, clipsPage, upNextPage }) other.Visible = other == page;
+            foreach (var button in new[] { tonightNav, queueNav, settingsNav, clipsNav, upNextNav }) button.Selected = button == nav;
             pageTitle.Text = title;
         }
 
@@ -519,6 +525,14 @@ namespace NightShift
             ApplyConfiguredTheme();                                 // undo an unsaved theme preview from Settings
             ShowPage(clipsPage, clipsNav, "Clips");
             RefreshClips();
+        }
+
+        void ShowUpNext()
+        {
+            ApplyConfiguredTheme();
+            ShowPage(upNextPage, upNextNav, "Up next");
+            string ffmpeg = cfg != null && File.Exists(Config.BundledFfmpeg) ? Config.BundledFfmpeg : cfg?.FfmpegFor() ?? "";
+            upNextPage.Activate(this, cfg?.Folder ?? "", ffmpeg);
         }
 
         void ShowSetupWizard()

@@ -91,6 +91,7 @@ namespace NightShift
                 UpdateRollbackOnFailure();
                 UpdateFreeProSeparation();
                 UpdateSecondUpdateWithPrevious();
+                PostingQueue();
                 Console.WriteLine("Settings compatibility, the four engine checks and all new feature checks passed.");
                 return 0;
             }
@@ -1763,6 +1764,60 @@ namespace NightShift
         static void Check(bool condition, string message)
         {
             if (!condition) throw new InvalidOperationException(message);
+        }
+
+        static void PostingQueue()
+        {
+            var now = new DateTimeOffset(2026, 12, 1, 15, 0, 0, TimeSpan.FromHours(-5));
+            var full = new[] { now.AddHours(-1), now.AddHours(-2), now.AddHours(-3), now.AddHours(-4) };
+            Check(PostSchedule.When(now, 4, 3, full, 0) == "waits for tomorrow's cap",
+                "A full daily cap should wait until tomorrow. Got: " + PostSchedule.When(now, 4, 3, full, 0));
+            Check(PostSchedule.When(now, 4, 3, new[] { now.AddHours(-1) }, 0) == "5:00 PM",
+                "A clip inside the gap should show when the gap ends. Got: " + PostSchedule.When(now, 4, 3, new[] { now.AddHours(-1) }, 0));
+
+            string emptyFolder = Path.Combine(root, "up-next-empty");
+            Directory.CreateDirectory(emptyFolder);
+            var empty = PostSchedule.Load(emptyFolder, now);
+            Check(empty.Platforms.Count == 3 && empty.Recent.Count == 0, "An empty config folder should still list the three platforms.");
+            foreach (var platform in empty.Platforms)
+                Check(platform.Waiting.Count == 0 && platform.Held.Count == 0, platform.Name + " should have an empty queue.");
+
+            string heldFolder = Path.Combine(root, "up-next-held");
+            string shorts = Path.Combine(heldFolder, "to-shorts");
+            Directory.CreateDirectory(shorts);
+            File.WriteAllText(Path.Combine(shorts, "kai - 3.00 - Bad.mp4"), "x");
+            File.WriteAllText(Path.Combine(shorts, "kai - 3.00 - Bad.txt"), "The title line\r\nmore");
+            File.WriteAllText(Path.Combine(shorts, "posted.json"),
+                "[{\"file\":\"kai - 3.00 - Bad.mp4\",\"platform\":\"youtube\",\"state\":\"rejected\",\"error\":\"YouTube refused the upload: copyright\",\"time\":\"2026-12-01T18:00:00+00:00\"}]");
+            var held = PostSchedule.Load(heldFolder, now);
+            PostPlatform youtube = null;
+            foreach (var platform in held.Platforms)
+                if (platform.Name == "YouTube Shorts") youtube = platform;
+            Check(youtube != null && youtube.Waiting.Count == 0 && youtube.Held.Count == 1, "A refused clip should be held, not waiting.");
+            Check(youtube.Held[0].Title == "The title line" && youtube.Held[0].Reason.Contains("copyright") && youtube.Held[0].CanTryAgain,
+                "The held clip should keep the log reason and the caption's first line. Got: " + youtube.Held[0].Reason);
+
+            string reels = Path.Combine(heldFolder, "to-reels");
+            Directory.CreateDirectory(reels);
+            File.WriteAllText(Path.Combine(reels, "kai - 3.00 - Bad.mp4"), "x");
+            File.WriteAllText(Path.Combine(reels, "posted.json"),
+                "[" +
+                "{\"file\":\"kai - 3.00 - Bad.mp4\",\"platform\":\"instagram\",\"state\":\"review\",\"error\":\"Verify IG container 9 before reconciling posted.json.\",\"time\":\"2026-12-01T18:00:00+00:00\"}," +
+                "{\"file\":\"kai - 3.00 - Bad.mp4\",\"platform\":\"facebook\",\"state\":\"rejected\",\"error\":\"copyright\",\"time\":\"2026-12-01T18:00:00+00:00\"}" +
+                "]");
+            PostSchedule.TryAgain(reels, "kai - 3.00 - Bad.mp4");
+            PostSchedule.TryAgain(shorts, "kai - 3.00 - Bad.mp4");
+            string reviewLog = File.ReadAllText(Path.Combine(reels, "posted.json"));
+            string rejectedLog = File.ReadAllText(Path.Combine(shorts, "posted.json"));
+            Check(reviewLog.Contains("\"review\"") && !reviewLog.Contains("\"rejected\""),
+                "Try again should leave a review row and drop only the rejected one. Got: " + reviewLog);
+            Check(!rejectedLog.Contains("\"rejected\""), "Try again should remove a rejected row. Got: " + rejectedLog);
+            PostPlatform reelsPlatform = null;
+            foreach (var platform in PostSchedule.Load(heldFolder, now).Platforms)
+                if (platform.Name == "Reels") reelsPlatform = platform;
+            Check(reelsPlatform != null && reelsPlatform.Held.Count == 1 && !reelsPlatform.Held[0].CanTryAgain &&
+                reelsPlatform.Held[0].HandCheck == "Check Instagram/Facebook first, then fix posted.json by hand",
+                "A review row should stay held, with no Try again, until posted.json is fixed by hand.");
         }
 
         // ===== Auto-update tests =====
