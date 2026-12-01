@@ -34,7 +34,9 @@ namespace NightShift
         public sealed record RecutChoice(double ShiftStart, double ShiftEnd, string Layout, string Facecam);
 
         /// Trim and re-layout one clip. Returns null when canceled.
-        public static RecutChoice Recut(IWin32Window owner, Func<int, int> scale, string title, string layout)
+        /// layoutPreview: optional still from the run (facecam-preview.jpg) shown when the file is already there.
+        public static RecutChoice Recut(IWin32Window owner, Func<int, int> scale, string title, string layout,
+            string layoutPreview = null)
         {
             using var dialog = Create("Re-cut clip");
             var content = Content(dialog, scale);
@@ -42,6 +44,35 @@ namespace NightShift
                 Font = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold), Margin = new Padding(0, 0, 0, scale(10)) });
             content.Controls.Add(new Label { Text = "Move the start or end in seconds. Negative is earlier, positive is later.",
                 AutoSize = true, MaximumSize = new Size(scale(420), 0), Margin = new Padding(0, 0, 0, scale(8)) });
+
+            Image previewImage = null;
+            if (!string.IsNullOrWhiteSpace(layoutPreview) && File.Exists(layoutPreview))
+            {
+                try
+                {
+                    // Decode a detached bitmap so facecam-preview.jpg stays unlocked for Clipper.
+                    using (var stream = new MemoryStream(File.ReadAllBytes(layoutPreview)))
+                    using (var loaded = Image.FromStream(stream))
+                        previewImage = new Bitmap(loaded);
+                    var preview = new PictureBox
+                    {
+                        Image = previewImage, SizeMode = PictureBoxSizeMode.Zoom, Size = new Size(scale(120), scale(213)),
+                        Margin = new Padding(0, 0, 0, scale(10)), AccessibleName = "Layout preview"
+                    };
+                    preview.Disposed += (s, e) => previewImage?.Dispose();
+                    content.Controls.Add(preview);
+                    content.Controls.Add(new Label
+                    {
+                        Text = "Saved split preview from this run (facecam-preview.jpg).",
+                        AutoSize = true, MaximumSize = new Size(scale(420), 0), Margin = new Padding(0, 0, 0, scale(8))
+                    });
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
+                {
+                    previewImage?.Dispose();
+                    previewImage = null;
+                }
+            }
 
             var grid = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Margin = new Padding(0, 0, 0, scale(10)) };
             NumericUpDown Seconds(string name) => new NumericUpDown

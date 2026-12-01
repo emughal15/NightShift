@@ -2,6 +2,8 @@
 
 Clipper downloads a YouTube video or Twitch VOD and finds highlights using chat replay when available, audio peaks, and an optional pass over the transcript with local Ollama. Each clip is a center-cropped 1080×1920 MP4 with timed captions and normalized audio.
 
+Chat scoring downweights copypasta floods and empty noise, keeps a hype boost for real reactions, and collapses near-duplicate windows so one spike does not fill the shortlist three times. With split/both and a blank facecam box, auto-detect prefers a steady corner webcam over mid-frame faces and writes `facecam-preview.jpg` (also shown on the review page and in Re-cut when present) so you can check the crop before trusting it.
+
 ## Windows setup
 
 1. Install Python 3.10 or later. Python 3.12 is a good choice for a fresh environment. From the NightShift project folder, run:

@@ -398,7 +398,8 @@ namespace NightShift
         {
             if (deleting || combining != null || !CanDelete(run)) return;
             string layout = shown.Layout is "split" or "fit" ? shown.Layout : ClipLibrary.LayoutOf(run.Folder, clip.Number);
-            var choice = ClipDialogs.Recut(this, S, clip.Title, layout);
+            string preview = Path.Combine(run.Folder, "facecam-preview.jpg");
+            var choice = ClipDialogs.Recut(this, S, clip.Title, layout, File.Exists(preview) ? preview : null);
             if (choice == null || !CanDelete(run)) return;
             using var request = new CancellationTokenSource();
             combining = request;                                        // one long action at a time; Cancel stops it

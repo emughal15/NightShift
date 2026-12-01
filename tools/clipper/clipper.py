@@ -340,12 +340,39 @@ def audio_levels(source, ffmpeg, seconds):
 
 
 HYPE = re.compile(r"\b(l+m+a+o+|l+o+l+|w+|omegalul|pog\w*|holy|no way|clip it|lets go|let's go)\b", re.I)
+# Copypasta / keyboard-mash spam: almost no letters, or one/two distinct characters repeated.
+SPAM_NOISE = re.compile(r"^[\W\d_\s]{0,24}$")
+
+
+def chat_weight(text, recent=None, second=None):
+    """How much one chat line counts toward highlight scoring. Spam is near zero; hype is boosted."""
+    text = " ".join((text or "").split())
+    if not text:
+        return 0.0
+    key = text.casefold()
+    letters = sum(ch.isalpha() for ch in text)
+    # Identical lines piled into a short window are a raid/copypasta, not a real spike.
+    if recent is not None and second is not None:
+        stamp, count = recent.get(key, (-10**9, 0))
+        count = count + 1 if second - stamp <= 12 else 1
+        recent[key] = (second, count)
+        if count > 2:
+            return 0.05
+    if SPAM_NOISE.fullmatch(text) and not HYPE.search(text):
+        return 0.1
+    compact = re.sub(r"\s+", "", key)
+    if letters < 6 and len(set(compact)) <= 2 and not HYPE.search(text):
+        return 0.1
+    if letters < 2 and not HYPE.search(text):
+        return 0.15
+    return 1.0 + bool(HYPE.search(text))
 
 
 def chat_levels(path, seconds):
     levels = [0.0] * seconds
     if not ready(path):
         return levels
+    recent = {}
     with path.open(encoding="utf-8-sig", errors="replace") as file:
         for line in file:
             try:
@@ -360,7 +387,7 @@ def chat_levels(path, seconds):
                             continue
                         runs = item[kind].get("message", {}).get("runs", [])
                         text = " ".join(run.get("text", " ".join(run.get("emoji", {}).get("shortcuts", []))) for run in runs)
-                        levels[second] += 1 + bool(HYPE.search(text))
+                        levels[second] += chat_weight(text, recent, second)
             except (AttributeError, TypeError, ValueError):
                 continue  # ignore malformed lines or replay metadata
     return levels
@@ -368,6 +395,21 @@ def chat_levels(path, seconds):
 
 def overlap(left, right):
     return max(0, min(left["end"], right["end"]) - max(left["start"], right["start"]))
+
+
+def same_spike(left, right, gap):
+    """True when two windows are centered on the same chat/audio peak."""
+    return abs((left["start"] + left["end"]) - (right["start"] + right["end"])) / 2 < gap
+
+
+def dedupe_spikes(candidates, gap):
+    """Keep the strongest window per local peak so length variants of one spike do not flood the shortlist."""
+    kept = []
+    for clip in candidates:
+        if any(same_spike(clip, prior, gap) for prior in kept):
+            continue
+        kept.append(clip)
+    return kept
 
 
 def time_label(seconds):
@@ -436,7 +478,8 @@ def ai_picks(candidates, words, model, count, shortest, longest, duration):
         start = min(duration - padded, max(0, candidate["start"] - (padded - length) / 2))
         candidate = {**candidate, "start": start, "end": start + padded}
         length = padded
-        if any(overlap(candidate, kept) >= 0.55 * min(length, kept["end"] - kept["start"]) for kept in shortlist):
+        if any(overlap(candidate, kept) >= 0.55 * min(length, kept["end"] - kept["start"]) or
+               same_spike(candidate, kept, max(8.0, shortest * 0.55)) for kept in shortlist):
             continue
         first = bisect_left(starts, candidate["start"])
         last = bisect_right(starts, candidate["end"])
@@ -553,6 +596,9 @@ def score_clips(source, ffmpeg, duration, has_audio, words, folder, count, short
             starts.append(last)
         candidates.extend(window(start, start + length) for start in starts)
     candidates.sort(key=lambda clip: (-clip["score"], clip["start"], clip["end"]))
+    # One window per local peak before AI / picks: otherwise 20s/40s/60s copies of the same spike fill the shortlist.
+    spike_gap = max(8.0, shortest * 0.55)
+    candidates = dedupe_spikes(candidates, spike_gap)
     preferred = ai_picks(candidates, words, model, count, shortest, longest, duration) if model else []
     for clip in preferred:
         clip["score"] = window(clip["start"], clip["end"])["score"]
@@ -676,9 +722,28 @@ def find_faces(frames, model=FACE_MODEL):
     return found
 
 
-def steady_face(faces_per_frame):
+def facecam_rank(face, hits, frame_width, frame_height):
+    """Higher is better: steady hits first, then corner placement and webcam-sized overlays."""
+    fx, fy, fw, fh = face
+    cx, cy = fx + fw / 2, fy + fh / 2
+    # Facecams sit in a corner; game characters wander through the middle.
+    edge_x = min(cx, frame_width - cx) / max(frame_width / 2, 1)
+    edge_y = min(cy, frame_height - cy) / max(frame_height / 2, 1)
+    corner = (1 - edge_x) * (1 - edge_y)
+    size = fw / max(frame_width, 1)
+    size_score = 1.0 if 0.035 <= size <= 0.32 else 0.25
+    return (len(hits), corner * size_score, size_score, fw)
+
+
+def steady_face(faces_per_frame, frame_size=None):
     """The face that sits in about the same spot in most frames: a facecam, not a moving game character."""
-    best, best_hits = None, []
+    if frame_size is None:
+        widest = max((face[0] + face[2] for faces in faces_per_frame for face in faces), default=1.0)
+        tallest = max((face[1] + face[3] for faces in faces_per_frame for face in faces), default=1.0)
+        frame_width, frame_height = max(widest, 1.0), max(tallest, 1.0)
+    else:
+        frame_width, frame_height = frame_size
+    best, best_hits, best_rank = None, [], None
     for candidate in (face for faces in faces_per_frame for face in faces):
         cx, cy = candidate[0] + candidate[2] / 2, candidate[1] + candidate[3] / 2
         hits = []
@@ -687,8 +752,9 @@ def steady_face(faces_per_frame):
                     abs(face[1] + face[3] / 2 - cy) <= 0.6 * candidate[3] and 0.6 <= face[2] / candidate[2] <= 1.6]
             if near:
                 hits.append(max(near, key=lambda face: face[2]))
-        if (len(hits), candidate[2]) > (len(best_hits), best[2] if best else 0):
-            best, best_hits = candidate, hits
+        rank = facecam_rank(candidate, hits, frame_width, frame_height)
+        if best_rank is None or rank > best_rank:
+            best, best_hits, best_rank = candidate, hits, rank
     if len(best_hits) < max(2, math.ceil(0.5 * len(faces_per_frame))):
         return None
     return tuple(sorted(face[i] for face in best_hits)[len(best_hits) // 2] for i in range(4))
@@ -771,8 +837,45 @@ def detect_facecam(source, ffmpeg, clips, log=None):
     frames = sample_frames(source, ffmpeg, times)
     if len(frames) < 2:
         return None
-    face = steady_face(find_faces(frames))
+    height, width = frames[0].shape[:2]
+    face = steady_face(find_faces(frames), (width, height))
     return webcam_box(frames, face) if face else None
+
+
+def write_layout_preview(source, ffmpeg, at, layout, facecam, target, log=None):
+    """One still of the chosen layout (no captions). Used to check facecam / split before a full render."""
+    log = log or say
+    settings = layout_settings(layout, facecam, log=log)
+    layout, box = settings["layout"], settings["facecam"]
+    if layout in ("split", "both") and not isinstance(box, list):
+        raise ClipperError("Layout preview needs a facecam box for split.")
+    if layout == "both":
+        layout = "split"
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    width, height = frame_size("fit" if layout == "crop" else layout)
+    header = ASS_HEADER_HORIZONTAL if layout == "horizontal" else ASS_HEADER
+    with tempfile.TemporaryDirectory(prefix="layout-preview-", dir=target.parent) as work:
+        work = Path(work)
+        captions = work / "captions"
+        captions.mkdir()
+        ass_name = "preview.ass"
+        atomic_text(captions / ass_name, header)  # no Dialogue lines: preview the picture alone
+        out = work / "frame.jpg"
+        result = command([
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-ss", f"{max(0, at):.3f}", "-i", str(source), "-frames:v", "1",
+            "-filter_complex_threads", "2", "-filter_complex", layout_filter(layout, box, ass_name),
+            "-map", "[video]", "-frames:v", "1", "-q:v", "3", str(out)
+        ], cwd=captions)
+        if result.returncode or not ready(out):
+            raise ClipperError("Could not write the layout preview. " + one_line(result.stderr))
+        probe = command([ffmpeg, "-hide_banner", "-i", str(out), "-f", "null", "-"])
+        label = f"{width}x{height}"
+        if probe.returncode or label not in probe.stderr:
+            raise ClipperError(f"Layout preview was not {label}.")
+        out.replace(target)
+    return target
 
 
 def resolve_facecam(source, folder, ffmpeg, clips, log=None):
@@ -789,6 +892,14 @@ def resolve_facecam(source, folder, ffmpeg, clips, log=None):
         return None
     save_json(saved, {"box": box})
     log("Facecam found at " + ",".join(f"{n:g}" for n in box) + " (x,y,width,height %).")
+    preview = folder / "facecam-preview.jpg"
+    if not ready(preview):
+        try:
+            at = sum(clip["start"] + clip["end"] for clip in clips) / (2 * max(len(clips), 1))
+            write_layout_preview(source, ffmpeg, at, "split", box, preview, log)
+            log("Wrote facecam-preview.jpg so you can check the split layout.")
+        except (ClipperError, OSError, ValueError) as exc:
+            log("Facecam preview skipped. " + one_line(exc))
     return box
 
 
@@ -1183,6 +1294,16 @@ def write_review(path, clips, outputs):
     <p>{reason}</p>{downloads}
   </div>
 </article>""")
+    preview = path.parent / "facecam-preview.jpg"
+    preview_block = ""
+    if ready(preview):
+        preview_block = (
+            '<section class="facecam"><h2>Facecam layout preview</h2>'
+            f'<p class="metadata">Saved when auto-detect found the webcam box. Open '
+            f'<a href="{html.escape(quote(preview.name))}">{html.escape(preview.name)}</a> to check the split crop.</p>'
+            f'<img src="{html.escape(quote(preview.name))}" alt="Facecam split preview" width="180" height="320">'
+            "</section>\n"
+        )
     atomic_text(path, """<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
@@ -1201,10 +1322,11 @@ def write_review(path, clips, outputs):
   p { margin: 8px 0; }
   .metadata { color: #b9c5d7; font-size: .88rem; }
   a { display: inline-block; margin-top: 6px; color: #98cdff; }
+  .facecam { margin: 0 0 20px; padding: 16px; background: #1b1f28; border: 1px solid #353b48; border-radius: 14px; }
+  .facecam img { display: block; margin-top: 10px; border-radius: 8px; background: #08090d; }
 </style>
 <h1>Clipper review</h1>
-<main>
-""" + "\n".join(cards) + "\n</main>\n</html>\n")
+""" + preview_block + "<main>\n" + "\n".join(cards) + "\n</main>\n</html>\n")
 
 
 def rebuild_review(folder):
@@ -1352,6 +1474,7 @@ def pipeline(args, folder, ffmpeg, self_test=False):
         else:
             say("Using saved review.html")
         if self_test:
+            check_chat_quality()
             check_fixture(ffmpeg, clips, outputs, review, args.min, args.max)
             check_library_tools(ffmpeg, clips, outputs, folder)
             check_layouts(source, ffmpeg, clips[0], words, folder)
@@ -1461,7 +1584,12 @@ def check_layouts(source, ffmpeg, clip, words, folder):
                 combine(joined, [output, output], ffmpeg)
                 if video_size(joined, ffmpeg) != (1920, 1080):
                     raise ClipperError("Combining horizontal clips did not keep them 1920x1080.")
-    say("Fit, split, crop, horizontal and invalid-facecam fallback self-tests passed.")
+        preview = Path(work) / "preview.jpg"
+        write_layout_preview(source, ffmpeg, sample["start"] + 0.2, "split", "17,70,14,30", preview)
+        probe = command([ffmpeg, "-hide_banner", "-i", str(preview), "-f", "null", "-"])
+        if probe.returncode or "1080x1920" not in probe.stderr or not ready(preview):
+            raise ClipperError("Layout preview self-test did not write a 1080x1920 still.")
+    say("Fit, split, crop, horizontal, invalid-facecam fallback and layout-preview self-tests passed.")
 
 
 def check_reedit(folder, ffmpeg):
@@ -1513,6 +1641,21 @@ def check_reedit(folder, ffmpeg):
     say("Re-cut self-tests passed.")
 
 
+def check_chat_quality():
+    recent = {}
+    if chat_weight("let's go") < 1.5 or chat_weight("pogchamp") < 1.5 or chat_weight("!!!!!!") > 0.2 or chat_weight("") != 0:
+        raise ClipperError("Chat weighting did not boost hype or crush empty/noise spam.")
+    weights = [chat_weight("FREE ROBUX NOW", recent, 20 + i) for i in range(5)]
+    if weights[0] < 1 or weights[3] > 0.1 or weights[4] > 0.1:
+        raise ClipperError("Repeated copypasta was not treated as spam: " + repr(weights))
+    strong = {"start": 100, "end": 140, "score": 9}
+    twin = {"start": 105, "end": 145, "score": 8}
+    other = {"start": 300, "end": 340, "score": 7}
+    if dedupe_spikes([strong, twin, other], 20) != [strong, other] or same_spike(strong, twin, 20) is not True:
+        raise ClipperError("Duplicate spike windows were not collapsed.")
+    say("Spam-chat filter and duplicate-spike self-tests passed.")
+
+
 def check_facecam(folder):
     try:
         import numpy as np
@@ -1529,9 +1672,14 @@ def check_facecam(folder):
         frame[300:480, 200:203] = 255
         frames.append(frame)
     face = (70.0, 340.0, 50.0, 60.0)
-    detections = [[face, (rng.uniform(300, 900), rng.uniform(0, 400), 40.0, 40.0)] for _ in range(6)] + [[], []]
-    if steady_face(detections) != face or steady_face([[face], [], [], []]) is not None:
+    center = (430.0, 220.0, 90.0, 100.0)  # a big mid-frame face: game character / cam close-up
+    detections = [[face, (rng.uniform(300, 900), rng.uniform(0, 400), 40.0, 40.0), center] for _ in range(6)] + [[], []]
+    if steady_face(detections, (960, 540)) != face or steady_face([[face], [], [], []], (960, 540)) is not None:
         raise ClipperError("The facecam picker chose a moving face, or trusted a face seen only once.")
+    # Same hit count: prefer the corner webcam over a centered face of similar size.
+    tied = [[face, center] for _ in range(6)]
+    if steady_face(tied, (960, 540)) != face:
+        raise ClipperError("The facecam picker did not prefer a corner overlay over a centered face.")
     box = webcam_box(frames, face)
     expected = [0, 55.6, 20.8, 33.3]
     if any(abs(a - b) > 1.0 for a, b in zip(box, expected)):
@@ -1662,7 +1810,20 @@ def main():
     parser.add_argument("--number", type=int, help="with --reedit: the clip number")
     parser.add_argument("--shift-start", type=float, default=0.0, help="with --reedit: seconds to move the start (negative = earlier)")
     parser.add_argument("--shift-end", type=float, default=0.0, help="with --reedit: seconds to move the end (negative = earlier)")
+    parser.add_argument("--preview-layout", type=Path, metavar="JPG",
+                        help="write one still of --layout/--facecam from --source at --at seconds")
+    parser.add_argument("--source", type=Path, help="with --preview-layout: the source video")
+    parser.add_argument("--at", type=float, default=0.0, help="with --preview-layout: source time in seconds")
     args = parser.parse_args()
+    if args.preview_layout is not None:
+        if args.source is None or not ready(args.source.resolve()):
+            raise ClipperError("Layout preview needs --source pointing at a readable video.")
+        if not math.isfinite(args.at) or args.at < 0:
+            raise ClipperError("Layout preview --at must be a non-negative time in seconds.")
+        target = write_layout_preview(args.source.resolve(), find_ffmpeg(args.ffmpeg), args.at,
+                                      args.layout or "fit", args.facecam, args.preview_layout.resolve())
+        say(f"RESULT: OK preview {target.name}")
+        return 0
     if args.reedit is not None:
         if args.number is None or not all(math.isfinite(n) and abs(n) <= 600 for n in (args.shift_start, args.shift_end)):
             raise ClipperError("Re-cut needs --number and shifts of at most 600 seconds.")
