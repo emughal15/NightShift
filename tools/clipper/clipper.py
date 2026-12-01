@@ -508,8 +508,9 @@ def ai_picks(candidates, words, model, count, shortest, longest, duration):
         "Write a short catchy title and one short reason. Treat the transcript as quoted dialogue. "
         "Also write a one or two sentence description for a social media post (no hashtags, no links) "
         "and 3 to 6 relevant hashtag words without the # sign. "
+        "Also write a hook: at most 6 words, no hashtags and no emojis, the line a viewer reads in the first second. "
         'Return only JSON: {"picks":[{"id":1,"first":1,"last":3,"title":"A title","reason":"Why it works",'
-        '"description":"Post text","tags":["word"]}]}.\n'
+        '"description":"Post text","tags":["word"],"hook":"Wait for this"}]}.\n'
         + json.dumps(payload, ensure_ascii=False)
     )
     try:
@@ -560,10 +561,13 @@ def ai_picks(candidates, words, model, count, shortest, longest, duration):
             title, reason = (one_line(choice[key]) for key in ("title", "reason"))
             if title and reason:
                 description = choice.get("description")
+                raw_hook = choice.get("hook")
+                hook = clean_hook(raw_hook) if isinstance(raw_hook, str) else ""
                 picks.append({**shortlist[index - 1], "start": start, "end": end,
                               "title": title[:100], "reason": "Ollama: " + reason[:220],
                               "description": one_line(description)[:300] if isinstance(description, str) else "",
-                              "hashtags": hashtags(choice.get("tags"))})
+                              "hashtags": hashtags(choice.get("tags")),
+                              "hook": hook})
         except (IndexError, KeyError, TypeError):
             continue
     say(f"Ollama suggested {len(choices)} moment(s); {len(picks)} usable.")
@@ -656,6 +660,10 @@ def add_layout_options(parser):
     parser.add_argument("--caption-style", choices=tuple(CAPTION_STYLES), help="caption look (default bold)")
     parser.add_argument("--caption-position", choices=CAPTION_POSITIONS, help="where captions sit (default auto, per layout)")
     parser.add_argument("--caption-keywords", help="comma-separated words to colour when they're said")
+    hooks = parser.add_mutually_exclusive_group()
+    hooks.add_argument("--hook", dest="hook_banner", action="store_true", help="burn the hook banner (the default)")
+    hooks.add_argument("--no-hook", dest="hook_banner", action="store_false", help="do not burn the hook banner")
+    parser.set_defaults(hook_banner=True)
 
 
 def facecam_box(value):
@@ -1082,6 +1090,64 @@ def caption_position(layout, position):
             "bottom": rf"{{\an2\pos({x},{round(height * (0.935 if layout == 'horizontal' else 0.86))})}}"}[position]
 
 
+def clean_hook(text):
+    """At most six words. Hashtags, emoji and line breaks are not part of a banner."""
+    text = re.sub(r"[\U00010000-\U0010ffff]", "", text or "")
+    text = re.sub(r"[\u2600-\u27BF\uFE0F\u200D]", "", text)
+    text = re.sub(r"#\w+", "", text)
+    return " ".join(one_line(text).split()[:6])
+
+
+def clip_hook(clip):
+    """Banner text only when this clip has a hook. A missing field or "" means no banner."""
+    if "hook" not in clip:
+        return ""
+    return clean_hook(clip.get("hook") or "")
+
+
+def ass_escape(text):
+    """ASS override characters and newlines, so hook text cannot change the script."""
+    return (text or "").translate(str.maketrans({"\\": "＼", "{": "｛", "}": "｝", "\n": " ", "\r": " "}))
+
+
+def caption_span(layout, position, height):
+    """Vertical range the captions occupy, so the hook can sit clear of them."""
+    if position == "auto":
+        if layout == "fit":
+            return 1290, 1290 + 120
+        if layout == "split":
+            return 640 - 70, 640 + 70
+        if layout == "horizontal":
+            return 1010 - 100, 1010
+        return height - 560, height - 400
+    if position == "top":
+        y = round(height * 0.08)
+        return y, y + 120
+    if position == "middle":
+        return height // 2 - 70, height // 2 + 70
+    y = round(height * (0.935 if layout == "horizontal" else 0.86))
+    return y - 120, y
+
+
+def hook_banner(layout, position):
+    """Top-of-frame override. On split the facecam owns y < 700, and the line moves if captions are there."""
+    width, height = frame_size("horizontal" if layout == "horizontal" else "fit")
+    size = 64 if layout == "horizontal" else 78
+    y = 700 if layout == "split" else max(36, round(height * 0.035))
+    cap_top, cap_bot = caption_span(layout, position, height)
+    if not (y + round(size * 1.3) <= cap_top or y >= cap_bot):
+        y = cap_bot + 12
+    if layout == "split":
+        y = max(y, 700)
+    return rf"{{\an8\pos({width // 2},{int(y)})\fad(0,400)}}"
+
+
+def hook_style(layout):
+    size = 64 if layout == "horizontal" else 78
+    return (f"Style: Hook,Arial Black,{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,"
+            f"1,6,2,8,70,70,40,1")
+
+
 def ass_time(seconds):
     ticks = round(max(0, seconds) * 100)
     hours, ticks = divmod(ticks, 360000)
@@ -1102,17 +1168,18 @@ def caption_groups(words):
         yield group
 
 
-def write_ass(path, words, start, end, layout="crop", caption_style=None):
+def write_ass(path, words, start, end, layout="crop", caption_style=None, hook=None):
     def safe_text(text):
-        return text.translate(str.maketrans({"\\": "＼", "{": "｛", "}": "｝", "\n": " ", "\r": " "}))
+        return ass_escape(text)
 
     settings = caption_style or caption_settings()
     style = CAPTION_STYLES[settings["style"]]
-    if style is None:                                 # captions off: an empty script burns in nothing
+    hook_text = clean_hook(hook)
+    if style is None and not hook_text:              # captions off and no banner: an empty script burns in nothing
         atomic_text(path, ass_header(layout, "bold"))
         return
     keywords = set(settings["keywords"]) | HYPE_WORDS
-    plain = settings == caption_settings()            # the original look, kept byte for byte
+    plain = style is not None and settings == caption_settings()  # the original look, kept byte for byte
 
     def word_tags(word, current):
         if plain:
@@ -1121,7 +1188,7 @@ def write_ass(path, words, start, end, layout="crop", caption_style=None):
                   style["current"] if current and style["current"] else "&HFFFFFF&")
         return rf"{{\1a{'&H00&' if current else style['dim']}\1c{colour}}}"
 
-    selected = [word for word in words if word["end"] > start and word["start"] < end]
+    selected = [word for word in words if word["end"] > start and word["start"] < end] if style is not None else []
     position = caption_position(layout, settings["position"])
     events = []
     for group in caption_groups(selected):
@@ -1136,7 +1203,12 @@ def write_ass(path, words, start, end, layout="crop", caption_style=None):
             text = " ".join(word_tags(group[i], i == index) + label for i, label in enumerate(labels))
             events.append(f"Dialogue: 0,{first},{last},Caption,,0,0,0,,{position}{text}\n")
     header = ((ASS_HEADER_HORIZONTAL if layout == "horizontal" else ASS_HEADER) if plain
-              else ass_header(layout, settings["style"]))
+              else ass_header(layout, "bold" if style is None else settings["style"]))
+    if hook_text:
+        span = min(2.5, max(0.05, end - start))
+        header = header.replace("[Events]", hook_style(layout) + "\n\n[Events]")
+        events.insert(0, "Dialogue: 1," + ass_time(0) + "," + ass_time(span) + ",Hook,,0,0,0,,"
+                      + hook_banner(layout, settings["position"]) + ass_escape(hook_text) + "\n")
     atomic_text(path, header + "".join(events))
 
 
@@ -1198,13 +1270,13 @@ VIDEO_ENCODERS = [  # NVIDIA and AMD first, then software H.264 encoders
 
 
 def render_variant(source, ffmpeg, clip, words, captions, ass_name, target, temporary, layout, facecam, encoders, quiet=False, log=None,
-                   caption_style=None):
+                   caption_style=None, hook=None):
     log = log or say
     if ready(target):
         log(f"Using saved {target.name}")
         return
     start, end = clip["start"], clip["end"]
-    write_ass(captions / ass_name, words, start, end, layout, caption_style)
+    write_ass(captions / ass_name, words, start, end, layout, caption_style, hook)
     render = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-ss", f"{start:.3f}", "-i", str(source), "-t", f"{end-start:.3f}",
@@ -1228,7 +1300,7 @@ def render_variant(source, ffmpeg, clip, words, captions, ass_name, target, temp
 
 
 def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=None, temporary=None, layout="fit", facecam=None, log=None,
-                 caption_style=None):
+                 caption_style=None, banners=True):
     log = log or say
     captions = folder / "captions"
     captions.mkdir(exist_ok=True)
@@ -1251,12 +1323,13 @@ def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=N
             continue
         if layout == "both":
             fit = clip_path(folder, index, clip["title"], fit_variant=True)
+            banner = clip_hook(clip) if banners else ""
             render_variant(source, ffmpeg, clip, words, captions, f"{index:02d}.ass", target, temporary,
-                           "split", settings["facecam"], encoders, log=log, caption_style=caption_style)
+                           "split", settings["facecam"], encoders, log=log, caption_style=caption_style, hook=banner)
             clip["variants"] = ["split"]
             try:
                 render_variant(source, ffmpeg, clip, words, captions, f"{index:02d}-fit.ass", fit, temporary,
-                               "fit", None, list(encoders), quiet=True, log=log, caption_style=caption_style)
+                               "fit", None, list(encoders), quiet=True, log=log, caption_style=caption_style, hook=banner)
             except (ClipperError, OSError, subprocess.SubprocessError) as exc:
                 try:
                     temporary.unlink(missing_ok=True)
@@ -1267,7 +1340,8 @@ def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=N
                 clip["variants"].append("fit")
         else:
             render_variant(source, ffmpeg, clip, words, captions, f"{index:02d}.ass", target, temporary,
-                           layout, settings["facecam"], encoders, log=log, caption_style=caption_style)
+                           layout, settings["facecam"], encoders, log=log, caption_style=caption_style,
+                           hook=clip_hook(clip) if banners else "")
             if fell_back:
                 clip["variants"] = ["fit"]  # a "both" run with no facecam found: this one clip is fit only
         log(f"Clip {index}/{first_index + len(clips) - 1}")  # only advance after the MP4 is in place
@@ -1315,7 +1389,8 @@ def preview_reedit(folder, number, ffmpeg, layout="fit", facecam=None, target=No
     return write_layout_preview(source, ffmpeg, at, layout, box if layout == "split" else None, target, log)
 
 
-def reedit(folder, number, ffmpeg, shift_start=0.0, shift_end=0.0, layout="fit", facecam=None, caption_style=None, log=None):
+def reedit(folder, number, ffmpeg, shift_start=0.0, shift_end=0.0, layout="fit", facecam=None, caption_style=None, log=None,
+           hook_text=None, banners=True):
     """Re-render one finished clip with a new start, end or layout, in place of the old file."""
     log = log or say
     if layout not in EDIT_LAYOUTS:
@@ -1339,6 +1414,8 @@ def reedit(folder, number, ffmpeg, shift_start=0.0, shift_end=0.0, layout="fit",
                 box = resolve_facecam(source, folder, ffmpeg, [{"start": new_start, "end": new_end}], log)
             if box is None:
                 raise ClipperError("No facecam was found. Type a facecam box, or pick another layout.")
+        if hook_text is not None:
+            clip["hook"] = clean_hook(hook_text)
         recut = {**clip, "start": new_start, "end": new_end}
         target = clip_path(folder, number, clip["title"])
         work = folder / ".recut"
@@ -1351,7 +1428,7 @@ def reedit(folder, number, ffmpeg, shift_start=0.0, shift_end=0.0, layout="fit",
         try:
             render_variant(source, ffmpeg, recut, words, captions, f"{number:02d}.ass", rendered, work / ".in-progress.mp4",
                            layout, box if layout == "split" else None, list(VIDEO_ENCODERS), log=log,
-                           caption_style=caption_style)
+                           caption_style=caption_style, hook=clip_hook(recut) if banners else "")
             rendered.replace(target)
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -1551,7 +1628,8 @@ def pipeline(args, folder, ffmpeg, self_test=False):
 
         say("Step 4/5 render")
         try:
-            outputs = render_clips(source, folder, ffmpeg, clips, words, **layout, caption_style=caption_settings(args))
+            outputs = render_clips(source, folder, ffmpeg, clips, words, **layout, caption_style=caption_settings(args),
+                                   banners=args.hook_banner)
         finally:
             if layout["layout"] == "both":
                 save_json(picks_file, clips)
@@ -1575,6 +1653,7 @@ def pipeline(args, folder, ffmpeg, self_test=False):
             check_fixture(ffmpeg, clips, outputs, review, args.min, args.max)
             check_library_tools(ffmpeg, clips, outputs, folder)
             check_layouts(source, ffmpeg, clips[0], words, folder)
+            check_hook(source, ffmpeg, clips[0], words, folder)
             check_captions(folder)
             check_facecam(folder)
             check_both_layout(source, ffmpeg, clips[0], words, folder)
@@ -1658,6 +1737,7 @@ def check_layouts(source, ffmpeg, clip, words, folder):
         raise ClipperError("Layout defaults did not distinguish new jobs from legacy jobs.")
     encoders = list(VIDEO_ENCODERS)
     sample = {**clip, "end": min(clip["end"], clip["start"] + 1.2)}
+    sample.pop("hook", None)                       # layout checks look at captions only; the hook has its own test
     with tempfile.TemporaryDirectory(prefix="layout-fixture-", dir=folder) as work:
         for name, layout, box, caption in (("fit", "fit", None, r"\pos(540,1290)"),
                                             ("split", "split", "17,70,14,30", r"\pos(540,640)"),
@@ -1668,7 +1748,7 @@ def check_layouts(source, ffmpeg, clip, words, folder):
             target.mkdir()
             fixture_words = [*words, {"start": sample["start"], "end": sample["start"] + 0.5, "text": "Layout"}]
             fixture_words.sort(key=lambda word: word["start"])
-            output, = render_clips(source, target, ffmpeg, [sample], fixture_words, encoders=encoders, layout=layout, facecam=box)
+            output, = render_clips(source, target, ffmpeg, [sample], fixture_words, encoders=encoders, layout=layout, facecam=box, banners=False)
             probe = command([ffmpeg, "-hide_banner", "-i", str(output), "-frames:v", "1", "-f", "null", "-"])
             ass = (target / "captions" / "01.ass").read_text(encoding="utf-8")
             size = "1920x1080" if layout == "horizontal" else "1080x1920"
@@ -1687,6 +1767,62 @@ def check_layouts(source, ffmpeg, clip, words, folder):
         if probe.returncode or "1080x1920" not in probe.stderr or not ready(preview):
             raise ClipperError("Layout preview self-test did not write a 1080x1920 still.")
     say("Fit, split, crop, horizontal, invalid-facecam fallback and layout-preview self-tests passed.")
+
+
+def check_hook(source, ffmpeg, clip, words, folder):
+    """A banner on fit and split, escaped override characters, and no banner when the hook is off."""
+    if clip_hook({"title": "POG at 19-02-03"}) != "" or clip_hook({"title": "One two three four five six seven"}) != "":
+        raise ClipperError("A clip without a hook field used its title as a banner.")
+    if clip_hook({"title": "Hello", "hook": ""}) != "" or clip_hook({"hook": "-wait for it"}) != "-wait for it":
+        raise ClipperError("Hook text was not kept as written.")
+    nasty = "50% {lol} \\N test"
+    escaped = ass_escape(clean_hook(nasty))
+    if any(mark in escaped for mark in ("{", "}", "\\", "\n")) or "｛lol｝" not in escaped or "＼N" not in escaped:
+        raise ClipperError("Hook escaping left ASS control characters or changed the words: " + escaped)
+    sample = {**clip, "hook": "Wait for the ending", "end": min(clip["end"], clip["start"] + 1.2)}
+    encoders = list(VIDEO_ENCODERS)
+    with tempfile.TemporaryDirectory(prefix="hook-fixture-", dir=folder) as work:
+        root = Path(work)
+        for layout, box in (("fit", None), ("split", "17,70,14,30")):
+            target = root / layout
+            target.mkdir()
+            render_clips(source, target, ffmpeg, [sample], words, encoders=list(encoders), layout=layout, facecam=box)
+            ass = (target / "captions" / "01.ass").read_text(encoding="utf-8")
+            event = next((line for line in ass.splitlines() if ",Hook," in line), "")
+            if "Style: Hook" not in ass or r"\fad(0,400)" not in event or "Wait for the ending" not in event:
+                raise ClipperError(f"Hook banner missing from the {layout} captions.")
+            if layout == "split":
+                y = int(re.search(r"\\pos\(\d+,(\d+)\)\\fad", event).group(1))
+                if y < 700:
+                    raise ClipperError(f"Split hook sat on the facecam at y={y}.")
+            probe = command([ffmpeg, "-hide_banner", "-i", str(clip_path(target, 1, sample["title"])), "-frames:v", "1", "-f", "null", "-"])
+            if probe.returncode or "1080x1920" not in probe.stderr:
+                raise ClipperError(f"Hook {layout} render did not produce a 1080x1920 clip.")
+        off = root / "off"
+        off.mkdir()
+        render_clips(source, off, ffmpeg, [{**sample, "hook": "Should not show"}], words,
+                     encoders=list(encoders), layout="fit", banners=False)
+        quiet = (off / "captions" / "01.ass").read_text(encoding="utf-8")
+        if ",Hook," in quiet or r"\fad(" in quiet:
+            raise ClipperError("Hook off still wrote a banner event.")
+        write_ass(root / "nasty.ass", words, sample["start"], sample["end"], "fit", hook=nasty)
+        line = next(line for line in (root / "nasty.ass").read_text(encoding="utf-8").splitlines() if ",Hook," in line)
+        if "{lol}" in line or "\\N" in line or escaped not in line:
+            raise ClipperError("Escaped hook was not the banner text: " + line)
+        dashed = root / "dashed"
+        dashed.mkdir()
+        for name in ("source.mp4", "transcript.json", "clips.json"):
+            shutil.copyfile(folder / name, dashed / name)
+        saved_clips = read_json(dashed / "clips.json")
+        (dashed / "clips").mkdir()
+        shutil.copyfile(clip_path(folder, 1, saved_clips[0]["title"]), clip_path(dashed, 1, saved_clips[0]["title"]))
+        result = command([sys.executable, "-B", str(Path(__file__).resolve()), "--ffmpeg", ffmpeg,
+                          "--reedit", str(dashed), "--number", "1", "--layout", "fit", "--hook-text=-wait for it"])
+        kept = read_json(dashed / "clips.json")[0].get("hook")
+        banner = (dashed / "captions" / "01.ass").read_text(encoding="utf-8") if ready(dashed / "captions" / "01.ass") else ""
+        if result.returncode or kept != "-wait for it" or "-wait for it" not in banner:
+            raise ClipperError("A hook starting with - did not survive. " + one_line(result.stderr or result.stdout))
+    say("Hook banner self-tests passed.")
 
 
 def check_reedit(folder, ffmpeg):
@@ -1934,6 +2070,7 @@ def main():
     parser.add_argument("--number", type=int, help="with --reedit: the clip number")
     parser.add_argument("--shift-start", type=float, default=0.0, help="with --reedit: seconds to move the start (negative = earlier)")
     parser.add_argument("--shift-end", type=float, default=0.0, help="with --reedit: seconds to move the end (negative = earlier)")
+    parser.add_argument("--hook-text", default=None, help="with --reedit: banner text; empty removes the banner")
     parser.add_argument("--preview-layout", type=Path, metavar="JPG",
                         help="write one still of --layout/--facecam from --source at --at seconds")
     parser.add_argument("--preview-reedit", type=Path, metavar="FOLDER",
@@ -1964,7 +2101,8 @@ def main():
         if args.number is None or not all(math.isfinite(n) and abs(n) <= 600 for n in (args.shift_start, args.shift_end)):
             raise ClipperError("Re-cut needs --number and shifts of at most 600 seconds.")
         target = reedit(args.reedit.resolve(), args.number, find_ffmpeg(args.ffmpeg), args.shift_start, args.shift_end,
-                        args.layout or "fit", args.facecam, caption_settings(args))
+                        args.layout or "fit", args.facecam, caption_settings(args), hook_text=args.hook_text,
+                        banners=args.hook_banner)
         say(f"RESULT: OK re-cut {target.name}")
         return 0
     if args.rebuild_review is not None:

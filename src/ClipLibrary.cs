@@ -15,7 +15,7 @@ namespace NightShift
     public sealed record ClipVariant(string Layout, string FilePath);
 
     public sealed record LibraryClip(int Number, string Title, double Duration, double? Score, string Reason,
-        IReadOnlyList<ClipVariant> Variants)
+        IReadOnlyList<ClipVariant> Variants, string Hook = null)
     {
         public string FilePath => Variants[0].FilePath;
     }
@@ -32,7 +32,7 @@ namespace NightShift
 
         sealed record Manifest(string Source, bool Live, string Layout);
         sealed record LiveGroup(string[] Folders);
-        sealed record ClipDetails(double Start, double End, double? Score, string Title, string Reason, bool Deleted, string[] Variants);
+        sealed record ClipDetails(double Start, double End, double? Score, string Title, string Reason, bool Deleted, string[] Variants, string Hook = null);
         const string FitSuffix = " (fit)";
 
         public static string CombinedFolder(string clipsFolder) => Path.Combine(clipsFolder, "combined");
@@ -138,7 +138,8 @@ namespace NightShift
             if (first.Layout == "fit") title = title[..^FitSuffix.Length];
             double duration = detail == null ? 0 : detail.End - detail.Start;
             return new LibraryClip(number, string.IsNullOrWhiteSpace(detail?.Title) ? title : detail.Title,
-                double.IsFinite(duration) && duration > 0 ? duration : 0, detail?.Score, detail?.Reason ?? "", variants);
+                double.IsFinite(duration) && duration > 0 ? duration : 0, detail?.Score, detail?.Reason ?? "", variants,
+                detail?.Hook);
         }
 
         static IReadOnlyList<ClipVariant> PairedVariants(int number, List<string> paths, string title)

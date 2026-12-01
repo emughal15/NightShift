@@ -138,6 +138,7 @@ namespace NightShift
         public string CaptionStyle { get; set; } = "bold";          // the look of burned-in captions
         public string CaptionPosition { get; set; } = "auto";       // auto = each layout's own spot
         public string CaptionKeywords { get; set; } = "";           // comma-separated words coloured when said
+        public bool HookBanner { get; set; } = true;                // large hook line at the start of each clip
         public bool KeepLiveFootage { get; set; } = true;           // keep each live clip's raw moment so it can be re-cut
 
         public static string BundledFfmpeg => Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffmpeg.exe");

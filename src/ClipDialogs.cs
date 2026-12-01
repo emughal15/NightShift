@@ -33,13 +33,14 @@ namespace NightShift
             return dialog.ShowDialog(owner);
         }
 
-        public sealed record RecutChoice(double ShiftStart, double ShiftEnd, string Layout, string Facecam);
+        public sealed record RecutChoice(double ShiftStart, double ShiftEnd, string Layout, string Facecam, string Hook);
 
         /// Trim and re-layout one clip. Returns null when canceled.
         /// layoutPreview: optional still from the run (facecam-preview.jpg) shown when the file is already there.
         /// renderPreview: given a facecam box and the start/end shifts, writes a new still and returns its path.
         public static RecutChoice Recut(IWin32Window owner, Func<int, int> scale, string title, string layout,
-            string layoutPreview = null, Func<string, double, double, CancellationToken, Task<string>> renderPreview = null)
+            string layoutPreview = null, Func<string, double, double, CancellationToken, Task<string>> renderPreview = null,
+            string hookText = "")
         {
             using var dialog = Create("Re-cut clip");
             var content = Content(dialog, scale);
@@ -95,6 +96,7 @@ namespace NightShift
             layouts.Items.AddRange(new object[] { "fit", "split", "horizontal", "crop" });
             layouts.SelectedItem = layouts.Items.Contains(layout) ? layout : "fit";
             var facecam = new TextBox { Width = scale(150), Text = "auto", AccessibleName = "Facecam box", PlaceholderText = "auto or 17,70,14,30" };
+            var hook = new TextBox { Width = scale(220), Text = hookText ?? "", AccessibleName = "Hook text", PlaceholderText = "Empty removes the banner" };
             void Row(string label, Control field)
             {
                 grid.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, scale(6), scale(10), scale(6)) });
@@ -104,8 +106,9 @@ namespace NightShift
             Row("Move end", end);
             Row("Layout", layouts);
             Row("Facecam box", facecam);
+            Row("Hook text", hook);
             content.Controls.Add(grid);
-            foreach (Control field in new Control[] { start, end, facecam }) DesktopStyle.FollowThemeNatively(field);
+            foreach (Control field in new Control[] { start, end, facecam, hook }) DesktopStyle.FollowThemeNatively(field);
             var problem = new Label { AutoSize = true, Tag = "error", MaximumSize = new Size(scale(420), 0), Visible = false };
             content.Controls.Add(problem);
             void Facecam() => facecam.Enabled = (string)layouts.SelectedItem == "split";
@@ -201,7 +204,7 @@ namespace NightShift
                     problem.Visible = true;
                     return;
                 }
-                choice = new RecutChoice((double)start.Value, (double)end.Value, chosen, box);
+                choice = new RecutChoice((double)start.Value, (double)end.Value, chosen, box, hook.Text.Trim());
                 dialog.DialogResult = DialogResult.OK;
             };
             return dialog.ShowDialog(owner) == DialogResult.OK ? choice : null;

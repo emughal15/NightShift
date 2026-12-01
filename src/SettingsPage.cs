@@ -70,6 +70,7 @@ namespace NightShift
         readonly ComboBox captionStyle = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Caption style" };
         readonly ComboBox captionPosition = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Caption position" };
         readonly TextBox captionKeywords = new TextBox { AccessibleName = "Caption highlight words" };
+        readonly DesktopSwitch hookBanner = new DesktopSwitch { AccessibleName = "Hook banner" };
         string configFolder = AppContext.BaseDirectory;
         readonly ComboBox theme = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Theme" };
         Config cfg;
@@ -189,6 +190,7 @@ namespace NightShift
             AddSetting("\uE8D2", "Caption position", "auto puts captions where each layout has room. Top, middle or bottom puts them there in every layout.", captionPosition);
             AddSetting("\uE8D2", "Highlight words", "Comma-separated words coloured when they're said, such as the streamer's catchphrases. Words in CAPS and big reactions like insane or clutch get coloured too, except in the plain bold style with this box empty.",
                 field: Input(captionKeywords, 34));
+            AddSetting("\uE8D2", "Hook banner", "A short line across the top of each clip for the first 2.5 seconds. On by default. Re-cut can change or clear it.", hookBanner);
 
             Section(Edition.Name);                                                              // open core: Live watch and auto-post
             var proButton = new DesktopButton { Text = Edition.IsPro ? "License" : "Get Pro", AccessibleName = Edition.IsPro ? "NightShift Pro license" : "Get NightShift Pro" };
@@ -376,6 +378,7 @@ namespace NightShift
             captionStyle.SelectedIndex = Math.Max(0, Array.IndexOf(Config.CaptionStyles, cfg.CaptionStyle));
             captionPosition.SelectedIndex = Math.Max(0, Array.IndexOf(Config.CaptionPositions, cfg.CaptionPosition));
             captionKeywords.Text = cfg.CaptionKeywords;
+            hookBanner.Checked = cfg.HookBanner;
             theme.SelectedIndex = (int)cfg.Theme;                                 // theme
         }
 
@@ -437,6 +440,7 @@ namespace NightShift
             cfg.CaptionStyle = Config.CaptionStyles[Math.Max(0, captionStyle.SelectedIndex)];
             cfg.CaptionPosition = Config.CaptionPositions[Math.Max(0, captionPosition.SelectedIndex)];
             cfg.CaptionKeywords = captionKeywords.Text.Trim();
+            cfg.HookBanner = hookBanner.Checked;
             cfg.Theme = (ThemeMode)theme.SelectedIndex;                           // theme
         }
 
