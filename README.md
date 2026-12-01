@@ -193,7 +193,7 @@ Off by default. Turn on **Auto-post Reels** in Settings to post clips to Faceboo
 
 - Every 15 minutes NightShift looks in the `to-reels` folder beside `nightshift.json`. It posts only clips you put there yourself; Clipper and Live watch never write to it.
 - It needs `metapost.json` (your Meta app and page details) in the same folder. Until that file exists, the events log says so once and nothing is posted.
-- Setup, including how to get the Meta tokens, is in the NightShift Pro guide (`tools/meta_reels/SETUP.md` in the Pro download). Both `to-reels` and `metapost.json` are git-ignored.
+- Setup, including how to get the Meta tokens, is in [Auto-post approved clips to Reels](tools/clipper/README.md#auto-post-approved-clips-to-reels). Both `to-reels` and `metapost.json` are git-ignored.
 
 ### YouTube Shorts and TikTok drafts (Pro)
 

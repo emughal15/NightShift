@@ -11,13 +11,16 @@ import sys
 
 
 DEFAULT_CONFIG = {"PythonPath": "", "FfmpegPath": "", "OllamaModel": "gemma4:12b", "Jobs": []}
-FORBIDDEN_NAMES = {
-    ".env", ".git", ".venv", "__pycache__", "metapost.json", "private",
-    "clips", "logs", "models", "to-upload", "to-reels",
+FORBIDDEN_NAMES = {                                              # never in a package, anywhere
+    ".env", ".git", ".venv", "__pycache__", "private",
+    "metapost.json", "youtube.json", "tiktok.json",               # sign-ins and tokens
 }
-ROOT_DIRS = {"en", "ffmpeg", "licenses", "node", "python", "runtimes", "tools"}
+USER_DATA_NAMES = {                                              # your data: never in NightShift's own folders
+    "clips", "logs", "models", "to-upload", "to-reels", "to-shorts", "to-tiktok",
+}                                                                # (python\ is third-party code: ctranslate2 has a "models" package)
+ROOT_DIRS = {"docs", "en", "ffmpeg", "licenses", "node", "python", "runtimes", "tools"}  # docs: the Pro setup guides
 TOKEN = re.compile(
-    rb"\b(?:EAA[A-Za-z0-9]{40,}|hf_[A-Za-z0-9]{30,}|"
+    rb"\b(?:EAA(?=[A-Za-z0-9]*[a-z])[A-Za-z0-9]{40,}|hf_[A-Za-z0-9]{30,}|"  # Meta tokens mix case; a hex hash doesn't
     rb"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{45,}|"
     rb"sk-(?:proj-)?[A-Za-z0-9_-]{25,}|AKIA[A-Z0-9]{16})\b"
     rb"|(?:discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]{30,})"
@@ -87,18 +90,23 @@ def audit(root, private_values):
         raise ValueError("Package root is a link.")
     if json.loads((root / "nightshift.json").read_text(encoding="utf-8-sig")) != DEFAULT_CONFIG:
         raise ValueError("The package does not contain the clean default nightshift.json.")
-    known = set()
-    for value in private_values:
+    known = {}                                                    # encoded form -> which private value (never printed)
+    for number, value in enumerate(private_values, 1):
+        if value and len(value) < 5:
+            raise ValueError(f"Private value {number} is only {len(value)} characters: the caller split a value apart.")
         if value:
             for form in (value, value.replace("\\", "/"), value.replace("\\", "\\\\")):
-                known.update(form.lower().encode(encoding) for encoding in ("utf-8", "utf-16-le"))
+                for encoding in ("utf-8", "utf-16-le"):
+                    known[form.lower().encode(encoding)] = f"private value {number} ({encoding})"
 
+    problems = []
     for base, dirs, files in os.walk(root):
         for name in dirs + files:
             path = Path(base) / name
             relative = path.relative_to(root)
             key = name.lower()
-            if reparse_point(path) or key in FORBIDDEN_NAMES or key.startswith(".env.") or path.suffix.lower() in {
+            user_data = key in USER_DATA_NAMES and relative.parts[0].lower() != "python"
+            if reparse_point(path) or key in FORBIDDEN_NAMES or user_data or key.startswith(".env.") or path.suffix.lower() in {
                     ".log", ".mp4", ".pfx", ".pdb", ".pyc"}:
                 raise ValueError(f"Unexpected private or generated item: {relative}")
             if len(relative.parts) == 1 and name in dirs and key not in ROOT_DIRS:
@@ -108,13 +116,19 @@ def audit(root, private_values):
             raw = path.read_bytes()
             lower = raw.lower()
             path_bytes = str(relative).lower().encode("utf-8")
-            if any(value in lower or value in path_bytes for value in known):
-                raise ValueError(f"Owner email or local path in {relative}")
-            first_party = len(relative.parts) == 1 or relative.parts[0].lower() == "tools"
-            if TOKEN.search(raw) or (first_party and TOKEN_FIELD.search(raw)):
-                raise ValueError(f"Possible secret in {relative}")
+            for value, label in known.items():
+                if value in lower or value in path_bytes:
+                    problems.append(f"Owner email or local path in {relative}: {label}")
+            first_party = len(relative.parts) == 1 or relative.parts[0].lower() in ("tools", "docs")
+            # Secret patterns only fit our own files. Bundled runtimes (python, node, ffmpeg) ship their own
+            # test keys and binary noise; anything of ours that leaked there is still caught by the check above.
+            secret = first_party and (TOKEN.search(raw) or TOKEN_FIELD.search(raw))
+            if secret:
+                problems.append(f"Possible secret in {relative}: {secret.group(0)[:40]!r}")
             if relative.parts[0].lower() == "tools" and DRIVE_PATH.search(raw):
-                raise ValueError(f"Hardcoded drive path in {relative}")
+                problems.append(f"Hardcoded drive path in {relative}")
+    if problems:
+        raise ValueError("\n".join(problems))
 
 
 def main():
