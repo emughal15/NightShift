@@ -4,6 +4,8 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace NightShift
@@ -35,8 +37,9 @@ namespace NightShift
 
         /// Trim and re-layout one clip. Returns null when canceled.
         /// layoutPreview: optional still from the run (facecam-preview.jpg) shown when the file is already there.
+        /// renderPreview: given a facecam box, writes a new still (write_layout_preview) and returns its path.
         public static RecutChoice Recut(IWin32Window owner, Func<int, int> scale, string title, string layout,
-            string layoutPreview = null)
+            string layoutPreview = null, Func<string, CancellationToken, Task<string>> renderPreview = null)
         {
             using var dialog = Create("Re-cut clip");
             var content = Content(dialog, scale);
@@ -45,33 +48,39 @@ namespace NightShift
             content.Controls.Add(new Label { Text = "Move the start or end in seconds. Negative is earlier, positive is later.",
                 AutoSize = true, MaximumSize = new Size(scale(420), 0), Margin = new Padding(0, 0, 0, scale(8)) });
 
-            Image previewImage = null;
-            if (!string.IsNullOrWhiteSpace(layoutPreview) && File.Exists(layoutPreview))
+            Bitmap LoadStill(string path)
             {
-                try
-                {
-                    // Decode a detached bitmap so facecam-preview.jpg stays unlocked for Clipper.
-                    using (var stream = new MemoryStream(File.ReadAllBytes(layoutPreview)))
-                    using (var loaded = Image.FromStream(stream))
-                        previewImage = new Bitmap(loaded);
-                    var preview = new PictureBox
-                    {
-                        Image = previewImage, SizeMode = PictureBoxSizeMode.Zoom, Size = new Size(scale(120), scale(213)),
-                        Margin = new Padding(0, 0, 0, scale(10)), AccessibleName = "Layout preview"
-                    };
-                    preview.Disposed += (s, e) => previewImage?.Dispose();
-                    content.Controls.Add(preview);
-                    content.Controls.Add(new Label
-                    {
-                        Text = "Saved split preview from this run (facecam-preview.jpg).",
-                        AutoSize = true, MaximumSize = new Size(scale(420), 0), Margin = new Padding(0, 0, 0, scale(8))
-                    });
-                }
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+                // Decode a detached bitmap so facecam-preview.jpg stays unlocked for Clipper.
+                using var stream = new MemoryStream(File.ReadAllBytes(path));
+                using var loaded = Image.FromStream(stream);
+                return new Bitmap(loaded);
+            }
+
+            Bitmap savedImage = null;
+            Bitmap liveImage = null;
+            PictureBox preview = null;
+            if ((!string.IsNullOrWhiteSpace(layoutPreview) && File.Exists(layoutPreview)) || renderPreview != null)
+            {
+                try { savedImage = LoadStill(layoutPreview); }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
                 {
-                    previewImage?.Dispose();
-                    previewImage = null;
+                    savedImage?.Dispose();
+                    savedImage = null;
                 }
+                preview = new PictureBox
+                {
+                    Image = savedImage, SizeMode = PictureBoxSizeMode.Zoom, Size = new Size(scale(120), scale(213)),
+                    Margin = new Padding(0, 0, 0, scale(10)), AccessibleName = "Layout preview",
+                    Visible = savedImage != null
+                };
+                preview.Disposed += (s, e) => { savedImage?.Dispose(); liveImage?.Dispose(); };
+                content.Controls.Add(preview);
+                content.Controls.Add(new Label
+                {
+                    Text = "Split preview (facecam-preview.jpg). Editing the facecam box updates this still.",
+                    AutoSize = true, MaximumSize = new Size(scale(420), 0), Margin = new Padding(0, 0, 0, scale(8))
+                });
             }
 
             var grid = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Margin = new Padding(0, 0, 0, scale(10)) };
@@ -97,12 +106,80 @@ namespace NightShift
             Row("Facecam box", facecam);
             content.Controls.Add(grid);
             foreach (Control field in new Control[] { start, end, facecam }) DesktopStyle.FollowThemeNatively(field);
-            void Facecam() => facecam.Enabled = (string)layouts.SelectedItem == "split";
-            layouts.SelectedIndexChanged += (s, e) => Facecam();
-            Facecam();
-
             var problem = new Label { AutoSize = true, Tag = "error", MaximumSize = new Size(scale(420), 0), Visible = false };
             content.Controls.Add(problem);
+            void Facecam() => facecam.Enabled = (string)layouts.SelectedItem == "split";
+            void ShowSaved()
+            {
+                if (preview == null) return;
+                if (preview.Image != savedImage) preview.Image = savedImage;
+                liveImage?.Dispose();
+                liveImage = null;
+                preview.Visible = savedImage != null;
+            }
+            var debounce = new System.Windows.Forms.Timer { Interval = 400 };
+            CancellationTokenSource previewCts = null;
+            int generation = 0;
+            dialog.FormClosed += (s, e) =>
+            {
+                debounce.Stop();
+                previewCts?.Cancel();
+            };
+            dialog.Disposed += (s, e) => debounce.Dispose();
+            debounce.Tick += async (s, e) =>
+            {
+                debounce.Stop();
+                if (preview == null || renderPreview == null || dialog.IsDisposed) return;
+                int mine = ++generation;
+                previewCts?.Cancel();
+                previewCts = new CancellationTokenSource();
+                var token = previewCts.Token;
+                if ((string)layouts.SelectedItem != "split")
+                {
+                    ShowSaved();
+                    return;
+                }
+                string box;
+                try { box = ClipperTemplate.CheckFacecam(facecam.Text); }
+                catch (ArgumentException) { return; }   // keep the last still while the box is half typed
+                if (box == "auto")
+                {
+                    ShowSaved();
+                    return;
+                }
+                try
+                {
+                    string path = await renderPreview(box, token);
+                    if (mine != generation || token.IsCancellationRequested || dialog.IsDisposed) return;
+                    Bitmap next = LoadStill(path);
+                    if (next == null) return;
+                    var previous = liveImage;
+                    liveImage = next;
+                    preview.Image = liveImage;
+                    preview.Visible = true;
+                    previous?.Dispose();
+                    problem.Visible = false;
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
+                {
+                    if (mine != generation || dialog.IsDisposed) return;
+                    problem.Text = ex.Message;
+                    problem.Visible = true;
+                }
+            };
+            void Schedule()
+            {
+                if (renderPreview == null) return;
+                debounce.Stop();
+                debounce.Start();
+            }
+            facecam.TextChanged += (s, e) => Schedule();
+            layouts.SelectedIndexChanged += (s, e) => { Facecam(); Schedule(); };
+            Facecam();
+
             var buttons = Buttons(content, scale);
             var ok = Button(buttons, scale, "Re-cut", 90, DialogResult.None, true);
             var cancel = Button(buttons, scale, "Cancel", 82, DialogResult.Cancel);

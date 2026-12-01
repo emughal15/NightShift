@@ -1288,6 +1288,28 @@ def edit_source(folder, number, clip):
                        "Live clips keep it when Settings > Keep live footage for edits is on.")
 
 
+def preview_reedit(folder, number, ffmpeg, layout="fit", facecam=None, target=None,
+                   shift_start=0.0, shift_end=0.0, log=None):
+    """One still of a re-cut, using the same footage and time base as reedit. Does not write clips.json."""
+    log = log or say
+    if layout not in EDIT_LAYOUTS:
+        raise ClipperError("Re-cut layout must be " + ", ".join(EDIT_LAYOUTS) + ".")
+    folder = Path(folder)
+    clips = read_json(folder / "clips.json") if ready(folder / "clips.json") else []
+    if not 1 <= number <= len(clips) or clips[number - 1].get("deleted"):
+        raise ClipperError(f"Clip {number} isn't in this run.")
+    source, _words, start, end, _offset = edit_source(folder, number, clips[number - 1])
+    length = media_info(source, ffmpeg)[0]
+    new_start, new_end = max(0.0, start + shift_start), min(length, end + shift_end)
+    if new_end - new_start < 1:
+        raise ClipperError("The clip would be shorter than a second. Move the start and end further apart.")
+    box = facecam_box(facecam)
+    if layout == "split" and not isinstance(box, list):
+        raise ClipperError("Type a facecam box to preview split. auto keeps the saved still.")
+    at = new_start + min(0.2, (new_end - new_start) / 2)
+    return write_layout_preview(source, ffmpeg, at, layout, box if layout == "split" else None, target, log)
+
+
 def reedit(folder, number, ffmpeg, shift_start=0.0, shift_end=0.0, layout="fit", facecam=None, caption_style=None, log=None):
     """Re-render one finished clip with a new start, end or layout, in place of the old file."""
     log = log or say
@@ -1674,6 +1696,18 @@ def check_reedit(folder, ffmpeg):
             shutil.copyfile(clip_path(folder, index, clip["title"]), clip_path(run, index, clip["title"]))
         atomic_text(clip_path(run, 1, clips[0]["title"], fit_variant=True), "old fit variant")
         start, end = clips[0]["start"], clips[0]["end"]
+        still = run / "recut-preview.jpg"
+        preview_reedit(run, 1, ffmpeg, "split", "17,70,14,30", still, shift_start=0.5, shift_end=-0.5)
+        probe = command([ffmpeg, "-hide_banner", "-i", str(still), "-f", "null", "-"])
+        if probe.returncode or "1080x1920" not in probe.stderr:
+            raise ClipperError("Re-cut preview did not write a 1080x1920 still from source.mp4.")
+        try:
+            preview_reedit(run, 1, ffmpeg, "split", "auto", still)
+        except ClipperError as exc:
+            if "facecam box" not in str(exc):
+                raise
+        else:
+            raise ClipperError("Re-cut preview accepted auto instead of keeping the saved still.")
         target = reedit(run, 1, ffmpeg, shift_start=0.5, shift_end=-0.5, layout="horizontal")
         saved = read_json(run / "clips.json")[0]
         length = media_info(target, ffmpeg)[0]
@@ -1697,6 +1731,10 @@ def check_reedit(folder, ffmpeg):
         live[1].update(start=101.0, end=103.0)
         save_json(run / "clips.json", live)
         save_json(run / "moments" / "02.json", {"start": 1.0, "end": 3.0, "words": [], "offset": 100.0})
+        preview_reedit(run, 2, ffmpeg, "split", "10,60,20,30", still)
+        probe = command([ffmpeg, "-hide_banner", "-i", str(still), "-f", "null", "-"])
+        if probe.returncode or "1080x1920" not in probe.stderr:
+            raise ClipperError("Re-cut preview did not write a still from the kept moment.")
         reedit(run, 2, ffmpeg, shift_start=-0.5, layout="fit")
         saved = read_json(run / "clips.json")[1]
         if abs(saved["start"] - 100.5) > 1e-6 or abs(saved["end"] - 103.0) > 1e-6:
@@ -1890,9 +1928,21 @@ def main():
     parser.add_argument("--shift-end", type=float, default=0.0, help="with --reedit: seconds to move the end (negative = earlier)")
     parser.add_argument("--preview-layout", type=Path, metavar="JPG",
                         help="write one still of --layout/--facecam from --source at --at seconds")
+    parser.add_argument("--preview-reedit", type=Path, metavar="FOLDER",
+                        help="with --preview-layout and --number: still of that clip, no MP4 write")
     parser.add_argument("--source", type=Path, help="with --preview-layout: the source video")
     parser.add_argument("--at", type=float, default=0.0, help="with --preview-layout: source time in seconds")
     args = parser.parse_args()
+    if args.preview_reedit is not None:
+        if args.preview_layout is None or args.number is None:
+            raise ClipperError("Re-cut preview needs --preview-layout and --number.")
+        if not all(math.isfinite(n) and abs(n) <= 600 for n in (args.shift_start, args.shift_end)):
+            raise ClipperError("Re-cut preview shifts must be at most 600 seconds.")
+        target = preview_reedit(args.preview_reedit.resolve(), args.number, find_ffmpeg(args.ffmpeg),
+                                args.layout or "fit", args.facecam, args.preview_layout.resolve(),
+                                args.shift_start, args.shift_end)
+        say(f"RESULT: OK preview {target.name}")
+        return 0
     if args.preview_layout is not None:
         if args.source is None or not ready(args.source.resolve()):
             raise ClipperError("Layout preview needs --source pointing at a readable video.")

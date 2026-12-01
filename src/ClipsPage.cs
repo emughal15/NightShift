@@ -399,7 +399,49 @@ namespace NightShift
             if (deleting || combining != null || !CanDelete(run)) return;
             string layout = shown.Layout is "split" or "fit" ? shown.Layout : ClipLibrary.LayoutOf(run.Folder, clip.Number);
             string preview = Path.Combine(run.Folder, "facecam-preview.jpg");
-            var choice = ClipDialogs.Recut(this, S, clip.Title, layout, File.Exists(preview) ? preview : null);
+            bool hadPreview = File.Exists(preview);
+            string backup = Path.Combine(Path.GetTempPath(), "nightshift-recut-backup-" + Guid.NewGuid().ToString("N") + ".jpg");
+            string live = Path.Combine(Path.GetTempPath(), "nightshift-recut-" + Guid.NewGuid().ToString("N") + ".jpg");
+            ClipDialogs.RecutChoice choice = null;
+            try
+            {
+                if (hadPreview) File.Copy(preview, backup, true);
+                choice = ClipDialogs.Recut(this, S, clip.Title, layout, hadPreview ? preview : null,
+                    async (box, token) =>
+                    {
+                        var args = new List<string>
+                        {
+                            "--ffmpeg", ffmpegPath, "--preview-reedit", run.Folder,
+                            "--number", clip.Number.ToString(CultureInfo.InvariantCulture),
+                            "--layout", "split", "--facecam", box, "--preview-layout", live
+                        };
+                        await RunClipper(args, token);
+                        token.ThrowIfCancellationRequested();
+                        File.Copy(live, preview, true);                 // same file write_layout_preview uses for the run
+                        return preview;
+                    });
+            }
+            catch (Exception ex) when (IsActionError(ex))
+            {
+                choice = null;
+                if (!IsDisposed) ClipDialogs.Error(this, S, ex.Message);
+            }
+            finally
+            {
+                bool keep = choice != null && choice.Layout == "split" && choice.Facecam.Length > 0 &&
+                    !string.Equals(choice.Facecam, "auto", StringComparison.OrdinalIgnoreCase);
+                if (!keep)
+                {
+                    try
+                    {
+                        if (hadPreview && File.Exists(backup)) File.Copy(backup, preview, true);
+                        else if (!hadPreview && File.Exists(preview)) File.Delete(preview);
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+                }
+                try { File.Delete(live); } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+                try { File.Delete(backup); } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+            }
             if (choice == null || !CanDelete(run)) return;
             using var request = new CancellationTokenSource();
             combining = request;                                        // one long action at a time; Cancel stops it
