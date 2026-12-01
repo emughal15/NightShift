@@ -700,6 +700,10 @@ namespace NightShift
 
                 values["Layout"] = "fit";
                 Check(!template.Make(values)[0].Arguments.Contains("--caption"), template.Name + " should add no caption options at the defaults.");
+                Check(!template.Make(values)[0].Arguments.Contains("--no-hook"), template.Name + " should burn the hook banner unless it is switched off.");
+                cfg.HookBanner = false;
+                Check(template.Make(values)[0].Arguments.Contains("--no-hook"), template.Name + " should pass --no-hook when the banner is off.");
+                cfg.HookBanner = true;
                 cfg.CaptionStyle = "yellow";
                 cfg.CaptionPosition = "top";
                 cfg.CaptionKeywords = " W, let's go\"; rm ";

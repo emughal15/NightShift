@@ -421,7 +421,7 @@ namespace NightShift
                         token.ThrowIfCancellationRequested();
                         File.Copy(live, preview, true);                 // same file write_layout_preview uses for the run
                         return preview;
-                    });
+                    }, HookText(clip));
             }
             catch (Exception ex) when (IsActionError(ex))
             {
@@ -460,6 +460,7 @@ namespace NightShift
                     "--shift-end", choice.ShiftEnd.ToString(CultureInfo.InvariantCulture), "--layout", choice.Layout
                 };
                 if (choice.Facecam.Length > 0) args.AddRange(new[] { "--facecam", choice.Facecam });
+                args.Add("--hook-text=" + (choice.Hook ?? ""));
                 args.AddRange(captionArgs());
                 await RunClipper(args, request.Token);
                 selectedVariants.Remove(clip.FilePath);
@@ -487,6 +488,8 @@ namespace NightShift
                 }
             }
         }
+
+        static string HookText(LibraryClip clip) => clip.Hook ?? "";
 
         async Task RunClipper(IEnumerable<string> args, CancellationToken token, Action<string> progress = null)
         {
