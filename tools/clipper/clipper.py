@@ -694,6 +694,39 @@ def steady_face(faces_per_frame):
     return tuple(sorted(face[i] for face in best_hits)[len(best_hits) // 2] for i in range(4))
 
 
+def motion_map(gray):
+    """How much each pixel changes between samples (mean absolute difference, lightly blurred)."""
+    import cv2
+    import numpy as np
+
+    diffs = [cv2.absdiff(a, b).astype(np.float32) for a, b in zip(gray, gray[1:])]
+    return cv2.GaussianBlur(np.mean(diffs, axis=0), (9, 9), 0)
+
+
+def is_overlay(frames, box):
+    """True when the box sits on top of something that moves more than it does: a webcam over gameplay.
+    A tripod IRL stream or a still screen has no such contrast, so a face there is not a facecam."""
+    import cv2
+    import numpy as np
+
+    height, width = frames[0].shape[:2]
+    change = motion_map([cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in frames])
+    left, top = round(box[0] / 100 * width), round(box[1] / 100 * height)
+    right, bottom = round((box[0] + box[2]) / 100 * width), round((box[1] + box[3]) / 100 * height)
+    if right - left < 8 or bottom - top < 8:
+        return False
+    inside = np.zeros((height, width), bool)
+    inside[top:bottom, left:right] = True
+    ring = np.zeros((height, width), bool)                       # a band around the box, as wide as half the box
+    pad_x, pad_y = max(8, (right - left) // 2), max(8, (bottom - top) // 2)
+    ring[max(0, top - pad_y):min(height, bottom + pad_y), max(0, left - pad_x):min(width, right + pad_x)] = True
+    ring &= ~inside
+    if ring.sum() < 0.25 * inside.sum():
+        return False
+    quiet, busy = float(np.median(change[inside])), float(np.median(change[ring]))
+    return busy >= 6 and busy >= 1.8 * quiet + 2
+
+
 def webcam_box(frames, face):
     """Grow a face into its webcam box: snap to the overlay's border where there is one, else a typical framing."""
     import cv2
@@ -704,33 +737,63 @@ def webcam_box(frames, face):
     gray = [cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in frames]
     edges_x = np.min([np.abs(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)) for g in gray], axis=0)
     edges_y = np.min([np.abs(cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)) for g in gray], axis=0)
+    change = motion_map(gray)
     fx, fy, fw, fh = face
     cx, cy = fx + fw / 2, fy + fh / 2
 
     def clamp(value, high):
         return int(min(max(round(value), 0), high))
 
-    def border(near, far, default, vertical):
+    def border(near, far, default, vertical, outward):
         low, high = sorted((clamp(near, width if vertical else height), clamp(far, width if vertical else height)))
         if high - low < 3:
             return default
-        if vertical:
-            span = edges_x[clamp(cy - fh, height):clamp(cy + fh, height), low:high]
-            scores = span.mean(axis=0) if span.size else None
+        rows = slice(clamp(cy - fh, height), clamp(cy + fh, height))
+        cols = slice(clamp(cx - fw, width), clamp(cx + fw, width))
+        # First choice: where the quiet webcam meets the moving game. The room behind the streamer is as
+        # still as an overlay's frame line, so a still edge alone could be a shelf inside the camera.
+        gap, best, best_at = 6, 0.0, None
+        for at in range(low, high):
+            if vertical:
+                a = change[rows, max(0, at - gap):at]
+                b = change[rows, at:min(width, at + gap)]
+            else:
+                a = change[max(0, at - gap):at, cols]
+                b = change[at:min(height, at + gap), cols]
+            if not a.size or not b.size:
+                continue
+            inside, outside = (a, b) if outward > 0 else (b, a)
+            score = float(np.median(outside)) - float(np.median(inside))
+            if score > best:
+                best, best_at = score, at
+        if best_at is not None and best >= 6:
+            return best_at
+        # No moving game on this side: if the frame's edge is within reach and it's still all the way there,
+        # the cam reaches the edge. (Further away, a still menu would stretch the box across the screen.)
+        edge_in_reach = low == 0 if outward < 0 else high == (width if vertical else height)
+        if not edge_in_reach:
+            gap_span = change[0:0, 0:0]
+        elif vertical:
+            gap_span = change[rows, :clamp(default, width)] if outward < 0 else change[rows, clamp(default, width):]
         else:
-            span = edges_y[low:high, clamp(cx - fw, width):clamp(cx + fw, width)]
-            scores = span.mean(axis=1) if span.size else None
-        if scores is None or not len(scores):
-            return default
-        peak = int(np.argmax(scores))
-        if scores[peak] >= 30 and scores[peak] >= 3 * max(float(np.median(scores)), 1.0):
-            return low + peak
+            gap_span = change[:clamp(default, height), cols] if outward < 0 else change[clamp(default, height):, cols]
+        if gap_span.size and float(np.median(gap_span)) < 4:
+            return 0 if outward < 0 else (width if vertical else height)
+        # The game is still here too (a menu, a pause): a frame line drawn around the cam is the next best sign.
+        span = edges_x[rows, low:high] if vertical else edges_y[low:high, cols]
+        scores = (span.mean(axis=0) if vertical else span.mean(axis=1)) if span.size else None
+        if scores is not None and len(scores):
+            peak = int(np.argmax(scores))
+            if scores[peak] >= 30 and scores[peak] >= 3 * max(float(np.median(scores)), 1.0):
+                return low + peak
         return default
 
-    left = border(cx - 3.5 * fw, cx - 1.0 * fw, cx - 2.0 * fw, True)
-    right = border(cx + 1.0 * fw, cx + 3.5 * fw, cx + 2.0 * fw, True)
-    top = border(cy - 2.5 * fh, cy - 0.8 * fh, cy - 1.15 * fh, False)
-    bottom = border(cy + 0.9 * fh, cy + 3.0 * fh, cy + 1.45 * fh, False)
+    # Webcams are often several faces wide: search out to a fifth of the frame too, whichever is further.
+    reach_x, reach_y = max(4.5 * fw, 0.2 * width), max(3.0 * fh, 0.2 * height)
+    left = border(cx - reach_x, cx - 1.0 * fw, cx - 2.0 * fw, True, -1)
+    right = border(cx + 1.0 * fw, cx + reach_x, cx + 2.0 * fw, True, 1)
+    top = border(cy - reach_y, cy - 0.8 * fh, cy - 1.15 * fh, False, -1)
+    bottom = border(cy + 0.9 * fh, cy + reach_y, cy + 1.45 * fh, False, 1)
     # A webcam tucked into a corner touches the frame edge: snap a border that ends just short of it.
     left = 0 if left < 0.6 * fw else left
     top = 0 if top < 0.6 * fh else top
@@ -772,7 +835,13 @@ def detect_facecam(source, ffmpeg, clips, log=None):
     if len(frames) < 2:
         return None
     face = steady_face(find_faces(frames))
-    return webcam_box(frames, face) if face else None
+    if not face:
+        return None
+    box = webcam_box(frames, face)
+    if not is_overlay(frames, box):
+        log("The steady face isn't on a webcam overlay (an IRL or still shot). Using fit.")
+        return None
+    return box
 
 
 def resolve_facecam(source, folder, ffmpeg, clips, log=None):
@@ -811,7 +880,8 @@ def layout_filter(layout, box, ass_name):
     else:
         # fit and horizontal: the whole frame, with a blurred copy filling any bars
         width, height = frame_size(layout)
-        graph += ("[a]" + cover_frame(width // 4, height // 4) + f",boxblur=12:3,eq=brightness=-0.16,scale={width}:{height}[bg];"
+        graph += ("[a]" + cover_frame(width // 4, height // 4) + f",gblur=sigma=12,lutyuv=y=val*0.8,"  # LGPL filters: the bundled FFmpeg has no boxblur or eq
+                  f"scale={width}:{height}[bg];"
                   f"[b]scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fg];"
                   "[bg][fg]overlay=(W-w)/2:(H-h)/2")
     return graph + ",ass=" + ass_name + "[video]"
@@ -1540,6 +1610,14 @@ def check_facecam(folder):
     loose = webcam_box(noise, (460.0, 200.0, 40.0, 40.0))
     if not (loose[0] < 47 < loose[0] + loose[2] and loose[1] < 39 < loose[1] + loose[3]):
         raise ClipperError(f"With no border the facecam box {loose} did not frame the face.")
+    still = [np.full((540, 960, 3), 90, np.uint8) for _ in range(6)]           # a tripod IRL shot: nothing moves
+    webcam = []
+    for _ in range(6):                                                          # a quiet webcam over moving gameplay
+        frame = rng.integers(0, 255, (540, 960, 3), dtype=np.uint8)
+        frame[300:480, 0:200] = 90
+        webcam.append(frame)
+    if is_overlay(still, [0, 55.6, 20.8, 33.3]) or not is_overlay(webcam, [0, 55.6, 20.8, 33.3]):
+        raise ClipperError("The overlay check took a still shot for a webcam, or missed a webcam over gameplay.")
     if FACE_MODEL.is_file() and find_faces([np.zeros((540, 960, 3), np.uint8)]) != [[]]:
         raise ClipperError("The face model found a face in a blank frame.")
     say("Facecam auto-detect self-tests passed.")

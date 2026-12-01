@@ -164,9 +164,7 @@ try {
         foreach ($file in @('livewatch.py', 'metapost.py', 'autopost.py')) {
             Copy-Item -LiteralPath (Join-Path $proScripts $file) -Destination $scripts
         }
-        # The Pro setup guides the README points to: Reels, then YouTube Shorts and TikTok drafts
-        $reelsGuide = New-Item -ItemType Directory -Force -Path (Join-Path $stage 'tools\meta_reels')
-        Copy-Item -LiteralPath (Join-Path $repo 'pro\tools\meta_reels\SETUP.md') -Destination $reelsGuide
+        # The YouTube Shorts and TikTok drafts setup guide the README points to (Reels setup is in the public clipper README)
         $proDocs = New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs')
         Copy-Item -LiteralPath (Join-Path $repo 'pro\docs\autopost-setup.md') -Destination $proDocs
     }
@@ -238,7 +236,8 @@ try {
     & $python -B $audit notices $stage $pins
 
     $gitEmail = & git -C $repo config --default '' --get user.email
-    $emails = @($OwnerEmail) + @($gitEmail) | Where-Object { $_ } | Select-Object -Unique
+    # Always an array: splatting a lone string passes it one character per argument.
+    $emails = @(@($OwnerEmail) + @($gitEmail) | Where-Object { $_ } | Select-Object -Unique)
     & $buildExe -B $audit audit $stage $repo $env:USERPROFILE @emails
     & (Join-Path $repo 'tests\Test-Portable.ps1') -PackagedFolder $stage
     & $buildExe -B $audit audit $stage $repo $env:USERPROFILE @emails

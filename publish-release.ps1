@@ -38,15 +38,23 @@ function Build-Edition($EditionName, $ProFlag) {
             '--self-contained', 'true', '--artifacts-path', (Join-Path $work 'dotnet'), '--output', $stage,
             '-p:NightShiftPortable=true', '-p:NightShiftOwner=false', '-p:DebugType=None', '-p:DebugSymbols=false',
             '-p:SatelliteResourceLanguages=en', "-p:Version=$Version")
-        if ($ProFlag) { $publishArgs += '-p:NightShiftPro=true' }
+        # Say the edition every time: with pro\ checked out, a build left to default turns Pro on.
+        $publishArgs += if ($ProFlag) { '-p:NightShiftPro=true' } else { '-p:NightShiftPro=false' }
         dotnet @publishArgs | Out-Null
+        # The auto-updater beside NightShift.exe: without it no copy from this zip could ever update.
+        dotnet publish (Join-Path $repo 'NightShift.Updater.csproj') -c Release --artifacts-path (Join-Path $work 'dotnet-updater') `
+            --output $stage -p:DebugType=None -p:DebugSymbols=false "-p:Version=$Version" | Out-Null
+        if (-not (Test-Path -LiteralPath (Join-Path $stage 'NightShift.Updater.exe'))) { throw 'The updater was not published.' }
 
-        # The portable runtimes (Python, Node, FFmpeg) are already built by package.ps1
-        # We'll copy them from the existing portable build if available, or rebuild here
-        # For simplicity, let's copy from a pre-built package folder if it exists
+        # The portable runtimes (Python, Node, FFmpeg) and Clipper's scripts come from package.ps1's build.
         $existingStage = Join-Path $dist 'NightShift-Portable'
-        if (Test-Path -LiteralPath $existingStage) {
-            foreach ($folder in @('python', 'ffmpeg', 'node', 'LICENSES', 'tools')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $existingStage 'python\python.exe'))) {
+            throw "Run package.ps1 first: $existingStage has no bundled Python, and a zip without it can't clip."
+        }
+        & {
+            $folders = @('python', 'ffmpeg', 'node', 'LICENSES', 'tools')
+            if ($ProFlag) { $folders += 'docs' }                          # the Pro setup guides
+            foreach ($folder in $folders) {
                 $src = Join-Path $existingStage $folder
                 $dst = Join-Path $stage $folder
                 if (Test-Path -LiteralPath $src) {
@@ -59,6 +67,14 @@ function Build-Edition($EditionName, $ProFlag) {
                 $src = Join-Path $existingStage $file
                 $dst = Join-Path $stage $file
                 if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $dst -Force }
+            }
+            if (-not $ProFlag) {
+                # package.ps1 adds the Pro scripts and guides when pro\ is checked out: the free zip leaves them out.
+                foreach ($proFile in @('tools\clipper\livewatch.py', 'tools\clipper\metapost.py', 'tools\clipper\autopost.py',
+                                       'tools\meta_reels', 'docs')) {
+                    $path = Join-Path $stage $proFile
+                    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+                }
             }
         }
 

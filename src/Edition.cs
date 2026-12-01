@@ -8,7 +8,7 @@ namespace NightShift
     public static class Edition
     {
         /// Where people buy NightShift Pro (the Gumroad product page). Set this once the product exists.
-        public const string ProUrl = "https://gumroad.com/l/nightshift-pro";
+        public const string ProUrl = "https://mughaleb.gumroad.com/l/nightshift-pro";
         public const string ProPrice = "$19.99 a year";
         public const int TrialDays = 7;
 
