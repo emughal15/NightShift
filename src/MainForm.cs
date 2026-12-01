@@ -394,6 +394,7 @@ namespace NightShift
                 box.BackColor = p.TextBoxBack;
                 box.ForeColor = p.TextBoxFore;
                 box.BorderStyle = BorderStyle.None;
+                DesktopStyle.FollowThemeNatively(box);                  // dark scrollbars, also when the handle is made later or remade
             }
             jobLog.AccessibleName = "Job log";
             events.AccessibleName = "NightShift events";
