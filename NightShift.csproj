@@ -16,7 +16,7 @@
   <ItemGroup>
     <PackageReference Include="System.Management" Version="10.0.0" />    <Compile Include="src\*.cs" />
     <None Update="examples\*.*" CopyToOutputDirectory="PreserveNewest" Condition="'$(NightShiftPortable)' != 'true'" />
-    <None Update="tools\clipper\*.py;tools\clipper\requirements.txt;tools\clipper\README.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="'$(NightShiftPortable)' != 'true'" />
+    <None Update="tools\clipper\*.py;tools\clipper\*.onnx;tools\clipper\requirements.txt;tools\clipper\README.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="'$(NightShiftPortable)' != 'true'" />
   </ItemGroup>
   <!-- NightShift Pro (see Directory.Build.props): its code, and its scripts beside the free ones in tools\clipper -->
   <ItemGroup Condition="'$(NightShiftPro)' == 'true'">

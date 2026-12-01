@@ -1,4 +1,4 @@
-// Edition.cs - NightShift is open core: the free edition is this repository; NightShift Pro adds Live watch and Reels auto-post.
+// Edition.cs - NightShift is open core: the free edition is this repository; NightShift Pro adds Live watch and auto-post (Reels, YouTube Shorts, TikTok drafts).
 using System;
 using System.Diagnostics;
 using System.Windows.Forms;
@@ -44,6 +44,7 @@ namespace NightShift
 
         public const string LiveWatchPitch = "Live watch keeps an eye on up to three Twitch or YouTube streams while they're live, " +
             "spots the moments chat goes wild, and has a captioned vertical clip ready minutes later.";
-        public const string ReelsPitch = "Auto-post publishes the clips you choose to Instagram and Facebook Reels, best score first.";
+        public const string ReelsPitch = "Auto-post publishes the clips you choose to Instagram and Facebook Reels and YouTube Shorts, " +
+            "or sends them to your TikTok drafts, best score first.";
     }
 }

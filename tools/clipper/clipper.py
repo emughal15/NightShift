@@ -177,6 +177,14 @@ def media_info(source, ffmpeg):
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds), " Audio: " in result.stderr
 
 
+def video_size(source, ffmpeg):
+    result = command([ffmpeg, "-hide_banner", "-i", str(source)])
+    match = re.search(r" Video: [^\n]*?, (\d{2,5})x(\d{2,5})", result.stderr)
+    if not match:
+        raise ClipperError("FFmpeg could not read the video size of " + source.name + ".")
+    return int(match.group(1)), int(match.group(2))
+
+
 def whisper_model_path(name):
     from huggingface_hub import snapshot_download
     from tqdm.auto import tqdm
@@ -591,13 +599,19 @@ def center_crop():
 
 
 def add_layout_options(parser):
-    parser.add_argument("--layout", choices=("fit", "split", "crop", "both"), help="vertical layout (new runs default to fit)")
+    parser.add_argument("--layout", choices=("fit", "split", "crop", "both", "horizontal"),
+                        help="clip layout: vertical fit, split, crop or both, or horizontal 16:9 (new runs default to fit)")
     parser.add_argument("--facecam", help="facecam box as x,y,width,height percentages")
+    parser.add_argument("--caption-style", choices=tuple(CAPTION_STYLES), help="caption look (default bold)")
+    parser.add_argument("--caption-position", choices=CAPTION_POSITIONS, help="where captions sit (default auto, per layout)")
+    parser.add_argument("--caption-keywords", help="comma-separated words to colour when they're said")
 
 
 def facecam_box(value):
     if value is None:
         return None
+    if isinstance(value, str) and value.strip().lower() == "auto":
+        return "auto"  # found from the video when the first clip renders
     try:
         x, y, width, height = map(float, value.split(",") if isinstance(value, str) else value)
     except (ValueError, TypeError):
@@ -619,6 +633,165 @@ def layout_settings(layout, facecam, previous=None, log=None):
     return {"layout": layout, "facecam": box}
 
 
+def frame_size(layout):
+    """Output (width, height): 1920x1080 for the horizontal layout, 1080x1920 for every vertical one."""
+    return (1920, 1080) if layout == "horizontal" else (1080, 1920)
+
+
+FACE_MODEL = Path(__file__).with_name("face_detection_yunet_2023mar.onnx")  # OpenCV YuNet, Apache-2.0
+FACECAM_SAMPLES = 12
+
+
+def sample_frames(source, ffmpeg, times, width=960):
+    """BGR frames at these source times, scaled to a fixed width. Unreadable times are skipped."""
+    import numpy as np
+
+    source_width, source_height = video_size(source, ffmpeg)
+    height = max(2, round(source_height * width / source_width / 2) * 2)
+    frames = []
+    for at in times:
+        result = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", f"{max(0, at):.3f}",
+                                 "-i", str(source), "-frames:v", "1", "-vf", f"scale={width}:{height}", "-f", "rawvideo",
+                                 "-pix_fmt", "bgr24", "-"], stdin=subprocess.DEVNULL, capture_output=True)
+        if result.returncode == 0 and len(result.stdout) == width * height * 3:
+            frames.append(np.frombuffer(result.stdout, np.uint8).reshape(height, width, 3))
+    return frames
+
+
+def find_faces(frames, model=FACE_MODEL):
+    """Per frame, a list of (x, y, w, h) faces in pixels."""
+    import cv2
+
+    height, width = frames[0].shape[:2]
+    try:  # errors only: OpenCV's DNN engine warns about compute targets it doesn't use
+        cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+    except AttributeError:
+        pass
+    detector = cv2.FaceDetectorYN.create(str(model), "", (width, height), 0.7, 0.3, 50)
+    found = []
+    for frame in frames:
+        _, faces = detector.detect(frame)
+        found.append([tuple(float(n) for n in face[:4]) for face in (faces if faces is not None else [])
+                      if face[2] >= 12 and face[3] >= 12])
+    return found
+
+
+def steady_face(faces_per_frame):
+    """The face that sits in about the same spot in most frames: a facecam, not a moving game character."""
+    best, best_hits = None, []
+    for candidate in (face for faces in faces_per_frame for face in faces):
+        cx, cy = candidate[0] + candidate[2] / 2, candidate[1] + candidate[3] / 2
+        hits = []
+        for faces in faces_per_frame:
+            near = [face for face in faces if abs(face[0] + face[2] / 2 - cx) <= 0.6 * candidate[2] and
+                    abs(face[1] + face[3] / 2 - cy) <= 0.6 * candidate[3] and 0.6 <= face[2] / candidate[2] <= 1.6]
+            if near:
+                hits.append(max(near, key=lambda face: face[2]))
+        if (len(hits), candidate[2]) > (len(best_hits), best[2] if best else 0):
+            best, best_hits = candidate, hits
+    if len(best_hits) < max(2, math.ceil(0.5 * len(faces_per_frame))):
+        return None
+    return tuple(sorted(face[i] for face in best_hits)[len(best_hits) // 2] for i in range(4))
+
+
+def webcam_box(frames, face):
+    """Grow a face into its webcam box: snap to the overlay's border where there is one, else a typical framing."""
+    import cv2
+    import numpy as np
+
+    height, width = frames[0].shape[:2]
+    # Edges present in every frame belong to the overlay, not the moving game or person.
+    gray = [cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in frames]
+    edges_x = np.min([np.abs(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)) for g in gray], axis=0)
+    edges_y = np.min([np.abs(cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)) for g in gray], axis=0)
+    fx, fy, fw, fh = face
+    cx, cy = fx + fw / 2, fy + fh / 2
+
+    def clamp(value, high):
+        return int(min(max(round(value), 0), high))
+
+    def border(near, far, default, vertical):
+        low, high = sorted((clamp(near, width if vertical else height), clamp(far, width if vertical else height)))
+        if high - low < 3:
+            return default
+        if vertical:
+            span = edges_x[clamp(cy - fh, height):clamp(cy + fh, height), low:high]
+            scores = span.mean(axis=0) if span.size else None
+        else:
+            span = edges_y[low:high, clamp(cx - fw, width):clamp(cx + fw, width)]
+            scores = span.mean(axis=1) if span.size else None
+        if scores is None or not len(scores):
+            return default
+        peak = int(np.argmax(scores))
+        if scores[peak] >= 30 and scores[peak] >= 3 * max(float(np.median(scores)), 1.0):
+            return low + peak
+        return default
+
+    left = border(cx - 3.5 * fw, cx - 1.0 * fw, cx - 2.0 * fw, True)
+    right = border(cx + 1.0 * fw, cx + 3.5 * fw, cx + 2.0 * fw, True)
+    top = border(cy - 2.5 * fh, cy - 0.8 * fh, cy - 1.15 * fh, False)
+    bottom = border(cy + 0.9 * fh, cy + 3.0 * fh, cy + 1.45 * fh, False)
+    # A webcam tucked into a corner touches the frame edge: snap a border that ends just short of it.
+    left = 0 if left < 0.6 * fw else left
+    top = 0 if top < 0.6 * fh else top
+    right = width if width - right < 0.6 * fw else right
+    bottom = height if height - bottom < 0.6 * fh else bottom
+    left, right = max(0, left), min(width, right)
+    top, bottom = max(0, top), min(height, bottom)
+    box = [round(left / width * 100, 1), round(top / height * 100, 1),
+           round((right - left) / width * 100, 1), round((bottom - top) / height * 100, 1)]
+    box[2] = min(box[2], round(100 - box[0], 1))
+    box[3] = min(box[3], round(100 - box[1], 1))
+    return box
+
+
+def detect_facecam(source, ffmpeg, clips, log=None):
+    """A facecam box in percent, found from frames inside these clips, or None."""
+    log = log or say
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        log("Facecam auto-detect needs OpenCV (pip install opencv-python-headless). Using fit.")
+        return None
+    if not FACE_MODEL.is_file():
+        log(f"Facecam auto-detect needs {FACE_MODEL.name} beside clipper.py. Using fit.")
+        return None
+    windows = [(clip["start"], clip["end"]) for clip in clips if clip["end"] > clip["start"]]
+    total = sum(end - start for start, end in windows)
+    if not total:
+        return None
+    times = []
+    for i in range(FACECAM_SAMPLES):
+        at = (i + 0.5) * total / FACECAM_SAMPLES
+        for start, end in windows:
+            if at <= end - start:
+                times.append(start + at)
+                break
+            at -= end - start
+    frames = sample_frames(source, ffmpeg, times)
+    if len(frames) < 2:
+        return None
+    face = steady_face(find_faces(frames))
+    return webcam_box(frames, face) if face else None
+
+
+def resolve_facecam(source, folder, ffmpeg, clips, log=None):
+    """The run's automatic facecam box: found once, then reused for every clip so they all match."""
+    log = log or say
+    saved = folder / "facecam.json"
+    if ready(saved):
+        box = facecam_box(read_json(saved).get("box"))
+        if isinstance(box, list):
+            return box
+    box = detect_facecam(source, ffmpeg, clips, log)
+    if box is None:
+        log("No steady facecam found in this clip. Rendering it as fit.")
+        return None
+    save_json(saved, {"box": box})
+    log("Facecam found at " + ",".join(f"{n:g}" for n in box) + " (x,y,width,height %).")
+    return box
+
+
 def cover_frame(width, height):
     return (f"scale={width}:{height}:force_original_aspect_ratio=increase:force_divisible_by=2,"
             f"crop={width}:{height},setsar=1")
@@ -636,8 +809,10 @@ def layout_filter(layout, box, ass_name):
                   + cover_frame(1080, 640) + "[top];[b]" + cover_frame(1080, 1280)
                   + "[bottom];[top][bottom]vstack=inputs=2")
     else:
-        graph += ("[a]" + cover_frame(270, 480) + ",boxblur=12:3,eq=brightness=-0.16,scale=1080:1920[bg];"
-                  "[b]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fg];"
+        # fit and horizontal: the whole frame, with a blurred copy filling any bars
+        width, height = frame_size(layout)
+        graph += ("[a]" + cover_frame(width // 4, height // 4) + f",boxblur=12:3,eq=brightness=-0.16,scale={width}:{height}[bg];"
+                  f"[b]scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fg];"
                   "[bg][fg]overlay=(W-w)/2:(H-h)/2")
     return graph + ",ass=" + ass_name + "[video]"
 
@@ -656,6 +831,69 @@ Style: Caption,Arial Black,92,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
+
+
+# Same caption style, sized for a 1920x1080 frame
+ASS_HEADER_HORIZONTAL = (ASS_HEADER.replace("PlayResX: 1080", "PlayResX: 1920").replace("PlayResY: 1920", "PlayResY: 1080")
+                         .replace("Caption,Arial Black,92,", "Caption,Arial Black,76,").replace(",70,70,470,1", ",120,120,70,1"))
+
+# Caption presets. Colours are ASS &HBBGGRR. "dim" is how see-through the words not being said yet are.
+CAPTION_STYLES = {
+    "bold":   {"font": "Arial Black", "size": 92, "border": 1, "outline": 8, "shadow": 3, "box": "&H80000000",
+               "current": None, "dim": "&H45&", "keyword": "&H00D4FF&"},
+    "yellow": {"font": "Arial Black", "size": 92, "border": 1, "outline": 8, "shadow": 3, "box": "&H80000000",
+               "current": "&H00D4FF&", "dim": "&H00&", "keyword": "&H4CFF6A&"},
+    "boxed":  {"font": "Arial", "size": 80, "border": 3, "outline": 14, "shadow": 0, "box": "&H60000000",
+               "current": None, "dim": "&H45&", "keyword": "&H00D4FF&"},
+    "clean":  {"font": "Segoe UI Semibold", "size": 74, "border": 1, "outline": 4, "shadow": 1, "box": "&H80000000",
+               "current": None, "dim": "&H00&", "keyword": "&H00D4FF&"},
+    "off":    None,
+}
+CAPTION_POSITIONS = ("auto", "top", "middle", "bottom")
+# Said with feeling on stream. Words in CAPS and the user's own highlight words count too.
+HYPE_WORDS = {"insane", "insanely", "crazy", "clutch", "wow", "omg", "huge", "goat", "gg", "ez",
+              "unbelievable", "impossible", "noooo", "yooo"}
+
+
+def caption_settings(args=None):
+    """The caption options of a run, with defaults for old jobs and callers that don't set them."""
+    style = getattr(args, "caption_style", None) or "bold"
+    position = getattr(args, "caption_position", None) or "auto"
+    raw = getattr(args, "caption_keywords", None) or ""
+    keywords = sorted({caption_key(word) for word in re.split(r"[,;]", raw) if caption_key(word)})
+    return {"style": style if style in CAPTION_STYLES else "bold",
+            "position": position if position in CAPTION_POSITIONS else "auto", "keywords": keywords}
+
+
+def caption_key(text):
+    return re.sub(r"[^\w]", "", text.casefold())
+
+
+def is_keyword(text, keywords):
+    letters = re.sub(r"[^A-Za-z]", "", text)
+    return caption_key(text) in keywords or (len(letters) >= 2 and letters.isupper())
+
+
+def ass_header(layout, style):
+    frame = frame_size(layout)
+    s = CAPTION_STYLES[style]
+    horizontal = layout == "horizontal"
+    size = round(s["size"] * (76 / 92 if horizontal else 1))
+    margins = "120,120,70" if horizontal else "70,70,470"
+    header = ASS_HEADER.replace("PlayResX: 1080", f"PlayResX: {frame[0]}").replace("PlayResY: 1920", f"PlayResY: {frame[1]}")
+    line = (f"Style: Caption,{s['font']},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,{s['box']},-1,0,0,0,100,100,0,0,"
+            f"{s['border']},{s['outline']},{s['shadow']},2,{margins},1")
+    return header.replace(ASS_HEADER.splitlines()[9], line)
+
+
+def caption_position(layout, position):
+    if position == "auto":
+        return {"fit": r"{\an8\pos(540,1290)}", "split": r"{\an5\pos(540,640)}",
+                "horizontal": r"{\an2\pos(960,1010)}"}.get(layout, "")
+    width, height = frame_size(layout)
+    x = width // 2
+    return {"top": rf"{{\an8\pos({x},{round(height * 0.08)})}}", "middle": rf"{{\an5\pos({x},{height // 2})}}",
+            "bottom": rf"{{\an2\pos({x},{round(height * (0.935 if layout == 'horizontal' else 0.86))})}}"}[position]
 
 
 def ass_time(seconds):
@@ -678,12 +916,27 @@ def caption_groups(words):
         yield group
 
 
-def write_ass(path, words, start, end, layout="crop"):
+def write_ass(path, words, start, end, layout="crop", caption_style=None):
     def safe_text(text):
         return text.translate(str.maketrans({"\\": "＼", "{": "｛", "}": "｝", "\n": " ", "\r": " "}))
 
+    settings = caption_style or caption_settings()
+    style = CAPTION_STYLES[settings["style"]]
+    if style is None:                                 # captions off: an empty script burns in nothing
+        atomic_text(path, ass_header(layout, "bold"))
+        return
+    keywords = set(settings["keywords"]) | HYPE_WORDS
+    plain = settings == caption_settings()            # the original look, kept byte for byte
+
+    def word_tags(word, current):
+        if plain:
+            return r"{\1a&H00&}" if current else r"{\1a&H45&}"
+        colour = (style["keyword"] if is_keyword(word["text"], keywords) else
+                  style["current"] if current and style["current"] else "&HFFFFFF&")
+        return rf"{{\1a{'&H00&' if current else style['dim']}\1c{colour}}}"
+
     selected = [word for word in words if word["end"] > start and word["start"] < end]
-    position = {"fit": r"{\an8\pos(540,1290)}", "split": r"{\an5\pos(540,640)}"}.get(layout, "")
+    position = caption_position(layout, settings["position"])
     events = []
     for group in caption_groups(selected):
         labels = [safe_text(word["text"]) for word in group]
@@ -694,10 +947,11 @@ def write_ass(path, words, start, end, layout="crop"):
             first, last = ass_time(a - start), ass_time(b - start)
             if b <= a or first == last:
                 continue
-            text = " ".join((r"{\1a&H00&}" if i == index else r"{\1a&H45&}") + label
-                            for i, label in enumerate(labels))
+            text = " ".join(word_tags(group[i], i == index) + label for i, label in enumerate(labels))
             events.append(f"Dialogue: 0,{first},{last},Caption,,0,0,0,,{position}{text}\n")
-    atomic_text(path, ASS_HEADER + "".join(events))
+    header = ((ASS_HEADER_HORIZONTAL if layout == "horizontal" else ASS_HEADER) if plain
+              else ass_header(layout, settings["style"]))
+    atomic_text(path, header + "".join(events))
 
 
 def clip_path(folder, index, title, fit_variant=False):
@@ -757,13 +1011,14 @@ VIDEO_ENCODERS = [  # NVIDIA and AMD first, then software H.264 encoders
 ]
 
 
-def render_variant(source, ffmpeg, clip, words, captions, ass_name, target, temporary, layout, facecam, encoders, quiet=False, log=None):
+def render_variant(source, ffmpeg, clip, words, captions, ass_name, target, temporary, layout, facecam, encoders, quiet=False, log=None,
+                   caption_style=None):
     log = log or say
     if ready(target):
         log(f"Using saved {target.name}")
         return
     start, end = clip["start"], clip["end"]
-    write_ass(captions / ass_name, words, start, end, layout)
+    write_ass(captions / ass_name, words, start, end, layout, caption_style)
     render = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-ss", f"{start:.3f}", "-i", str(source), "-t", f"{end-start:.3f}",
@@ -786,7 +1041,8 @@ def render_variant(source, ffmpeg, clip, words, captions, ass_name, target, temp
             log(f"{name} could not encode. Trying {encoders[0][0]}. " + one_line(result.stderr)[:200])
 
 
-def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=None, temporary=None, layout="fit", facecam=None, log=None):
+def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=None, temporary=None, layout="fit", facecam=None, log=None,
+                 caption_style=None):
     log = log or say
     captions = folder / "captions"
     captions.mkdir(exist_ok=True)
@@ -796,6 +1052,11 @@ def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=N
         encoders = list(VIDEO_ENCODERS)  # drop an encoder after its first failure
     settings = layout_settings(layout, facecam, log=log)
     layout = settings["layout"]
+    fell_back = False
+    if settings["facecam"] == "auto":
+        settings["facecam"] = resolve_facecam(source, folder, ffmpeg, [c for c in clips if not c.get("deleted")], log)
+        if settings["facecam"] is None:
+            layout, fell_back = "fit", layout == "both"
     outputs = []
     for index, clip in enumerate(clips, first_index):
         target = clip_path(folder, index, clip["title"])
@@ -805,11 +1066,11 @@ def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=N
         if layout == "both":
             fit = clip_path(folder, index, clip["title"], fit_variant=True)
             render_variant(source, ffmpeg, clip, words, captions, f"{index:02d}.ass", target, temporary,
-                           "split", settings["facecam"], encoders, log=log)
+                           "split", settings["facecam"], encoders, log=log, caption_style=caption_style)
             clip["variants"] = ["split"]
             try:
                 render_variant(source, ffmpeg, clip, words, captions, f"{index:02d}-fit.ass", fit, temporary,
-                               "fit", None, list(encoders), quiet=True, log=log)
+                               "fit", None, list(encoders), quiet=True, log=log, caption_style=caption_style)
             except (ClipperError, OSError, subprocess.SubprocessError) as exc:
                 try:
                     temporary.unlink(missing_ok=True)
@@ -820,9 +1081,77 @@ def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=N
                 clip["variants"].append("fit")
         else:
             render_variant(source, ffmpeg, clip, words, captions, f"{index:02d}.ass", target, temporary,
-                           layout, settings["facecam"], encoders, log=log)
+                           layout, settings["facecam"], encoders, log=log, caption_style=caption_style)
+            if fell_back:
+                clip["variants"] = ["fit"]  # a "both" run with no facecam found: this one clip is fit only
         log(f"Clip {index}/{first_index + len(clips) - 1}")  # only advance after the MP4 is in place
     return outputs
+
+
+EDIT_LAYOUTS = ("fit", "split", "crop", "horizontal")
+
+
+def edit_source(folder, number, clip):
+    """The footage a clip can be re-cut from: (video, words, start, end, offset), with offset turning
+    times in that video into the times saved in clips.json."""
+    moment, info = folder / "moments" / f"{number:02d}.mp4", folder / "moments" / f"{number:02d}.json"
+    if ready(moment) and ready(info):              # a live clip whose raw moment was kept
+        saved = read_json(info)
+        return moment, saved.get("words", []), float(saved["start"]), float(saved["end"]), float(saved["offset"])
+    source = folder / "source.mp4"
+    if ready(source):                              # a video-link run keeps its download
+        transcript = folder / "transcript.json"
+        words = read_json(transcript).get("words", []) if ready(transcript) else []
+        return source, words, float(clip["start"]), float(clip["end"]), 0.0
+    raise ClipperError("This clip's original footage wasn't kept, so it can't be re-cut. "
+                       "Live clips keep it when Settings > Keep live footage for edits is on.")
+
+
+def reedit(folder, number, ffmpeg, shift_start=0.0, shift_end=0.0, layout="fit", facecam=None, caption_style=None, log=None):
+    """Re-render one finished clip with a new start, end or layout, in place of the old file."""
+    log = log or say
+    if layout not in EDIT_LAYOUTS:
+        raise ClipperError("Re-cut layout must be " + ", ".join(EDIT_LAYOUTS) + ".")
+    with lock_output(folder):
+        details = folder / "clips.json"
+        clips = read_json(details) if ready(details) else []
+        if not 1 <= number <= len(clips) or clips[number - 1].get("deleted"):
+            raise ClipperError(f"Clip {number} isn't in this run.")
+        clip = clips[number - 1]
+        source, words, start, end, offset = edit_source(folder, number, clip)
+        length = media_info(source, ffmpeg)[0]
+        new_start, new_end = max(0.0, start + shift_start), min(length, end + shift_end)
+        if new_end - new_start < 1:
+            raise ClipperError("The clip would be shorter than a second. Move the start and end further apart.")
+        if new_end - new_start > 600:
+            raise ClipperError("Re-cut clips can be at most 10 minutes long.")
+        box = facecam_box(facecam)
+        if layout == "split":
+            if box == "auto" or box is None:
+                box = resolve_facecam(source, folder, ffmpeg, [{"start": new_start, "end": new_end}], log)
+            if box is None:
+                raise ClipperError("No facecam was found. Type a facecam box, or pick another layout.")
+        recut = {**clip, "start": new_start, "end": new_end}
+        target = clip_path(folder, number, clip["title"])
+        work = folder / ".recut"
+        work.mkdir(exist_ok=True)
+        rendered = work / f"{number:02d}.mp4"
+        rendered.unlink(missing_ok=True)
+        captions = folder / "captions"
+        captions.mkdir(exist_ok=True)
+        log(f"Re-cutting clip {number} as {layout}: {time_label(new_start + offset)}–{time_label(new_end + offset)}")
+        try:
+            render_variant(source, ffmpeg, recut, words, captions, f"{number:02d}.ass", rendered, work / ".in-progress.mp4",
+                           layout, box if layout == "split" else None, list(VIDEO_ENCODERS), log=log,
+                           caption_style=caption_style)
+            rendered.replace(target)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        clip_path(folder, number, clip["title"], fit_variant=True).unlink(missing_ok=True)  # the old pair's other half
+        clip.update(start=round(new_start + offset, 3), end=round(new_end + offset, 3), variants=[layout], edited=True)
+        save_json(details, clips)
+        write_review(folder / "review.html", clips, [clip_path(folder, i, c["title"]) for i, c in enumerate(clips, 1)])
+    return target
 
 
 def write_review(path, clips, outputs):
@@ -865,7 +1194,7 @@ def write_review(path, clips, outputs):
   h1 { margin: 0 0 20px; font-size: 2rem; }
   main { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr)); gap: 18px; }
   article { overflow: hidden; background: #1b1f28; border: 1px solid #353b48; border-radius: 14px; }
-  video { width: 100%; max-height: 55vh; aspect-ratio: 9/16; display: block; background: #08090d; }
+  video { width: 100%; max-height: 55vh; aspect-ratio: auto 9/16; display: block; background: #08090d; }
   .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 8px; text-align: center; }
   .details { padding: 16px; overflow-wrap: anywhere; }
   h2 { margin: 0; font-size: 1.15rem; }
@@ -913,14 +1242,16 @@ def combine(output, inputs, ffmpeg, temporary=None):
     durations = []
     filters = []
     render = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    width, height = video_size(inputs[0], ffmpeg)
+    width, height = (1920, 1080) if width > height else (1080, 1920)  # the joined video takes the first clip's shape
     for index, path in enumerate(inputs):
         duration, has_audio = media_info(path, ffmpeg)
         if duration <= 0:
             raise ClipperError("A selected clip has no playable duration: " + path.name)
         durations.append(duration)
         render += ["-i", str(path)]
-        filters.append(f"[{index}:v:0]fps=30,scale=1080:1920:force_original_aspect_ratio=decrease:"
-                       "force_divisible_by=2,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,"
+        filters.append(f"[{index}:v:0]fps=30,scale={width}:{height}:force_original_aspect_ratio=decrease:"
+                       f"force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
                        f"setsar=1,format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{index}]")
         audio = (f"[{index}:a:0]aresample=48000,aformat=channel_layouts=stereo,apad"
                  if has_audio else "anullsrc=r=48000:cl=stereo")
@@ -1001,7 +1332,7 @@ def pipeline(args, folder, ffmpeg, self_test=False):
 
         say("Step 4/5 render")
         try:
-            outputs = render_clips(source, folder, ffmpeg, clips, words, **layout)
+            outputs = render_clips(source, folder, ffmpeg, clips, words, **layout, caption_style=caption_settings(args))
         finally:
             if layout["layout"] == "both":
                 save_json(picks_file, clips)
@@ -1024,7 +1355,10 @@ def pipeline(args, folder, ffmpeg, self_test=False):
             check_fixture(ffmpeg, clips, outputs, review, args.min, args.max)
             check_library_tools(ffmpeg, clips, outputs, folder)
             check_layouts(source, ffmpeg, clips[0], words, folder)
+            check_captions(folder)
+            check_facecam(folder)
             check_both_layout(source, ffmpeg, clips[0], words, folder)
+            check_reedit(folder, ffmpeg)
         result = f"RESULT: OK {len(outputs)} clips"
         atomic_text(folder / "result.txt", result + "\n")
         return result
@@ -1108,7 +1442,8 @@ def check_layouts(source, ffmpeg, clip, words, folder):
         for name, layout, box, caption in (("fit", "fit", None, r"\pos(540,1290)"),
                                             ("split", "split", "17,70,14,30", r"\pos(540,640)"),
                                             ("crop", "crop", None, None),
-                                            ("invalid-split", "split", "95,10,15,10", r"\pos(540,1290)")):
+                                            ("invalid-split", "split", "95,10,15,10", r"\pos(540,1290)"),
+                                            ("horizontal", "horizontal", None, r"\pos(960,1010)")):
             target = Path(work) / name
             target.mkdir()
             fixture_words = [*words, {"start": sample["start"], "end": sample["start"] + 0.5, "text": "Layout"}]
@@ -1116,10 +1451,125 @@ def check_layouts(source, ffmpeg, clip, words, folder):
             output, = render_clips(source, target, ffmpeg, [sample], fixture_words, encoders=encoders, layout=layout, facecam=box)
             probe = command([ffmpeg, "-hide_banner", "-i", str(output), "-frames:v", "1", "-f", "null", "-"])
             ass = (target / "captions" / "01.ass").read_text(encoding="utf-8")
-            if (probe.returncode or "1080x1920" not in probe.stderr or " Audio: " not in probe.stderr or
-                    (caption not in ass if caption else r"\pos(" in ass)):
+            size = "1920x1080" if layout == "horizontal" else "1080x1920"
+            if (probe.returncode or size not in probe.stderr or " Audio: " not in probe.stderr or
+                    (caption not in ass if caption else r"\pos(" in ass) or
+                    (layout == "horizontal") != ("PlayResX: 1920" in ass)):
                 raise ClipperError(f"Layout self-test failed for {name}.")
-    say("Fit, split, crop and invalid-facecam fallback self-tests passed.")
+            if layout == "horizontal":
+                joined = Path(work) / "horizontal-joined.mp4"
+                combine(joined, [output, output], ffmpeg)
+                if video_size(joined, ffmpeg) != (1920, 1080):
+                    raise ClipperError("Combining horizontal clips did not keep them 1920x1080.")
+    say("Fit, split, crop, horizontal and invalid-facecam fallback self-tests passed.")
+
+
+def check_reedit(folder, ffmpeg):
+    """Re-cut a finished clip from source.mp4, then a live-style clip from its kept moment."""
+    with tempfile.TemporaryDirectory(prefix="reedit-fixture-", dir=folder) as work:
+        run = Path(work)
+        for name in ("source.mp4", "transcript.json", "clips.json"):
+            shutil.copyfile(folder / name, run / name)
+        clips = read_json(run / "clips.json")
+        (run / "clips").mkdir()
+        for index, clip in enumerate(clips, 1):
+            shutil.copyfile(clip_path(folder, index, clip["title"]), clip_path(run, index, clip["title"]))
+        atomic_text(clip_path(run, 1, clips[0]["title"], fit_variant=True), "old fit variant")
+        start, end = clips[0]["start"], clips[0]["end"]
+        target = reedit(run, 1, ffmpeg, shift_start=0.5, shift_end=-0.5, layout="horizontal")
+        saved = read_json(run / "clips.json")[0]
+        length = media_info(target, ffmpeg)[0]
+        if (video_size(target, ffmpeg) != (1920, 1080) or abs(saved["start"] - (start + 0.5)) > 1e-6 or
+                abs(saved["end"] - (end - 0.5)) > 1e-6 or saved["variants"] != ["horizontal"] or
+                abs(length - (end - start - 1)) > 0.2 or clip_path(run, 1, clips[0]["title"], fit_variant=True).exists() or
+                quote(target.name) not in (run / "review.html").read_text(encoding="utf-8")):
+            raise ClipperError("Re-cutting a clip from source.mp4 gave the wrong times, size or review.")
+        for bad in (dict(shift_start=end - start, shift_end=0), dict(shift_start=0, shift_end=0, layout="both")):
+            try:
+                reedit(run, 1, ffmpeg, **bad)
+            except ClipperError:
+                continue
+            raise ClipperError("Re-cut accepted an empty clip or an unknown layout.")
+
+        # A live clip: its moment starts 100 s into the stream, and the clip is 1-3 s into the moment.
+        (run / "source.mp4").replace(run / "moments.mp4")
+        (run / "moments").mkdir()
+        (run / "moments.mp4").replace(run / "moments" / "02.mp4")
+        live = read_json(run / "clips.json")
+        live[1].update(start=101.0, end=103.0)
+        save_json(run / "clips.json", live)
+        save_json(run / "moments" / "02.json", {"start": 1.0, "end": 3.0, "words": [], "offset": 100.0})
+        reedit(run, 2, ffmpeg, shift_start=-0.5, layout="fit")
+        saved = read_json(run / "clips.json")[1]
+        if abs(saved["start"] - 100.5) > 1e-6 or abs(saved["end"] - 103.0) > 1e-6:
+            raise ClipperError("Re-cutting a live clip from its kept moment gave the wrong stream times.")
+        try:
+            reedit(run, 1, ffmpeg)                         # clip 1's source is gone now
+        except ClipperError as exc:
+            if "wasn't kept" not in str(exc):
+                raise
+        else:
+            raise ClipperError("Re-cut ran without any original footage.")
+    say("Re-cut self-tests passed.")
+
+
+def check_facecam(folder):
+    try:
+        import numpy as np
+        import cv2  # noqa: F401
+    except ImportError:
+        say("Facecam self-test skipped: OpenCV is not installed.")
+        return
+    rng = np.random.default_rng(7)
+    frames = []
+    for _ in range(8):
+        frame = rng.integers(0, 255, (540, 960, 3), dtype=np.uint8)  # the game: different every frame
+        frame[300:480, 0:200] = rng.integers(40, 120, (180, 200, 3), dtype=np.uint8)  # the person moves too
+        frame[300:303, 0:203] = frame[477:480, 0:203] = 255             # the overlay's border never does
+        frame[300:480, 200:203] = 255
+        frames.append(frame)
+    face = (70.0, 340.0, 50.0, 60.0)
+    detections = [[face, (rng.uniform(300, 900), rng.uniform(0, 400), 40.0, 40.0)] for _ in range(6)] + [[], []]
+    if steady_face(detections) != face or steady_face([[face], [], [], []]) is not None:
+        raise ClipperError("The facecam picker chose a moving face, or trusted a face seen only once.")
+    box = webcam_box(frames, face)
+    expected = [0, 55.6, 20.8, 33.3]
+    if any(abs(a - b) > 1.0 for a, b in zip(box, expected)):
+        raise ClipperError(f"The facecam box {box} missed the overlay border {expected}.")
+    noise = [rng.integers(0, 255, (540, 960, 3), dtype=np.uint8) for _ in range(4)]  # a cut-out head: no border
+    loose = webcam_box(noise, (460.0, 200.0, 40.0, 40.0))
+    if not (loose[0] < 47 < loose[0] + loose[2] and loose[1] < 39 < loose[1] + loose[3]):
+        raise ClipperError(f"With no border the facecam box {loose} did not frame the face.")
+    if FACE_MODEL.is_file() and find_faces([np.zeros((540, 960, 3), np.uint8)]) != [[]]:
+        raise ClipperError("The face model found a face in a blank frame.")
+    say("Facecam auto-detect self-tests passed.")
+
+
+def check_captions(folder):
+    from types import SimpleNamespace
+
+    words = [{"start": 0.0, "end": 0.4, "text": "that"}, {"start": 0.5, "end": 0.9, "text": "was"},
+             {"start": 1.0, "end": 1.4, "text": "INSANE"}, {"start": 1.5, "end": 1.9, "text": "Kappa!"}]
+    with tempfile.TemporaryDirectory(prefix="caption-fixture-", dir=folder) as work:
+        path = Path(work) / "test.ass"
+        write_ass(path, words, 0, 2, "fit")
+        plain = path.read_text(encoding="utf-8")
+        if not plain.startswith(ASS_HEADER) or r"\1c" in plain:
+            raise ClipperError("The default captions changed.")
+        style = caption_settings(SimpleNamespace(caption_style="yellow", caption_position="top", caption_keywords="kappa, ;"))
+        if style != {"style": "yellow", "position": "top", "keywords": ["kappa"]}:
+            raise ClipperError("Caption settings were not read correctly: " + repr(style))
+        write_ass(path, words, 0, 2, "horizontal", style)
+        text = path.read_text(encoding="utf-8")
+        lines = [line for line in text.splitlines() if line.startswith("Dialogue:")]
+        if ("PlayResX: 1920" not in text or r"\an8\pos(960,86)" not in text or len(lines) != 4 or
+                r"\1a&H00&\1c&H00D4FF&}that" not in lines[0] or text.count(r"\1c&H4CFF6A&}INSANE") != 4 or
+                text.count(r"\1c&H4CFF6A&}Kappa!") != 4):
+            raise ClipperError("Yellow captions did not colour the spoken word, CAPS and highlight words.")
+        write_ass(path, words, 0, 2, "split", caption_settings(SimpleNamespace(caption_style="off")))
+        if "Dialogue:" in path.read_text(encoding="utf-8"):
+            raise ClipperError("Captions set to off still wrote captions.")
+    say("Caption style self-tests passed.")
 
 
 def check_both_layout(source, ffmpeg, clip, words, folder):
@@ -1208,7 +1658,18 @@ def main():
     parser.add_argument("--rebuild-review", type=Path, metavar="FOLDER")
     parser.add_argument("--combine", nargs="+", type=Path, metavar="MP4")
     parser.add_argument("--combine-temp", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--reedit", type=Path, metavar="FOLDER", help="re-cut one finished clip of this run")
+    parser.add_argument("--number", type=int, help="with --reedit: the clip number")
+    parser.add_argument("--shift-start", type=float, default=0.0, help="with --reedit: seconds to move the start (negative = earlier)")
+    parser.add_argument("--shift-end", type=float, default=0.0, help="with --reedit: seconds to move the end (negative = earlier)")
     args = parser.parse_args()
+    if args.reedit is not None:
+        if args.number is None or not all(math.isfinite(n) and abs(n) <= 600 for n in (args.shift_start, args.shift_end)):
+            raise ClipperError("Re-cut needs --number and shifts of at most 600 seconds.")
+        target = reedit(args.reedit.resolve(), args.number, find_ffmpeg(args.ffmpeg), args.shift_start, args.shift_end,
+                        args.layout or "fit", args.facecam, caption_settings(args))
+        say(f"RESULT: OK re-cut {target.name}")
+        return 0
     if args.rebuild_review is not None:
         rebuild_review(args.rebuild_review.resolve())
         say("RESULT: OK review rebuilt")

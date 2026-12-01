@@ -31,6 +31,73 @@ namespace NightShift
             return dialog.ShowDialog(owner);
         }
 
+        public sealed record RecutChoice(double ShiftStart, double ShiftEnd, string Layout, string Facecam);
+
+        /// Trim and re-layout one clip. Returns null when canceled.
+        public static RecutChoice Recut(IWin32Window owner, Func<int, int> scale, string title, string layout)
+        {
+            using var dialog = Create("Re-cut clip");
+            var content = Content(dialog, scale);
+            content.Controls.Add(new Label { Text = title, AutoSize = true, UseMnemonic = false, MaximumSize = new Size(scale(420), 0),
+                Font = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold), Margin = new Padding(0, 0, 0, scale(10)) });
+            content.Controls.Add(new Label { Text = "Move the start or end in seconds. Negative is earlier, positive is later.",
+                AutoSize = true, MaximumSize = new Size(scale(420), 0), Margin = new Padding(0, 0, 0, scale(8)) });
+
+            var grid = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Margin = new Padding(0, 0, 0, scale(10)) };
+            NumericUpDown Seconds(string name) => new NumericUpDown
+            {
+                Minimum = -120, Maximum = 120, DecimalPlaces = 1, Increment = 0.5m, Width = scale(90), AccessibleName = name,
+                TextAlign = HorizontalAlignment.Right
+            };
+            var start = Seconds("Move start (seconds)");
+            var end = Seconds("Move end (seconds)");
+            var layouts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = scale(150), AccessibleName = "Layout" };
+            layouts.Items.AddRange(new object[] { "fit", "split", "horizontal", "crop" });
+            layouts.SelectedItem = layouts.Items.Contains(layout) ? layout : "fit";
+            var facecam = new TextBox { Width = scale(150), Text = "auto", AccessibleName = "Facecam box", PlaceholderText = "auto or 17,70,14,30" };
+            void Row(string label, Control field)
+            {
+                grid.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, scale(6), scale(10), scale(6)) });
+                grid.Controls.Add(field);
+            }
+            Row("Move start", start);
+            Row("Move end", end);
+            Row("Layout", layouts);
+            Row("Facecam box", facecam);
+            content.Controls.Add(grid);
+            foreach (Control field in new Control[] { start, end, facecam }) DesktopStyle.FollowThemeNatively(field);
+            void Facecam() => facecam.Enabled = (string)layouts.SelectedItem == "split";
+            layouts.SelectedIndexChanged += (s, e) => Facecam();
+            Facecam();
+
+            var problem = new Label { AutoSize = true, Tag = "error", MaximumSize = new Size(scale(420), 0), Visible = false };
+            content.Controls.Add(problem);
+            var buttons = Buttons(content, scale);
+            var ok = Button(buttons, scale, "Re-cut", 90, DialogResult.None, true);
+            var cancel = Button(buttons, scale, "Cancel", 82, DialogResult.Cancel);
+            dialog.AcceptButton = ok;
+            dialog.CancelButton = cancel;
+            RecutChoice choice = null;
+            ok.Click += (s, e) =>
+            {
+                string chosen = (string)layouts.SelectedItem;
+                string box = "";
+                try
+                {
+                    if (chosen == "split") box = ClipperTemplate.CheckFacecam(facecam.Text);
+                }
+                catch (ArgumentException ex)
+                {
+                    problem.Text = ex.Message;
+                    problem.Visible = true;
+                    return;
+                }
+                choice = new RecutChoice((double)start.Value, (double)end.Value, chosen, box);
+                dialog.DialogResult = DialogResult.OK;
+            };
+            return dialog.ShowDialog(owner) == DialogResult.OK ? choice : null;
+        }
+
         public static (string name, string[] clips)? Combine(IWin32Window owner, Func<int, int> scale, IEnumerable<string> clips)
         {
             using var dialog = Create("Combine clips");

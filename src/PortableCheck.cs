@@ -26,7 +26,7 @@ namespace NightShift
                     throw new IOException("NightShift did not resolve its bundled Python and FFmpeg.");
 
                 string scripts = Path.Combine(app, "tools", "clipper");
-                Check(python, "-B", "-c", "import sys, av, ctranslate2, faster_whisper, numpy, requests, streamlink, yt_dlp" + (Edition.IsPro ? ", metapost; " : "; ") +
+                Check(python, "-B", "-c", "import sys, av, ctranslate2, faster_whisper, numpy, requests, streamlink, yt_dlp" + (Edition.IsPro ? ", metapost, autopost; " : "; ") +
                     "assert sys.stdout.encoding == sys.stderr.encoding == 'utf-8'");
                 Check(Path.Combine(app, "node", "node.exe"), "--version");
                 Check(ffmpeg, "-version");

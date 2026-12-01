@@ -15,6 +15,8 @@ namespace NightShift.Updater
             "clips",
             "to-upload",
             "to-reels",
+            "to-shorts",
+            "to-tiktok",
             "logs",
             "previous"
         };
@@ -27,7 +29,9 @@ namespace NightShift.Updater
         static readonly string[] PreserveFiles =
         {
             "nightshift.json",
-            "metapost.json"
+            "metapost.json",
+            "youtube.json",                                            // YouTube and TikTok sign-ins: losing them means connecting again
+            "tiktok.json"
         };
 
         static int Main(string[] args)

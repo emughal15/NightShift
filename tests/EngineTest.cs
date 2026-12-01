@@ -80,6 +80,7 @@ namespace NightShift
 #endif
 #if PRO
                 ReelsAutoPost();                    // auto-post runs beside the queue
+                ShortsAndTikTokPosters();           // each platform has its own folder, setup file and switch
 #endif
                 SetupWizardChecks();                // first-run setup wizard
                 // Auto-update tests
@@ -493,9 +494,12 @@ namespace NightShift
                 "Live watch should use Clipper's Python and run through games.");
             Check(job.Arguments.Contains("livewatch.py\" --channel example_one --out \"") &&
                 job.Arguments.Contains("--before 40 --after 20 --min-seconds 30 --sensitivity normal --max-per-hour 6 --hours 6 --min-free-gb 5") &&
-                job.Arguments.Contains("--ffmpeg \"" + cfg.FfmpegPath + "\" --layout fit --ollama-model \"gemma4:12b\"") &&
+                job.Arguments.Contains("--ffmpeg \"" + cfg.FfmpegPath + "\" --layout fit --keep-moments --ollama-model \"gemma4:12b\"") &&
                 File.Exists(Path.Combine(AppContext.BaseDirectory, "tools", "clipper", "livewatch.py")),
                 "Live watch should use the bundled script, its defaults, and the configured FFmpeg and Ollama.");
+            cfg.KeepLiveFootage = false;
+            Check(!template.Make(defaults)[0].Arguments.Contains("--keep-moments"), "Live watch should drop raw moments when Keep live footage is off.");
+            cfg.KeepLiveFootage = true;
             Check(Path.GetDirectoryName(job.WorkingFolder) == Path.Combine(folder, "clips") &&
                 job.WorkingFolder.EndsWith("_live_example_one") && job.ClipReview == Path.Combine(job.WorkingFolder, "review.html") &&
                 job.CheckCommand == "type result.txt" && Regex.IsMatch("RESULT: OK 0 clips", job.CheckPassPattern) &&
@@ -593,6 +597,11 @@ namespace NightShift
                 ["Channel"] = "example_one, example_two", ["Layout"] = "both", ["Facecam box"] = "12,66,22,34; 0,42,20,23"
             })[0];
             Check(boxed.Arguments.Contains("--facecam \"12,66,22,34;0,42,20,23\""), "Each channel should get its own facecam box.");
+            Job mixed = new LiveWatchTemplate(cfg).Make(new Dictionary<string, string>
+            {
+                ["Channel"] = "example_one, example_two", ["Layout"] = "split", ["Facecam box"] = "12,66,22,34; Auto"
+            })[0];
+            Check(mixed.Arguments.Contains("--facecam \"12,66,22,34;auto\""), "A channel's facecam box can be auto next to a typed one.");
             Check(!job.Arguments.Contains("--stage-"), "Staging should be off when its score is blank.");
             Job staged = new LiveWatchTemplate(cfg).Make(new Dictionary<string, string>
             { ["Channel"] = "example_one", ["Seconds before"] = "70", ["Seconds after"] = "30", ["Min clip seconds"] = "65", ["Stage clips scoring"] = "3.5" })[0];
@@ -659,8 +668,11 @@ namespace NightShift
                 string args = template.Make(values)[0].Arguments;
                 Check(args.Contains("--layout fit") && !args.Contains("--facecam"), template.Name + " should default to fit with a blank facecam.");
                 values["Layout"] = "split";
-                Check(template.Make(values)[0].Arguments.Contains("--layout split"),
-                    template.Name + " should allow a blank facecam so the script can fall back.");
+                Check(template.Make(values)[0].Arguments.Contains("--layout split --facecam \"auto\""),
+                    template.Name + " should find the facecam automatically when the box is blank.");
+                values["Facecam box"] = "AUTO";
+                Check(template.Make(values)[0].Arguments.Contains("--layout split --facecam \"auto\""),
+                    template.Name + " should accept auto as a facecam box.");
                 values["Facecam box"] = "17.5, 70, 14, 30";
                 Check(template.Make(values)[0].Arguments.Contains("--layout split --facecam \"17.5,70,14,30\""),
                     template.Name + " should pass a valid facecam box using invariant percentages.");
@@ -681,8 +693,23 @@ namespace NightShift
                 values["Facecam box"] = "";
                 values["Layout"] = "crop";
                 Check(template.Make(values)[0].Arguments.Contains("--layout crop"), template.Name + " should pass the crop layout.");
+                values["Layout"] = "horizontal";
+                Check(template.Make(values)[0].Arguments.Contains("--layout horizontal"), template.Name + " should pass the horizontal layout.");
                 values["Layout"] = "unknown";
                 Reject();
+
+                values["Layout"] = "fit";
+                Check(!template.Make(values)[0].Arguments.Contains("--caption"), template.Name + " should add no caption options at the defaults.");
+                cfg.CaptionStyle = "yellow";
+                cfg.CaptionPosition = "top";
+                cfg.CaptionKeywords = " W, let's go\"; rm ";
+                args = template.Make(values)[0].Arguments;
+                Check(args.Contains("--caption-style yellow --caption-position top --caption-keywords \"W, let's go rm\""),
+                    template.Name + " should pass the caption style, position and cleaned highlight words: " + args);
+                cfg.CaptionStyle = "nonsense";
+                cfg.CaptionPosition = "sideways";
+                cfg.CaptionKeywords = "";
+                Check(!template.Make(values)[0].Arguments.Contains("--caption"), template.Name + " should ignore unknown caption settings.");
             }
         }
 
@@ -1530,6 +1557,59 @@ namespace NightShift
             }
             finally { poster.Stop(); runner.Shutdown(); }
             Console.WriteLine("PASS Reels auto-post runs beside the queue without alert spam");
+        }
+
+        static void ShortsAndTikTokPosters()        // YouTube and TikTok: their own folder, setup file, switch and script arguments
+        {
+            string folder = Path.Combine(root, "shorts"), runs = Path.Combine(folder, "runs"), script = Path.Combine(folder, "stand-in.py");
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(script, """
+                import pathlib, sys
+                with (pathlib.Path(__file__).parent / "runs").open("a") as log:
+                    log.write(" ".join(sys.argv[1:]) + "\n")
+                print("Posted clip.mp4 to " + sys.argv[2] + " (1).")
+                """);
+            foreach (string sub in new[] { "to-reels", "to-shorts", "to-tiktok" })
+            {
+                Directory.CreateDirectory(Path.Combine(folder, sub));
+                File.WriteAllText(Path.Combine(folder, sub, "clip.mp4"), "fixture");
+            }
+            File.WriteAllText(Path.Combine(folder, "youtube.json"), "{}");
+            File.WriteAllText(Path.Combine(folder, "tiktok.json"), "{}");
+
+            var cfg = new Config { FilePath = Path.Combine(folder, "nightshift.json"), Games = new List<string>(), AutoPostReels = true, AutoPostShorts = true };
+            var said = new List<string>();
+            var posters = new List<ReelsPoster>();
+            foreach (var target in new[] { PostTarget.Reels, PostTarget.Shorts, PostTarget.TikTok })
+            {
+                var poster = new ReelsPoster(cfg, script, target);
+                poster.Logged += said.Add;
+                posters.Add(poster);
+            }
+            string[] Pass(DateTime at)
+            {
+                foreach (var p in posters) p.Tick(at);
+                var deadline = DateTime.Now.AddSeconds(30);
+                while (posters.Exists(p => p.Running) && DateTime.Now < deadline) { Thread.Sleep(50); foreach (var p in posters) p.Tick(at); }
+                return File.Exists(runs) ? File.ReadAllLines(runs) : new string[0];
+            }
+            try
+            {
+                DateTime at = DateTime.Now;
+                string[] lines = Pass(at);
+                Check(lines.Length == 1 && lines[0] == "--platform youtube --once --stage-dir " + Path.Combine(folder, "to-shorts"),
+                    "Only the Shorts poster should run (Reels has no metapost.json, TikTok is off), on to-shorts. Got: " + string.Join(" | ", lines));
+                Check(said.Contains("YouTube auto-post: Posted clip.mp4 to youtube (1).") && said.Exists(s => s.StartsWith("Auto-post needs metapost.json")),
+                    "Each poster should log under its own name. Got: " + string.Join(" | ", said));
+
+                cfg.AutoPostTikTok = true;
+                lines = Pass(at);
+                Check(lines.Length == 2 && lines[1] == "--platform tiktok --once --stage-dir " + Path.Combine(folder, "to-tiktok"),
+                    "Switching TikTok on should run it at once on to-tiktok, and Shorts should wait its 15 minutes. Got: " + string.Join(" | ", lines));
+                Check(said.Contains("TikTok auto-post: Posted clip.mp4 to tiktok (1)."), "TikTok passes should be logged as TikTok.");
+            }
+            finally { foreach (var p in posters) p.Stop(); }
+            Console.WriteLine("PASS YouTube Shorts and TikTok posters keep to their own folders");
         }
 #endif
 

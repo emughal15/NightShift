@@ -6,7 +6,7 @@ Point it at up to three channels and leave it running. NightShift:
 - keeps a rolling 10-minute buffer of each stream and reads Twitch chat (anonymously; it never posts);
 - spots a moment when chat suddenly speeds up and fills with hype, and cuts the video around it;
 - uses local AI (Whisper for captions, Ollama for judgement) to drop spam, trim to clean sentence boundaries and write a title, description and hashtags;
-- renders a 1080×1920 clip with burned-in captions, either a split view with the streamer's facecam on top or the full stream fitted to vertical;
+- renders a clip with burned-in captions: a 1080×1920 vertical clip, either a split view with the streamer's facecam on top or the full stream fitted to vertical, or a 1920×1080 horizontal clip for regular YouTube and Twitch highlights;
 - writes a credit line with the streamer's Twitch link next to every clip, and can copy the best ones (by score) into a `to-upload` folder ready to drag into YouTube Studio or TikTok.
 
 NightShift also has a general job queue for long GPU work such as overnight renders. It pauses for games, keeps to set hours, rests a hot GPU, checks each job's output and sends you a morning report. The queue is described [further down](#the-job-queue).
@@ -38,7 +38,7 @@ NightShift is open core. This repository is the free edition (MIT): the job queu
    | Max clips per hour | `6` | Hourly cap. A spike that beats every clip made in the last hour still gets through after the cap is full |
    | Watch for hours | `6` | How long to watch |
    | Use AI | `yes` | Let Ollama review, trim and title each moment |
-   | Layout | `split` | `split` (facecam on top), `fit` (whole stream) or `both` |
+   | Layout | `split` | `split` (facecam on top), `fit` (whole stream), `both`, or `horizontal` (1920×1080, 16:9) |
    | Facecam box | `0,40,20,20; 15,68,13,32` | Facecam position as left, top, width and height in % of the frame, one box per channel separated by `;` |
 3. Start the queue. Clips show up on the **Clips** page as they render. Each one gets a score, the AI's reason, a `.txt` post with title, description, credit and hashtags, and a review page.
 
@@ -195,6 +195,16 @@ Off by default. Turn on **Auto-post Reels** in Settings to post clips to Faceboo
 - It needs `metapost.json` (your Meta app and page details) in the same folder. Until that file exists, the events log says so once and nothing is posted.
 - Setup, including how to get the Meta tokens, is in the NightShift Pro guide (`tools/meta_reels/SETUP.md` in the Pro download). Both `to-reels` and `metapost.json` are git-ignored.
 
+### YouTube Shorts and TikTok drafts (Pro)
+
+Both are off by default and work like Reels: every 15 minutes, beside the queue, one clip at a time, best score first, never while a game runs, and only clips you copy in yourself.
+
+- **Post to YouTube Shorts** uploads clips from `to-shorts` to your channel. The first line of the clip's `.txt` is the title, the rest is the description, and its hashtags become tags. A vertical clip under three minutes shows up as a Short. Uploads are public unless `youtube.json` says `"privacy": "unlisted"` or `"private"`. An interrupted upload resumes where it stopped.
+- **Send to TikTok drafts** sends clips from `to-tiktok` to your TikTok inbox. TikTok drafts carry no caption: open TikTok, add one and post. TikTok holds up to 5 waiting drafts per day.
+- Each needs your own developer app: a Google Cloud OAuth client in `youtube.json`, a TikTok app in `tiktok.json`. Press **Connect** in Settings and sign in on Google's or TikTok's own page in your browser. NightShift never sees your password and keeps only the refresh token, in that file beside `nightshift.json`.
+- Google signs out apps left in "Testing" after 7 days. Publish your Google app (in its OAuth consent screen) to stay connected.
+- Step-by-step app setup is in `docs/autopost-setup.md` in the Pro download. `to-shorts`, `to-tiktok`, `youtube.json` and `tiktok.json` are git-ignored and kept through updates.
+
 ### Crash-safe settings
 
 The queue and settings in `nightshift.json` survive a power cut or a PC crash:
@@ -222,7 +232,10 @@ The queue and settings in `nightshift.json` survive a power cut or a PC crash:
 | `Templates` | empty | Job templates for **From template** |
 | `PythonPath`, `OllamaModel` | `python`, `llama3.1` | Python executable and optional local AI model used by Clipper |
 | `FfmpegPath` | empty | ffmpeg.exe to use; empty uses the bundled copy (portable package) or `PATH` |
-| `AutoPostReels` | off | Post clips from `to-reels` to Facebook and Instagram Reels (see [Auto-post Reels](#auto-post-reels)) |
+| `CaptionStyle`, `CaptionPosition`, `CaptionKeywords` | `bold`, `auto`, empty | Caption look (`bold`, `yellow`, `boxed`, `clean`, `off`), where captions sit (`auto`, `top`, `middle`, `bottom`), and comma-separated words to colour |
+| `AutoPostReels` | off | Post clips from `to-reels` to Facebook and Instagram Reels (see [Auto-post Reels](#auto-post-reels-pro)) |
+| `AutoPostShorts`, `AutoPostTikTok` | off, off | Upload clips from `to-shorts` to YouTube, and send clips from `to-tiktok` to TikTok drafts (see [YouTube Shorts and TikTok drafts](#youtube-shorts-and-tiktok-drafts-pro)) |
+| `KeepLiveFootage` | on | Pro: keep each live clip's raw footage so the Clips page can trim or re-layout it |
 | Per job: `PauseAfter` | off | Pause the queue when this job ends |
 | Per job: `CheckCommand`, `CheckPassPattern` | empty | Output check after success, and the regex its output must match |
 

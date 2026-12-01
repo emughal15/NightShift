@@ -8,6 +8,10 @@ Python and Node.js license and bundled component notices are included here.
 Python-packages\INDEX.txt lists the pinned package versions and license labels.
 The associated folders contain notices or package metadata from their wheels.
 
+tools\clipper\face_detection_yunet_2023mar.onnx is the YuNet face detection
+model from OpenCV Zoo (https://github.com/opencv/opencv_zoo), used by facecam
+auto-detect. It is licensed under the Apache License 2.0.
+
 The .NET and Windows Desktop runtime notices are included here.
 The app also includes Microsoft Visual C++ Redistributable runtime DLLs.
 https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files

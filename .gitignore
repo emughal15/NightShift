@@ -10,7 +10,11 @@ tools/clipper/.venv/
 .vscode/
 to-upload/
 to-reels/
+to-shorts/
+to-tiktok/
 metapost.json
+youtube.json
+tiktok.json
 *.mp4
 tools/clipper/__pycache__/
 tools/clipper/leonida-*.png
