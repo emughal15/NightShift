@@ -748,26 +748,60 @@ def facecam_rank(face, hits, frame_width, frame_height):
     return (len(hits), corner * size_score, size_score, fw)
 
 
-def steady_face(faces_per_frame, frame_size=None):
-    """The face that sits in about the same spot in most frames: a facecam, not a moving game character."""
+def webcam_spot(face, frame_width, frame_height):
+    """Webcams sit along a side or the top/bottom edge; lobby characters and on-screen people stand mid-screen."""
+    cx = (face[0] + face[2] / 2) / max(frame_width, 1)
+    cy = (face[1] + face[3] / 2) / max(frame_height, 1)
+    return cx < 0.3 or cx > 0.7 or cy < 0.2 or cy > 0.8
+
+
+STILL_FACE = 6  # motion inside a face box below this: a picture or icon of a face, not a person on a webcam
+
+
+def steady_faces(faces_per_frame, frame_size=None, motion=None):
+    """Every face position with the frames it was seen in, best facecam first: [(face, hits), ...]."""
     if frame_size is None:
         widest = max((face[0] + face[2] for faces in faces_per_frame for face in faces), default=1.0)
         tallest = max((face[1] + face[3] for faces in faces_per_frame for face in faces), default=1.0)
         frame_width, frame_height = max(widest, 1.0), max(tallest, 1.0)
     else:
         frame_width, frame_height = frame_size
-    best, best_hits, best_rank = None, [], None
+    candidates = []
     for candidate in (face for faces in faces_per_frame for face in faces):
         cx, cy = candidate[0] + candidate[2] / 2, candidate[1] + candidate[3] / 2
         hits = []
         for faces in faces_per_frame:
-            near = [face for face in faces if abs(face[0] + face[2] / 2 - cx) <= 0.6 * candidate[2] and
-                    abs(face[1] + face[3] / 2 - cy) <= 0.6 * candidate[3] and 0.6 <= face[2] / candidate[2] <= 1.6]
+            # Streamers lean and turn: a face up to about a face-width away is still the same webcam.
+            near = [face for face in faces if abs(face[0] + face[2] / 2 - cx) <= 1.25 * candidate[2] and
+                    abs(face[1] + face[3] / 2 - cy) <= 0.8 * candidate[3] and 0.6 <= face[2] / candidate[2] <= 1.6]
             if near:
-                hits.append(max(near, key=lambda face: face[2]))
-        rank = facecam_rank(candidate, hits, frame_width, frame_height)
-        if best_rank is None or rank > best_rank:
-            best, best_hits, best_rank = candidate, hits, rank
+                hits.append(min(near, key=lambda face: abs(face[0] + face[2] / 2 - cx) + abs(face[1] + face[3] / 2 - cy)))
+        alive = True
+        if motion is not None:
+            import numpy as np
+
+            x, y, w, h = (int(round(n)) for n in candidate)
+            patch = motion[max(0, y):max(0, y + h), max(0, x):max(0, x + w)]
+            alive = not patch.size or float(np.median(patch)) >= STILL_FACE
+        candidates.append((candidate, hits, alive, webcam_spot(candidate, frame_width, frame_height)))
+    # A game character standing in a lobby is seen in every frame; the streamer leaning or looking down misses a
+    # few. Faces seen in nearly as many frames as the best live, edge-placed one compete on looking like a webcam.
+    group = [len(hits) for _, hits, alive, spot in candidates if alive and spot] or [len(hits) for _, hits, *_ in candidates]
+    most = max(group, default=0)
+    ranked = []
+    for candidate, hits, alive, spot in candidates:
+        count, corner, size, width = facecam_rank(candidate, hits, frame_width, frame_height)
+        ranked.append(((alive, spot, count >= 0.75 * most, corner, size, count, width), candidate, hits))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [(candidate, hits) for _, candidate, hits in ranked]
+
+
+def steady_face(faces_per_frame, frame_size=None, motion=None):
+    """The face that sits in about the same spot in most frames: a facecam, not a moving game character."""
+    ranked = steady_faces(faces_per_frame, frame_size, motion)
+    if not ranked:
+        return None
+    best, best_hits = ranked[0]
     if len(best_hits) < max(2, math.ceil(0.5 * len(faces_per_frame))):
         return None
     return tuple(sorted(face[i] for face in best_hits)[len(best_hits) // 2] for i in range(4))
@@ -887,21 +921,21 @@ def webcam_box(frames, face):
     return box
 
 
-def detect_facecam(source, ffmpeg, clips, log=None):
-    """A facecam box in percent, found from frames inside these clips, or None."""
+def facecam_frames(source, ffmpeg, clips, log=None):
+    """FACECAM_SAMPLES frames spread over these clips, or [] (with a log line when OpenCV or the face model is missing)."""
     log = log or say
     try:
         import cv2  # noqa: F401
     except ImportError:
-        log("Facecam auto-detect needs OpenCV (pip install opencv-python-headless). Using fit.")
-        return None
+        log("Facecam auto-detect needs OpenCV (pip install opencv-python-headless).")
+        return []
     if not FACE_MODEL.is_file():
-        log(f"Facecam auto-detect needs {FACE_MODEL.name} beside clipper.py. Using fit.")
-        return None
+        log(f"Facecam auto-detect needs {FACE_MODEL.name} beside clipper.py.")
+        return []
     windows = [(clip["start"], clip["end"]) for clip in clips if clip["end"] > clip["start"]]
     total = sum(end - start for start, end in windows)
     if not total:
-        return None
+        return []
     times = []
     for i in range(FACECAM_SAMPLES):
         at = (i + 0.5) * total / FACECAM_SAMPLES
@@ -911,17 +945,113 @@ def detect_facecam(source, ffmpeg, clips, log=None):
                 break
             at -= end - start
     frames = sample_frames(source, ffmpeg, times)
-    if len(frames) < 2:
-        return None
+    return frames if len(frames) >= 2 else []
+
+
+def detect_facecam(source, ffmpeg, clips, log=None):
+    """A facecam box in percent, found from frames inside these clips, or None."""
+    log = log or say
+    frames = facecam_frames(source, ffmpeg, clips, log)
+    return choose_facecam(frames, find_faces(frames), log) if frames else None
+
+
+def checked_facecam(source, folder, ffmpeg, clips, box, log=None):
+    """A typed or remembered box, checked once per run: streamers move their cam between games and layouts.
+    A live face in it keeps it. No face in it, but a cam found elsewhere on the stream: use that one instead.
+    No face anywhere (away from the desk): keep the box and check again with the next clip."""
+    log = log or say
+    saved = folder / "facecam.json"
+    if ready(saved):
+        data = read_json(saved)
+        if data.get("typed") == box and isinstance(facecam_box(data.get("box")), list):
+            return facecam_box(data["box"])
+    frames = facecam_frames(source, ffmpeg, clips, lambda message: None)
+    if not frames:
+        return box
+    faces = find_faces(frames)
     height, width = frames[0].shape[:2]
-    face = steady_face(find_faces(frames), (width, height))
+    left, top, right, bottom = split_view(box, width, height)
+    shown = sum(1 for found in faces if any(left <= f[0] + f[2] / 2 <= right and top <= f[1] + f[3] / 2 <= bottom
+                                            for f in found))
+    if shown >= max(2, len(frames) // 3):
+        save_json(saved, {"box": box, "typed": box})
+        return box
+    found = choose_facecam(frames, faces, lambda message: None)
+    if found is None:
+        log("No face in the facecam box yet (away from the cam?). Keeping it; checking again with the next clip.")
+        return box
+    log("The facecam box " + ",".join(f"{n:g}" for n in box) + " shows no face; the cam is at " +
+        ",".join(f"{n:g}" for n in found) + " on this stream now, so clips use that.")
+    save_json(saved, {"box": found, "typed": box})
+    return found
+
+
+SPLIT_TOP = 1080 / 640  # the split layout's facecam half; the box is center-cropped to this shape
+
+
+def split_view(box, width, height):
+    """The part of the box (pixels: left, top, right, bottom) that the split layout's center crop keeps."""
+    left, top = box[0] / 100 * width, box[1] / 100 * height
+    box_w, box_h = box[2] / 100 * width, box[3] / 100 * height
+    if box_w > box_h * SPLIT_TOP:
+        left, box_w = left + (box_w - box_h * SPLIT_TOP) / 2, box_h * SPLIT_TOP
+    else:
+        top, box_h = top + (box_h - box_w / SPLIT_TOP) / 2, box_w / SPLIT_TOP
+    return left, top, left + box_w, top + box_h
+
+
+def frames_face(box, face, width, height):
+    """True when the split layout shows the whole head: room above the hair/headset and nothing cut at the sides."""
+    left, top, right, bottom = split_view(box, width, height)
+    fx, fy, fw, fh = face
+    return (top <= fy - 0.35 * fh and bottom >= fy + fh + 0.15 * fh and
+            left <= fx - 0.15 * fw and right >= fx + fw + 0.15 * fw and bottom - top <= 4.5 * fh)
+
+
+def framed_box(face, width, height):
+    """A head-and-shoulders box around the face, already shaped like the split top half. For cut-out (green-screen)
+    cams that have no border to snap to: 0.6 face-heights of room above the face, the face centered sideways."""
+    fx, fy, fw, fh = face
+    box_h = min(2.0 * fh, height)
+    box_w = min(box_h * SPLIT_TOP, width)
+    left = min(max(fx + fw / 2 - box_w / 2, 0), width - box_w)
+    top = min(max(fy - 0.6 * fh, 0), height - box_h)
+    return [round(left / width * 100, 1), round(top / height * 100, 1),
+            round(box_w / width * 100, 1), round(box_h / height * 100, 1)]
+
+
+def cam_like(face, hits, samples, width, height):
+    """A face that could be a webcam even with no overlay to prove it: seen in nearly every frame in the same spot,
+    webcam-sized and along an edge. An IRL camera's face is big or in the middle, so it stays fit."""
+    return hits >= 0.75 * samples and face[2] <= 0.15 * width and webcam_spot(face, width, height)
+
+
+def choose_facecam(frames, faces_per_frame, log=None):
+    """The facecam box for these frames and their faces, or None (render fit)."""
+    import cv2
+    import numpy as np
+
+    log = log or say
+    height, width = frames[0].shape[:2]
+    motion = motion_map([cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in frames])
+    face = steady_face(faces_per_frame, (width, height), motion)
     if not face:
         return None
-    box = webcam_box(frames, face)
-    if not is_overlay(frames, box):
-        log("The steady face isn't on a webcam overlay (an IRL or still shot). Using fit.")
+    ranked = steady_faces(faces_per_frame, (width, height), motion)
+    hits = len(ranked[0][1])
+    patch = motion[int(face[1]):int(face[1] + face[3]), int(face[0]):int(face[0] + face[2])]
+    if patch.size and float(np.median(patch)) < STILL_FACE or not webcam_spot(face, width, height):
+        log("The only steady face is a picture or sits mid-screen (a lobby, an IRL shot). Using fit.")
         return None
-    return box
+    box = webcam_box(frames, face)
+    if is_overlay(frames, box) and frames_face(box, face, width, height):
+        return box
+    if cam_like(face, hits, len(faces_per_frame), width, height):
+        # A cut-out cam, or a boxed one while the game behind it holds still (a menu, the map): frame the face itself.
+        log("Facecam has no clear border here; framing the box around the face.")
+        return framed_box(face, width, height)
+    log("The steady face isn't on a webcam overlay (an IRL or still shot). Using fit.")
+    return None
 
 
 def write_layout_preview(source, ffmpeg, at, layout, facecam, target, log=None):
@@ -1315,6 +1445,12 @@ def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=N
         settings["facecam"] = resolve_facecam(source, folder, ffmpeg, [c for c in clips if not c.get("deleted")], log)
         if settings["facecam"] is None:
             layout, fell_back = "fit", layout == "both"
+    elif layout in ("split", "both") and isinstance(settings["facecam"], list):
+        # Only clips whose split version still has to be made: a resumed run that has them all keeps its box as is.
+        unmade = [clip for index, clip in enumerate(clips, first_index)
+                  if not clip.get("deleted") and not ready(clip_path(folder, index, clip["title"]))]
+        if unmade:
+            settings["facecam"] = checked_facecam(source, folder, ffmpeg, unmade, settings["facecam"], log)
     outputs = []
     for index, clip in enumerate(clips, first_index):
         target = clip_path(folder, index, clip["title"])
@@ -1948,9 +2084,46 @@ def check_facecam(folder):
         webcam.append(frame)
     if is_overlay(still, [0, 55.6, 20.8, 33.3]) or not is_overlay(webcam, [0, 55.6, 20.8, 33.3]):
         raise ClipperError("The overlay check took a still shot for a webcam, or missed a webcam over gameplay.")
+    check_facecam_choice(rng)
     if FACE_MODEL.is_file() and find_faces([np.zeros((540, 960, 3), np.uint8)]) != [[]]:
         raise ClipperError("The face model found a face in a blank frame.")
     say("Facecam auto-detect self-tests passed.")
+
+
+def check_facecam_choice(rng):
+    """Cut-out cams, lobby characters, pictures of faces and IRL shots, as seen on real streams (Dec 2026)."""
+    import numpy as np
+
+    size = (960, 540)
+    # Nick Eh 30: a green-screen cut-out over the game, no border. The box frames his head with room above it.
+    nick = (74.0, 146.0, 74.0, 99.0)
+    if any(abs(a - b) > 1.0 for a, b in zip(framed_box(nick, *size), [0, 16.0, 34.8, 36.7])):
+        raise ClipperError(f"The cut-out framing {framed_box(nick, *size)} did not match the checked box 0,16,34.8,36.7.")
+    left, top, right, bottom = split_view(framed_box(nick, *size), *size)
+    if not frames_face(framed_box(nick, *size), nick, *size) or abs((right - left) / (bottom - top) - SPLIT_TOP) > 0.05:
+        raise ClipperError("The cut-out framing is not shaped like the split top or cuts into the head.")
+    game = [rng.integers(0, 255, (540, 960, 3), dtype=np.uint8) for _ in range(8)]   # moving gameplay, no overlay
+    if choose_facecam(game, [[nick] for _ in game], log=lambda message: None) != framed_box(nick, *size):
+        raise ClipperError("A steady cut-out face over moving gameplay was not framed.")
+    # A Fortnite lobby: three skins stand mid-screen in every frame; the streamer's cam sits at the left and he leans.
+    skins = [(349.0, 157.0, 22.0, 29.0), (465.0, 126.0, 23.0, 31.0), (572.0, 161.0, 19.0, 25.0)]
+    lean = [(85.0 + 12 * (i % 4), 262.0, 28.0, 35.0) for i in range(8)]
+    lobby = [skins + ([lean[i]] if i not in (2, 5) else []) for i in range(8)]
+    face = steady_face(lobby, size)
+    if not face or face[0] > 200:
+        raise ClipperError(f"The facecam picker chose a lobby character {face} over the streamer's cam.")
+    # A picture of a face (an avatar, a painting) never moves; the real webcam face does.
+    motion = np.full((540, 960), 30.0, np.float32)
+    picture = (830.0, 470.0, 35.0, 40.0)
+    motion[470:510, 830:865] = 1.0
+    cam = (140.0, 360.0, 60.0, 70.0)
+    seen = [[picture, cam] for _ in range(6)] + [[picture] for _ in range(2)]
+    if steady_face(seen, size, motion) != cam:
+        raise ClipperError("The facecam picker chose a still picture of a face over the live webcam.")
+    # IRL: one big face in the middle of a moving shot is the stream itself, not a facecam.
+    irl = (400.0, 180.0, 160.0, 180.0)
+    if choose_facecam(game, [[irl] for _ in game], log=lambda message: None) is not None:
+        raise ClipperError("A centered IRL face was treated as a facecam.")
 
 
 def check_captions(folder):

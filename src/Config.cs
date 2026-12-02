@@ -140,6 +140,7 @@ namespace NightShift
         public string CaptionKeywords { get; set; } = "";           // comma-separated words coloured when said
         public bool HookBanner { get; set; } = true;                // large hook line at the start of each clip
         public bool KeepLiveFootage { get; set; } = true;           // keep each live clip's raw moment so it can be re-cut
+        public Dictionary<string, string> FacecamBoxes { get; set; } = new Dictionary<string, string>();  // live channel -> its facecam box, filled into Live watch next time
 
         public static string BundledFfmpeg => Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffmpeg.exe");
         public string FfmpegFor() => !string.IsNullOrWhiteSpace(FfmpegPath) ? ProgramPath(FfmpegPath)

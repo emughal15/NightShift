@@ -350,10 +350,29 @@ namespace NightShift
                         AddRow(fieldsPanel, field, box, null);
                     }
                     fieldsPanel.ResumeLayout();
+                    const string addsOne = "Adds one job. The clips and review page are saved under clips next to nightshift.json.";
                     preview.Text = clipper != null || liveWatch != null
-                        ? "Adds one job. The clips and review page are saved under clips next to nightshift.json."
+                        ? addsOne
                         : "Adds " + tp.Jobs.Count + " job(s): " + string.Join(", ", tp.Jobs.ConvertAll(j => j.Name)) +
                           "\n{Field} in the template becomes what you type; {Field:safe} becomes a file-name version of it.";
+#if PRO
+                    // Typing channels fills in the facecam boxes used for them last time ("auto" for new ones),
+                    // unless you've typed your own box.
+                    if (liveWatch != null && boxes.TryGetValue(LiveWatchTemplate.Channel, out var channelBox) &&
+                        boxes.TryGetValue(ClipperTemplate.FacecamBox, out var camBox))
+                    {
+                        string filled = "";
+                        channelBox.TextChanged += (s, e) =>
+                        {
+                            if (camBox.Text.Trim().Length > 0 && camBox.Text != filled) return;
+                            filled = liveWatch.RememberedBoxes(channelBox.Text);
+                            camBox.Text = filled;
+                            preview.Text = filled.Length > 0
+                                ? "Facecam box filled in from last time (auto = find it from the stream). " + addsOne
+                                : addsOne;
+                        };
+                    }
+#endif
                     ApplyTheme();
                 };
                 DesktopStyle.ThemeChanged += ApplyTheme;

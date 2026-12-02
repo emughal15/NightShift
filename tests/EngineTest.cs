@@ -506,6 +506,25 @@ namespace NightShift
                 job.CheckCommand == "type result.txt" && Regex.IsMatch("RESULT: OK 0 clips", job.CheckPassPattern) &&
                 Regex.IsMatch("RESULT: OK 12 clips", job.CheckPassPattern) && !Regex.IsMatch("RESULT: FAIL no clips", job.CheckPassPattern),
                 "Live watch should save to its own clips folder and accept a successful watch with zero or more clips.");
+            // Facecam boxes are remembered per channel and filled back in, one per channel, "auto" for new ones.
+            cfg.FacecamBoxes.Clear();
+            Check(template.RememberedBoxes("nickeh30, cinna") == "", "No boxes should be known before any watch.");
+            template.Make(new Dictionary<string, string> { ["Channel"] = "nickeh30, cinna", ["Layout"] = "split",
+                ["Facecam box"] = "0,16,34,36; 0,0,26.5,33.3" });
+            Check(template.RememberedBoxes("cinna nickeh30") == "0,0,26.5,33.3; 0,16,34,36" &&
+                template.RememberedBoxes("NickEh30, newstreamer") == "0,16,34,36; auto" &&
+                template.RememberedBoxes("newstreamer") == "" && template.RememberedBoxes("not a channel!") == "",
+                "Remembered facecam boxes should follow the typed channels in order, with auto for unknown ones.");
+            template.Make(new Dictionary<string, string> { ["Channel"] = "nickeh30, cinna", ["Layout"] = "split", ["Facecam box"] = "1,2,30,30" });
+            Check(cfg.FacecamBoxes["nickeh30"] == "0,16,34,36", "One box shared by two channels must not overwrite either channel's box.");
+            template.Make(new Dictionary<string, string> { ["Channel"] = "nickeh30, cinna", ["Layout"] = "split", ["Facecam box"] = "auto; 0,1,20,20" });
+            Check(cfg.FacecamBoxes["nickeh30"] == "0,16,34,36" && cfg.FacecamBoxes["cinna"] == "0,1,20,20",
+                "auto must keep the saved box; a typed box replaces it.");
+            cfg.FacecamBoxes.Clear();
+            cfg.Jobs.Add(new Job { Arguments = "-u \"livewatch.py\" --channel lacy,caseoh_ --out \"x\" --facecam \"0,0,25,26;0,13,21,27\"" });
+            Check(template.RememberedBoxes("caseoh_") == "0,13,21,27", "Boxes typed in older Live watch jobs should be found too.");
+            cfg.Jobs.Clear();
+            cfg.FacecamBoxes.Clear();
             foreach (string valid in new[] { "Ab12", "someone_123", "https://twitch.tv/Ab12/", "https://www.twitch.tv/Ab12" })
                 Check(LiveWatchTemplate.ChannelName(valid) != null, "Valid Twitch channel rejected: " + valid);
             foreach (string invalid in new[] { "a b c", "abc", "https://youtube.com/abcd", "https://www.twitch.tv/videos/1234",
