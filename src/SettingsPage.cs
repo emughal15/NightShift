@@ -17,6 +17,8 @@ namespace NightShift
         readonly DesktopSwitch retry = new DesktopSwitch { AccessibleName = "Retry failed jobs" };
         readonly DesktopSwitch autoPost = new DesktopSwitch { AccessibleName = "Auto-post to Reels" };
         readonly DesktopSwitch keepFootage = new DesktopSwitch { AccessibleName = "Keep live footage for edits" };
+        readonly DesktopSwitch zoomOnYells = new DesktopSwitch { AccessibleName = "Zoom in when the streamer yells" };
+        readonly DesktopSwitch followAction = new DesktopSwitch { AccessibleName = "Follow the action" };
         readonly DesktopSwitch postShorts = new DesktopSwitch { AccessibleName = "Post to YouTube Shorts" };
         readonly DesktopSwitch postTikTok = new DesktopSwitch { AccessibleName = "Send to TikTok drafts" };
         readonly DesktopButton connectYouTube = new DesktopButton { Text = "Connect", AccessibleName = "Connect YouTube" };
@@ -24,18 +26,18 @@ namespace NightShift
         readonly TextBox powerShell = new TextBox { AccessibleName = "PowerShell program" };
         readonly TextBox games = new TextBox { AccessibleName = "Game process names", Multiline = true, ScrollBars = ScrollBars.Vertical };
         readonly TextBox closeBefore = new TextBox { AccessibleName = "Programs to close before jobs", Multiline = true, ScrollBars = ScrollBars.Vertical };
-        readonly NumericUpDown delay = new NumericUpDown { AccessibleName = "Resume delay in seconds", Minimum = 0, Maximum = 3600 };
+        readonly NumericUpDown delay = new DesktopNumber { AccessibleName = "Resume delay in seconds", Minimum = 0, Maximum = 3600 };
         // Run hours and GPU breaks
         readonly DesktopSwitch hoursOn = new DesktopSwitch { AccessibleName = "Only run during set hours" };
         readonly TextBox runFrom = new TextBox { AccessibleName = "Run from (24-hour time)" };          // e.g. 23:00
         readonly TextBox runUntil = new TextBox { AccessibleName = "Run until (24-hour time)" };        // e.g. 09:00
-        readonly NumericUpDown restAfter = new NumericUpDown { AccessibleName = "Break after this many hours", Minimum = 0, Maximum = 48, DecimalPlaces = 1, Increment = 0.5m };
-        readonly NumericUpDown restFor = new NumericUpDown { AccessibleName = "Break length in minutes", Minimum = 1, Maximum = 600 };
+        readonly NumericUpDown restAfter = new DesktopNumber { AccessibleName = "Break after this many hours", Minimum = 0, Maximum = 48, DecimalPlaces = 1, Increment = 0.5m };
+        readonly NumericUpDown restFor = new DesktopNumber { AccessibleName = "Break length in minutes", Minimum = 1, Maximum = 600 };
         // Thermal guard
         readonly DesktopSwitch thermalOn = new DesktopSwitch { AccessibleName = "Thermal guard" };
-        readonly NumericUpDown thermalPause = new NumericUpDown { AccessibleName = "Pause at this GPU temperature (°C)", Minimum = 40, Maximum = 110 };
-        readonly NumericUpDown thermalResume = new NumericUpDown { AccessibleName = "Resume at this GPU temperature (°C)", Minimum = 40, Maximum = 110 };
-        readonly NumericUpDown thermalHot = new NumericUpDown { AccessibleName = "Seconds the GPU must stay hot", Minimum = 0, Maximum = 3600 };
+        readonly NumericUpDown thermalPause = new DesktopNumber { AccessibleName = "Pause at this GPU temperature (°C)", Minimum = 40, Maximum = 110 };
+        readonly NumericUpDown thermalResume = new DesktopNumber { AccessibleName = "Resume at this GPU temperature (°C)", Minimum = 40, Maximum = 110 };
+        readonly NumericUpDown thermalHot = new DesktopNumber { AccessibleName = "Seconds the GPU must stay hot", Minimum = 0, Maximum = 3600 };
         // Alerts
         readonly DesktopSwitch popup = new DesktopSwitch { AccessibleName = "Windows notifications" };
         readonly DesktopSwitch onDone = new DesktopSwitch { AccessibleName = "Alert when a job finishes" };
@@ -48,15 +50,15 @@ namespace NightShift
         readonly TextBox ntfyServer = new TextBox { AccessibleName = "ntfy server" };
         // The graphics card
         readonly DesktopSwitch warnGpu = new DesktopSwitch { AccessibleName = "Warn about other GPU users" };
-        readonly NumericUpDown gpuMinMB = new NumericUpDown { AccessibleName = "Minimum GPU memory in MB", Minimum = 0, Maximum = 100000, Increment = 100 };
+        readonly NumericUpDown gpuMinMB = new DesktopNumber { AccessibleName = "Minimum GPU memory in MB", Minimum = 0, Maximum = 100000, Increment = 100 };
         readonly TextBox closeGpu = new TextBox { AccessibleName = "GPU users to close", Multiline = true, ScrollBars = ScrollBars.Vertical };
-        readonly NumericUpDown idleMinutes = new NumericUpDown { AccessibleName = "GPU idle warning minutes", Minimum = 0, Maximum = 600 };
+        readonly NumericUpDown idleMinutes = new DesktopNumber { AccessibleName = "GPU idle warning minutes", Minimum = 0, Maximum = 600 };
         // Stall recovery and disk space
-        readonly NumericUpDown stallMinutes = new NumericUpDown { AccessibleName = "Stall kill minutes", Minimum = 0, Maximum = 600 };
-        readonly NumericUpDown minFreeGB = new NumericUpDown { AccessibleName = "Minimum free disk space (GB)", Minimum = 0, Maximum = 10000, DecimalPlaces = 1, Increment = 0.5m };
+        readonly NumericUpDown stallMinutes = new DesktopNumber { AccessibleName = "Stall kill minutes", Minimum = 0, Maximum = 600 };
+        readonly NumericUpDown minFreeGB = new DesktopNumber { AccessibleName = "Minimum free disk space (GB)", Minimum = 0, Maximum = 10000, DecimalPlaces = 1, Increment = 0.5m };
         // Graceful pause
         readonly DesktopSwitch gracefulPause = new DesktopSwitch { AccessibleName = "Graceful pause" };
-        readonly NumericUpDown gracefulPauseMaxMinutes = new NumericUpDown { AccessibleName = "Graceful pause max wait minutes", Minimum = 0, Maximum = 600 };
+        readonly NumericUpDown gracefulPauseMaxMinutes = new DesktopNumber { AccessibleName = "Graceful pause max wait minutes", Minimum = 0, Maximum = 600 };
         // Starting with Windows
         readonly DesktopSwitch startup = new DesktopSwitch { AccessibleName = "Start with Windows" };
         readonly DesktopSwitch resumeStartup = new DesktopSwitch { AccessibleName = "Resume the queue at startup" };
@@ -67,12 +69,13 @@ namespace NightShift
         readonly TextBox ffmpegPath = new TextBox { AccessibleName = "FFmpeg path" };
         readonly TextBox pythonPath = new TextBox { AccessibleName = "Python path" };
         readonly TextBox ollamaModel = new TextBox { AccessibleName = "Ollama model" };
-        readonly ComboBox captionStyle = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Caption style" };
-        readonly ComboBox captionPosition = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Caption position" };
+        readonly ComboBox captionStyle = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Caption style" };
+        readonly ComboBox captionPosition = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Caption position" };
+        readonly ComboBox translateTo = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Also make a copy in" };
         readonly TextBox captionKeywords = new TextBox { AccessibleName = "Caption highlight words" };
         readonly DesktopSwitch hookBanner = new DesktopSwitch { AccessibleName = "Hook banner" };
         string configFolder = AppContext.BaseDirectory;
-        readonly ComboBox theme = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Theme" };
+        readonly ComboBox theme = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Theme" };
         Config cfg;
 
         public event EventHandler SaveRequested;
@@ -92,7 +95,6 @@ namespace NightShift
             Controls.Add(viewport);
             viewport.BackColor = DesktopStyle.Current.Surface;
             DesktopStyle.FollowThemeNatively(viewport);                       // the page's own scrollbar
-            DesktopStyle.FollowThemeNatively(theme, "DarkMode_CFD", null);    // the theme drop-down
 
             // Subscribe to theme changes
             DesktopStyle.ThemeChanged += OnThemeChanged;
@@ -179,6 +181,8 @@ namespace NightShift
             AddSetting("\uE898", "Send to TikTok drafts", "Send only the clips you copy into the to-tiktok folder to your TikTok inbox as drafts, best score first. Open TikTok to add the caption and post. TikTok holds up to 5 waiting drafts a day. Put your TikTok app's client key and secret in tiktok.json, then Connect.", postTikTok,
                 field: ConnectRow(connectTikTok, PostTarget.TikTok, "TikTok"));
             AddSetting("\uE7F8", "Keep live footage for edits", "Keep each live clip's raw footage so you can trim it or change its layout on the Clips page. Uses roughly 50\u2013150 MB per clip. Deleting a clip deletes its footage too.", keepFootage);
+            AddSetting("\uE8A3", "Zoom in when the streamer yells", "Live clips punch in on the streamer for a moment each time they yell, scream or laugh loudly. On by default. Applies to new clips.", zoomOnYells);
+            AddSetting("\uE7C5", "Follow the action", "In the split layout, the gameplay half slides toward where the action is instead of always showing the middle. It stays centred when it can't tell. On by default. Applies to new clips.", followAction);
 #endif
             AddSetting("\uE756", "Python path", "Leave empty to use bundled Python when available, or enter the path to a Python with the Clipper packages installed.",
                 field: Input(pythonPath, 34));
@@ -191,6 +195,8 @@ namespace NightShift
             AddSetting("\uE8D2", "Highlight words", "Comma-separated words coloured when they're said, such as the streamer's catchphrases. Words in CAPS and big reactions like insane or clutch get coloured too, except in the plain bold style with this box empty.",
                 field: Input(captionKeywords, 34));
             AddSetting("\uE8D2", "Hook banner", "A short line across the top of each clip for the first 2.5 seconds. On by default. Re-cut can change or clear it.", hookBanner);
+            translateTo.Items.AddRange(Config.TranslateLanguages);
+            AddSetting("\uE8C1", "Also make a copy in", "Makes a second copy of each new clip with its captions, hook and post text in this language, saved in the clips folder under the language's name. Needs Use AI on the job. Off by default.", translateTo);
 
             Section(Edition.Name);                                                              // open core: Live watch and auto-post
             var proButton = new DesktopButton { Text = Edition.IsPro ? "License" : "Get Pro", AccessibleName = Edition.IsPro ? "NightShift Pro license" : "Get NightShift Pro" };
@@ -226,6 +232,9 @@ namespace NightShift
             rows.SetColumnSpan(actions, 2);
 
             viewport.ClientSizeChanged += (s, e) => PositionRows();
+            // The rows are first laid out narrow (very tall), then shrink once the page has its real width. The
+            // scroll range doesn't follow on its own, which left thousands of pixels of empty page below Save.
+            rows.SizeChanged += (s, e) => { if (viewport.IsHandleCreated) viewport.BeginInvoke(new Action(() => viewport.PerformLayout())); };
             PositionRows();
         }
 
@@ -333,6 +342,8 @@ namespace NightShift
 #if PRO
             autoPost.Checked = cfg.AutoPostReels;
             keepFootage.Checked = cfg.KeepLiveFootage;
+            zoomOnYells.Checked = cfg.ZoomOnYells;
+            followAction.Checked = cfg.FollowAction;
             postShorts.Checked = cfg.AutoPostShorts;
             postTikTok.Checked = cfg.AutoPostTikTok;
             connectYouTube.Text = PostConnect.IsConnected(cfg, PostTarget.Shorts) ? "Reconnect" : "Connect";
@@ -377,6 +388,7 @@ namespace NightShift
             ollamaModel.Text = cfg.OllamaModel;
             captionStyle.SelectedIndex = Math.Max(0, Array.IndexOf(Config.CaptionStyles, cfg.CaptionStyle));
             captionPosition.SelectedIndex = Math.Max(0, Array.IndexOf(Config.CaptionPositions, cfg.CaptionPosition));
+            translateTo.SelectedIndex = Math.Max(0, Array.IndexOf(Config.TranslateLanguages, cfg.TranslateTo));
             captionKeywords.Text = cfg.CaptionKeywords;
             hookBanner.Checked = cfg.HookBanner;
             theme.SelectedIndex = (int)cfg.Theme;                                 // theme
@@ -406,6 +418,8 @@ namespace NightShift
 #if PRO
             cfg.AutoPostReels = autoPost.Checked;
             cfg.KeepLiveFootage = keepFootage.Checked;
+            cfg.ZoomOnYells = zoomOnYells.Checked;
+            cfg.FollowAction = followAction.Checked;
             cfg.AutoPostShorts = postShorts.Checked;
             cfg.AutoPostTikTok = postTikTok.Checked;
 #endif
@@ -439,6 +453,7 @@ namespace NightShift
             cfg.OllamaModel = string.IsNullOrWhiteSpace(ollamaModel.Text) ? Config.DefaultOllamaModel : ollamaModel.Text.Trim();
             cfg.CaptionStyle = Config.CaptionStyles[Math.Max(0, captionStyle.SelectedIndex)];
             cfg.CaptionPosition = Config.CaptionPositions[Math.Max(0, captionPosition.SelectedIndex)];
+            cfg.TranslateTo = Config.TranslateLanguages[Math.Max(0, translateTo.SelectedIndex)];
             cfg.CaptionKeywords = captionKeywords.Text.Trim();
             cfg.HookBanner = hookBanner.Checked;
             cfg.Theme = (ThemeMode)theme.SelectedIndex;                           // theme
@@ -463,13 +478,13 @@ namespace NightShift
                 button.Text = PostConnect.IsConnected(cfg, target) ? "Reconnect" : "Connect";
                 string setup = PostConnect.SetupPath(cfg, target);
                 if (result.Ok || !File.Exists(setup) || PostConnect.IsConnected(cfg, target))
-                    MessageBox.Show(FindForm(), result.Message, "Connect " + name);
-                else if (MessageBox.Show(FindForm(), result.Message + "\n\nOpen " + target.SetupFile + " in Notepad?", "Connect " + name,
+                    DesktopMessage.Show(FindForm(), result.Message, "Connect " + name);
+                else if (DesktopMessage.Show(FindForm(), result.Message + "\n\nOpen " + target.SetupFile + " in Notepad?", "Connect " + name,
                     MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
                 {
                     var notepad = new System.Diagnostics.ProcessStartInfo("notepad.exe") { UseShellExecute = false };
                     notepad.ArgumentList.Add(setup);
-                    try { System.Diagnostics.Process.Start(notepad)?.Dispose(); } catch (Exception ex) { MessageBox.Show(FindForm(), ex.Message, "NightShift"); }
+                    try { System.Diagnostics.Process.Start(notepad)?.Dispose(); } catch (Exception ex) { DesktopMessage.Show(FindForm(), ex.Message, "NightShift"); }
                 }
             };
             var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false };
@@ -485,21 +500,21 @@ namespace NightShift
             checkNowBtn.Enabled = true;
             if (result.Error != "")
             {
-                MessageBox.Show(FindForm(), "Update check failed: " + result.Error, "NightShift");
+                DesktopMessage.Show(FindForm(), "Update check failed: " + result.Error, "NightShift");
             }
             else if (result.UpdateAvailable)
             {
                 var manifest = result.Manifest;
                 var asset = manifest.ForCurrentEdition();
                 var msg = "NightShift " + manifest.Version + " is ready.\n\n" + manifest.Notes + "\n\nUpdate now?";
-                if (MessageBox.Show(FindForm(), msg, "Update available", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                if (DesktopMessage.Show(FindForm(), msg, "Update available", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
                 {
                     UpdateChecker.RequestInstall(asset, FindForm());
                 }
             }
             else
             {
-                MessageBox.Show(FindForm(), "You're on the latest version.", "NightShift");
+                DesktopMessage.Show(FindForm(), "You're on the latest version.", "NightShift");
             }
         }
 
@@ -538,7 +553,7 @@ namespace NightShift
             BackColor = p.Surface;
             viewport.BackColor = p.Surface;
             foreach (var (frame, interior, field) in inputs) ThemeInput(frame, interior, field);
-            foreach (var combo in new[] { theme, captionStyle, captionPosition })
+            foreach (var combo in new[] { theme, captionStyle, captionPosition, translateTo })
             {
                 combo.BackColor = p.ComboBoxBack;
                 combo.ForeColor = p.ComboBoxFore;

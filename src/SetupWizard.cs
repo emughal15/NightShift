@@ -460,7 +460,7 @@ namespace NightShift
             Shown += async (s, e) => { ActiveControl = finish; await CheckAll(); };   // focus a button, not the log
             FormClosing += (s, e) =>
             {
-                if (working != null && MessageBox.Show(this, "Setup is still working. Stop it and close?", "NightShift setup",
+                if (working != null && DesktopMessage.Show(this, "Setup is still working. Stop it and close?", "NightShift setup",
                         MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { e.Cancel = true; return; }
                 working?.Cancel();
                 closing.Cancel();

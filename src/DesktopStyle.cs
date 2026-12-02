@@ -157,6 +157,25 @@ namespace NightShift
         [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
         static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
 
+        /// Dark or light Windows parts (scrollbars) for a native window that has no Control, like a drop-down's list.
+        public static void ThemeNativeWindow(IntPtr handle) =>
+            SetWindowTheme(handle, CurrentMode == ThemeMode.Dark ? "DarkMode_Explorer" : "Explorer", null);
+
+        /// Every NightShift window calls this: its title bar follows the theme, now and when the theme changes.
+        /// Without it Windows draws a white title bar on top of a dark window.
+        public static void Dress(Form form)
+        {
+            void Apply() { if (form.IsHandleCreated && !form.IsDisposed) DarkTitleBar.Set(form.Handle, CurrentMode == ThemeMode.Dark); }
+            Action onTheme = () => { if (form.IsHandleCreated && !form.IsDisposed) form.BeginInvoke(new Action(Apply)); };
+            form.HandleCreated += (s, e) => Apply();
+            ThemeChanged += onTheme;
+            form.Disposed += (s, e) => ThemeChanged -= onTheme;
+            Apply();
+        }
+
+        /// The outline of a text box or drop-down, the same grey Windows draws around text boxes.
+        public static Color FieldBorder => CurrentMode == ThemeMode.Dark ? Color.FromArgb(98, 100, 99) : Color.FromArgb(122, 122, 122);
+
         public static GraphicsPath Rounded(RectangleF rect, float radius)
         {
             var path = new GraphicsPath();
@@ -443,6 +462,230 @@ namespace NightShift
         {
             if (disposing) { DesktopStyle.ThemeChanged -= repaint; marquee.Dispose(); }
             base.Dispose(disposing);
+        }
+    }
+
+    /// Paints a native window ourselves: WM_PAINT is answered with our drawing (through a bitmap, so it never flickers).
+    static class NativePaint
+    {
+        public const int WM_PAINT = 0x000F, WM_ERASEBKGND = 0x0014;
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct PaintStruct
+        {
+            public IntPtr Hdc;
+            public int Erase, Left, Top, Right, Bottom, Restore, IncUpdate;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValArray, SizeConst = 32)]
+            public byte[] Reserved;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr BeginPaint(IntPtr hWnd, ref PaintStruct ps);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EndPaint(IntPtr hWnd, ref PaintStruct ps);
+
+        public static void Paint(ref Message m, IntPtr handle, Size size, Action<Graphics> draw)
+        {
+            void Draw(Graphics target)
+            {
+                if (size.Width < 1 || size.Height < 1) return;
+                using var bitmap = new Bitmap(size.Width, size.Height);
+                using (var g = Graphics.FromImage(bitmap)) draw(g);
+                target.DrawImageUnscaled(bitmap, 0, 0);
+            }
+            if (m.WParam != IntPtr.Zero) { using var g = Graphics.FromHdc(m.WParam); Draw(g); }   // WM_PRINTCLIENT-style: paint into the given DC
+            else
+            {
+                var ps = new PaintStruct();
+                IntPtr dc = BeginPaint(handle, ref ps);
+                try { using var g = Graphics.FromHdc(dc); Draw(g); }
+                finally { EndPaint(handle, ref ps); }
+            }
+            m.Result = IntPtr.Zero;
+        }
+
+        /// A small chevron, pointing down (or up), centred on (x, y).
+        public static void Chevron(Graphics g, Color color, float x, float y, float scale, bool up = false)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float w = 4 * scale, h = 2.2f * scale * (up ? -1 : 1);
+            using var pen = new Pen(color, 1.4f * scale) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+            g.DrawLines(pen, new[] { new PointF(x - w, y - h), new PointF(x, y + h), new PointF(x + w, y - h) });
+        }
+    }
+
+    /// A drop-down list drawn in the theme's colours. The Windows one stays white in dark mode.
+    class DesktopCombo : ComboBox
+    {
+        bool hovered;
+        readonly Action repaint;
+        const TextFormatFlags Flags = TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine |
+                                      TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
+
+        public DesktopCombo()
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList;
+            DrawMode = DrawMode.OwnerDrawVariable;                        // we draw the list's rows too (taller than the closed box)
+            IntegralHeight = false;                                       // set now: changing it later rebuilds the control and shuts the open list
+            BackColor = DesktopStyle.Current.ComboBoxBack;
+            ForeColor = DesktopStyle.Current.ComboBoxFore;
+            repaint = () => { if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(() => { ThemeList(); Invalidate(); })); };
+            DesktopStyle.ThemeChanged += repaint;
+        }
+
+        float Dpi => DeviceDpi / 96f;
+        int BoxHeight => Font.Height + (int)Math.Round(Dpi);              // the closed box ends up as tall as a text box
+
+        protected override void OnFontChanged(EventArgs e)
+        {
+            base.OnFontChanged(e);
+            ItemHeight = BoxHeight;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ItemHeight = BoxHeight;
+            ThemeList();
+        }
+
+        int RowHeight => Font.Height + (int)(8 * Dpi);
+
+        protected override void OnMeasureItem(MeasureItemEventArgs e)    // rows in the open list get room to breathe
+        {
+            base.OnMeasureItem(e);
+            e.ItemHeight = RowHeight;
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct ComboInfo
+        {
+            public int Size, ItemLeft, ItemTop, ItemRight, ItemBottom, ButtonLeft, ButtonTop, ButtonRight, ButtonBottom, ButtonState;
+            public IntPtr Combo, Item, List;
+        }
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr hWnd, ref ComboInfo info);
+
+        void ThemeList()                                                  // the open list's scrollbar
+        {
+            var info = new ComboInfo { Size = System.Runtime.InteropServices.Marshal.SizeOf<ComboInfo>() };
+            if (IsHandleCreated && GetComboBoxInfo(Handle, ref info) && info.List != IntPtr.Zero) DesktopStyle.ThemeNativeWindow(info.List);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == NativePaint.WM_ERASEBKGND) { m.Result = (IntPtr)1; return; }
+            if (m.Msg == NativePaint.WM_PAINT) { NativePaint.Paint(ref m, Handle, ClientSize, PaintBox); return; }
+            base.WndProc(ref m);
+        }
+
+        void PaintBox(Graphics g)                                         // the closed box: text, chevron, outline
+        {
+            var p = DesktopStyle.Current;
+            var size = ClientSize;
+            g.Clear(BackColor);
+            Color edge = !Enabled ? p.Line : Focused || DroppedDown ? p.Accent : hovered ? p.Muted : DesktopStyle.FieldBorder;
+            using (var pen = new Pen(edge)) g.DrawRectangle(pen, 0, 0, size.Width - 1, size.Height - 1);
+            float s = Dpi;
+            NativePaint.Chevron(g, Enabled ? (hovered || DroppedDown ? p.Ink : p.Muted) : p.Line, size.Width - 14 * s, size.Height / 2f, s);
+            var text = new Rectangle((int)(5 * s), 0, Math.Max(0, size.Width - (int)(30 * s)), size.Height);
+            TextRenderer.DrawText(g, Text, Font, text, Enabled ? ForeColor : p.Muted, BackColor, Flags);
+        }
+
+        protected override void OnDrawItem(DrawItemEventArgs e)           // one row of the open list
+        {
+            if ((e.State & DrawItemState.ComboBoxEdit) != 0) { Invalidate(); return; }  // the closed box is painted above
+            if (e.Index < 0) return;
+            var p = DesktopStyle.Current;
+            bool selected = (e.State & DrawItemState.Selected) != 0;
+            Color back = selected ? p.AccentTint : BackColor;
+            using (var brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, e.Bounds);
+            var text = e.Bounds;
+            text.X += (int)(5 * Dpi);
+            text.Width -= (int)(5 * Dpi);
+            TextRenderer.DrawText(e.Graphics, GetItemText(Items[e.Index]), Font, text, selected ? p.Ink : ForeColor, back, Flags);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void OnDropDown(EventArgs e)
+        {
+            // Windows sizes the list by the closed box's height; our rows are taller, so say how tall it really is.
+            DropDownHeight = Math.Max(1, Math.Min(Items.Count, MaxDropDownItems)) * RowHeight + 2;
+            base.OnDropDown(e);
+            ThemeList();
+            Invalidate();
+        }
+        protected override void OnDropDownClosed(EventArgs e) { base.OnDropDownClosed(e); Invalidate(); }
+        protected override void OnSelectedIndexChanged(EventArgs e) { base.OnSelectedIndexChanged(e); Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) DesktopStyle.ThemeChanged -= repaint;
+            base.Dispose(disposing);
+        }
+    }
+
+    /// A number box whose up/down arrows follow the theme (the Windows arrows stay white in dark mode).
+    class DesktopNumber : NumericUpDown
+    {
+        SpinPainter painter;
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (painter != null) return;
+            foreach (Control child in Controls)
+                if (child is not TextBox) { painter = new SpinPainter(this, child); break; }   // the arrows (the other child is the text)
+        }
+
+        /// Draws the arrows over Windows' own ones, with hover and press shading.
+        sealed class SpinPainter : NativeWindow
+        {
+            readonly NumericUpDown box;
+            readonly Control buttons;
+            int hot = -1, pressed = -1;                                   // 0 = up, 1 = down
+
+            public SpinPainter(NumericUpDown box, Control buttons)
+            {
+                this.box = box;
+                this.buttons = buttons;
+                buttons.HandleCreated += (s, e) => AssignHandle(buttons.Handle);
+                buttons.HandleDestroyed += (s, e) => ReleaseHandle();
+                if (buttons.IsHandleCreated) AssignHandle(buttons.Handle);
+                int Half(int y) => y < buttons.Height / 2 ? 0 : 1;
+                buttons.MouseMove += (s, e) => { if (hot != Half(e.Y)) { hot = Half(e.Y); buttons.Invalidate(); } };
+                buttons.MouseLeave += (s, e) => { hot = pressed = -1; buttons.Invalidate(); };
+                buttons.MouseDown += (s, e) => { pressed = Half(e.Y); buttons.Invalidate(); };
+                buttons.MouseUp += (s, e) => { pressed = -1; buttons.Invalidate(); };
+                Action repaint = () => { if (buttons.IsHandleCreated && !buttons.IsDisposed) buttons.BeginInvoke(new Action(buttons.Invalidate)); };
+                DesktopStyle.ThemeChanged += repaint;
+                box.Disposed += (s, e) => DesktopStyle.ThemeChanged -= repaint;
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == NativePaint.WM_ERASEBKGND) { m.Result = (IntPtr)1; return; }
+                if (m.Msg == NativePaint.WM_PAINT) { NativePaint.Paint(ref m, Handle, buttons.ClientSize, Draw); return; }
+                base.WndProc(ref m);
+            }
+
+            void Draw(Graphics g)
+            {
+                var p = DesktopStyle.Current;
+                var size = buttons.ClientSize;
+                float s = buttons.DeviceDpi / 96f;
+                g.Clear(box.BackColor);
+                int half = size.Height / 2;
+                for (int i = 0; i < 2; i++)
+                {
+                    var r = i == 0 ? new Rectangle(0, 0, size.Width, half) : new Rectangle(0, half, size.Width, size.Height - half);
+                    if (box.Enabled && (pressed == i || hot == i))
+                        using (var shade = new SolidBrush(pressed == i ? p.AccentTint : p.Selected)) g.FillRectangle(shade, r);
+                    Color arrow = !box.Enabled ? p.Line : hot == i ? p.Ink : p.Muted;
+                    NativePaint.Chevron(g, arrow, r.X + r.Width / 2f, r.Y + r.Height / 2f, s * 0.8f, up: i == 0);
+                }
+            }
         }
     }
 

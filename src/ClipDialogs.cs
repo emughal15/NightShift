@@ -85,14 +85,14 @@ namespace NightShift
             }
 
             var grid = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Margin = new Padding(0, 0, 0, scale(10)) };
-            NumericUpDown Seconds(string name) => new NumericUpDown
+            NumericUpDown Seconds(string name) => new DesktopNumber
             {
                 Minimum = -120, Maximum = 120, DecimalPlaces = 1, Increment = 0.5m, Width = scale(90), AccessibleName = name,
                 TextAlign = HorizontalAlignment.Right
             };
             var start = Seconds("Move start (seconds)");
             var end = Seconds("Move end (seconds)");
-            var layouts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = scale(150), AccessibleName = "Layout" };
+            var layouts = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, Width = scale(150), AccessibleName = "Layout" };
             layouts.Items.AddRange(new object[] { "fit", "split", "horizontal", "crop" });
             layouts.SelectedItem = layouts.Items.Contains(layout) ? layout : "fit";
             var facecam = new TextBox { Width = scale(150), Text = "auto", AccessibleName = "Facecam box", PlaceholderText = "auto or 17,70,14,30" };
@@ -318,6 +318,7 @@ namespace NightShift
                 }
                 Recolor(dialog);
             }
+            DesktopStyle.Dress(dialog);                                   // themed title bar
             dialog.Load += (s, e) => Theme();
             DesktopStyle.ThemeChanged += Theme;
             dialog.Disposed += (s, e) => DesktopStyle.ThemeChanged -= Theme;

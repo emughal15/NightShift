@@ -48,7 +48,8 @@ namespace NightShift
                 if (!first)                                                          // another copy holds it
                 {
                     if (byWindows) return 0;                                         // at sign-in, just quietly do nothing
-                    MessageBox.Show("NightShift is already open.", "NightShift");    // say so
+                    try { DesktopStyle.SetTheme(Config.Load(Config.FindPath()).Theme); } catch (Exception) { }  // the user's theme, if the settings read
+                    DesktopMessage.Show("NightShift is already open.", "NightShift"); // say so
                     return 0;                                                        // and quit (two queues would fight over the GPU)
                 }
                 _mainForm = new MainForm(byWindows);

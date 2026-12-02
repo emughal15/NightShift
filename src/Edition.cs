@@ -29,21 +29,17 @@ namespace NightShift
         /// The free edition's answer when someone reaches for a Pro feature.
         public static void ShowProOffer(IWin32Window owner, string feature, string what)
         {
-            var buy = new TaskDialogButton("See NightShift Pro");
-            var page = new TaskDialogPage
-            {
-                Caption = "NightShift",
-                Heading = feature + " is part of NightShift Pro",
-                Text = what + "\n\nNightShift Pro is " + ProPrice + ", with a " + TrialDays + "-day free trial. " +
-                       "Everything else in NightShift stays free and open source.",
-                AllowCancel = true,
-                Buttons = { buy, TaskDialogButton.Close }
-            };
-            if (TaskDialog.ShowDialog(owner, page) == buy) OpenProPage();
+            int choice = DesktopMessage.Choose(owner, "NightShift", feature + " is part of NightShift Pro",
+                what + "\n\nNightShift Pro is " + ProPrice + ", with a " + TrialDays + "-day free trial. " +
+                "Everything else in NightShift stays free and open source.",
+                "See NightShift Pro", "Close");
+            if (choice == 0) OpenProPage();
         }
 
-        public const string LiveWatchPitch = "Live watch keeps an eye on up to three Twitch or YouTube streams while they're live, " +
-            "spots the moments chat goes wild, and has a captioned vertical clip ready minutes later.";
+        public const string LiveWatchPitch = "Live watch keeps an eye on up to three Twitch, Kick or YouTube streams while they're live, " +
+            "spots the moments chat goes wild, the streamer yells or a mod types !clip, and has a captioned vertical clip ready minutes later.";
+        public const string TopClipsPitch = "Top clips takes the most-viewed clips viewers made on a Twitch or Kick channel today or this week " +
+            "and turns them into captioned vertical clips with an AI title, crediting the streamer.";
         public const string ReelsPitch = "Auto-post publishes the clips you choose to Instagram and Facebook Reels and YouTube Shorts, " +
             "or sends them to your TikTok drafts, best score first.";
     }

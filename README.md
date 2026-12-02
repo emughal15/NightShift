@@ -15,7 +15,7 @@ NightShift also has a general job queue for long GPU work such as overnight rend
 
 NightShift is open core. This repository is the free edition (MIT): the job queue, the Tonight dashboard, Clipper for YouTube videos and Twitch VODs, the Clips page, alerts, the morning report and everything else below.
 
-**NightShift Pro** adds **Live watch** (live Twitch and YouTube clipping, with live chat beside each run) and **Auto-post Reels**. It is $19.99 a year with a 7-day free trial; enter the Gumroad license key under **Settings → NightShift Pro**. One key works on up to three PCs, and a checked key keeps working offline for 14 days. Sections that need Pro say so.
+**NightShift Pro** adds **Live watch** (live Twitch, Kick and YouTube clipping, with live chat beside each run), **Top clips** (viewers' most-viewed Twitch and Kick clips, re-made vertical) and **Auto-post Reels**. It is $19.99 a year with a 7-day free trial; enter the Gumroad license key under **Settings → NightShift Pro**. One key works on up to three PCs, and a checked key keeps working offline for 14 days. Sections that need Pro say so.
 
 ## Live clipping: quick start
 
@@ -30,7 +30,7 @@ NightShift is open core. This repository is the free edition (MIT): the job queu
 
    | Field | Example | What it does |
    |---|---|---|
-   | Channel | `kaicenat, theburntpeanut` | 1–3 Twitch names or links |
+   | Channel | `kaicenat, kick.com/xqc` | 1–3 Twitch names, or Twitch, Kick or YouTube Live links, mixed in one job |
    | Seconds before / after | `70` / `30` | Video kept around each chat spike (up to 540 s in total) |
    | Min clip seconds | `65` | Shortest clip to keep. Use 61 or more for TikTok's over-a-minute rewards; it can't be more than before + after |
    | Stage clips scoring | `3.5` | Copy clips at or above this score, with their post text, into `to-upload` beside `nightshift.json`. Leave blank to turn off |
@@ -185,7 +185,13 @@ Open **Clips** on the sidebar to browse runs, newest first. Each finished video 
 
 ### Live watch (Pro)
 
-See [Live clipping: quick start](#live-clipping-quick-start) for setup and every field. Twitch chat is read anonymously over TLS and logged locally in each run's `chat.log`. Without Ollama, a chat spike gets a simple title and keeps its whole captured window. The defaults are 40 seconds before and 20 after a spike, clips of at least 30 seconds, and up to six clips per hour for six hours.
+See [Live clipping: quick start](#live-clipping-quick-start) for setup and every field. Twitch chat is read anonymously over TLS, Kick chat as a signed-out guest, and both are logged locally in each run's `chat.log`. Besides chat spikes, Live watch also clips when the streamer suddenly gets much louder than usual (yelling, screaming, a big laugh), and when someone types `!clip` in chat: one moderator or the streamer clips right away (even past the hourly limit), or three different viewers within 20 seconds. A `!clip` clip centres 15 seconds before the command, since people type it after the moment. Without Ollama, a chat spike gets a simple title and keeps its whole captured window. The defaults are 40 seconds before and 20 after a spike, clips of at least 30 seconds, and up to six clips per hour for six hours.
+
+When the streamer yells, the clip punches in on them for a moment (**Settings → Zoom in when the streamer yells**). In the split, crop and both layouts, the gameplay part pans to follow the action instead of staying centred (**Settings → Follow the action**). Both are on by default.
+
+### Top clips (Pro)
+
+Open **Clips → Top clips** (or **From template → Top clips**), type up to five Twitch names or Kick links, and pick today or this week. NightShift takes each channel's most-viewed clips that viewers made, writes an AI title, hook and post text, adds captions and makes them vertical (split with the streamer's facecam by default). Clips longer than 45 seconds are trimmed to the best part. Each post text credits the streamer (and on Kick, the viewer who clipped it). The score comes from views: about 3 for 100 views, 5 for 10,000. Clips already made are listed in `clips\top-clips-seen.json` and skipped next time. YouTube has no public clip list, so it isn't supported.
 
 ### Auto-post Reels (Pro)
 
@@ -233,6 +239,7 @@ The queue and settings in `nightshift.json` survive a power cut or a PC crash:
 | `PythonPath`, `OllamaModel` | `python`, `llama3.1` | Python executable and optional local AI model used by Clipper |
 | `FfmpegPath` | empty | ffmpeg.exe to use; empty uses the bundled copy (portable package) or `PATH` |
 | `CaptionStyle`, `CaptionPosition`, `CaptionKeywords` | `bold`, `auto`, empty | Caption look (`bold`, `yellow`, `boxed`, `clean`, `off`), where captions sit (`auto`, `top`, `middle`, `bottom`), and comma-separated words to colour |
+| `TranslateTo` | `off` | Also make a copy of each new clip with its captions, hook, title and post text in Spanish, Portuguese, French, German, Italian, Dutch, Polish, Turkish or Indonesian, saved in `clips\<Language>` inside the run folder. Needs Use AI. A re-cut removes the old copy |
 | `AutoPostReels` | off | Post clips from `to-reels` to Facebook and Instagram Reels (see [Auto-post Reels](#auto-post-reels-pro)) |
 | `AutoPostShorts`, `AutoPostTikTok` | off, off | Upload clips from `to-shorts` to YouTube, and send clips from `to-tiktok` to TikTok drafts (see [YouTube Shorts and TikTok drafts](#youtube-shorts-and-tiktok-drafts-pro)) |
 | `KeepLiveFootage` | on | Pro: keep each live clip's raw footage so the Clips page can trim or re-layout it |
@@ -258,7 +265,7 @@ Run this command in PowerShell from the project folder. It uses the demo script 
 dotnet run --project .\tests\EngineTest.csproj -- .\examples\demo-job.ps1
 ```
 
-With the NightShift Pro checkout in `.\pro`, the same command builds and tests Pro too. Its Python tests cover Live watch's AI clip picks, YouTube Live links and chat, and the Reels poster. They need no network and use the Clipper's own Python:
+With the NightShift Pro checkout in `.\pro`, the same command builds and tests Pro too. Its Python tests cover Live watch's AI clip picks, YouTube and Kick Live links and chat, and the Reels poster. They need no network and use the Clipper's own Python:
 
 ```powershell
 .\tools\clipper\.venv\Scripts\python.exe -m unittest discover -s .\pro\tests -p "test_*.py"

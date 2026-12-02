@@ -12,15 +12,24 @@ namespace NightShift
     public static class DarkTitleBar
     {
         const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        const int DWMWA_BORDER_COLOR = 34, DWMWA_CAPTION_COLOR = 35, DWMWA_TEXT_COLOR = 36;  // Windows 11 only
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
-        /// Enable or disable the dark title bar on a window.
+        /// Dark or light title bar. On Windows 11 it also takes the window's own colours, so the bar
+        /// blends into the page instead of sitting on top as a white or grey strip.
         public static void Set(IntPtr handle, bool dark)
         {
             int value = dark ? 1 : 0;
             DwmSetWindowAttribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref value, sizeof(int));
+            var p = DesktopStyle.Current;
+            int caption = ColorRef(p.Surface), text = ColorRef(p.Ink), border = ColorRef(p.Line);
+            DwmSetWindowAttribute(handle, DWMWA_CAPTION_COLOR, ref caption, sizeof(int));  // fails quietly on Windows 10
+            DwmSetWindowAttribute(handle, DWMWA_TEXT_COLOR, ref text, sizeof(int));
+            DwmSetWindowAttribute(handle, DWMWA_BORDER_COLOR, ref border, sizeof(int));
         }
+
+        static int ColorRef(System.Drawing.Color c) => c.R | c.G << 8 | c.B << 16;    // Windows wants 0x00BBGGRR
     }
 
     /// Stops the PC going to sleep while jobs run.

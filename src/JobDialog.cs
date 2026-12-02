@@ -26,6 +26,7 @@ namespace NightShift
         {
             using (var f = new Form())
             {
+                DesktopStyle.Dress(f);                                           // themed title bar
                 float k; using (var g = f.CreateGraphics()) k = g.DpiX / 96f;   // screen scale
                 Func<int, int> S = px => (int)(px * k);                          // scale a size
                 var p = DesktopStyle.Current;
@@ -48,7 +49,7 @@ namespace NightShift
                 f.Controls.Add(t);
 
                 var name = Row(t, "Name", job.Name, null);                     // one row per setting
-                var type = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+                var type = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
                 type.Items.Add("PowerShell script (.ps1)");
                 type.Items.Add("Program or command (e.g. python.exe)");
                 type.SelectedIndex = job.Type == JobType.Command ? 1 : 0;
@@ -60,7 +61,7 @@ namespace NightShift
                 var rx = Row(t, "Progress pattern", job.ProgressRegex, null);
                 var label = Row(t, "Progress word", job.ProgressLabel, null);
                 var done = Row(t, "Done if this file exists", job.DoneIfExists, "file");
-                var est = new NumericUpDown { Minimum = 0, Maximum = 100000, Value = Math.Clamp(job.EstimateMinutes, 0, 100000), Width = S(90) };
+                var est = new DesktopNumber { Minimum = 0, Maximum = 100000, Value = Math.Clamp(job.EstimateMinutes, 0, 100000), Width = S(90) };
                 AddRow(t, "Rough length (minutes)", est, null);
                 var check = Row(t, "Check command", job.CheckCommand, null);    // runs after the job succeeds
                 var pass = Row(t, "Check passes if output has", job.CheckPassPattern, null);  // regex the check's output must match
@@ -102,17 +103,17 @@ namespace NightShift
 
                 ok.Click += (s, e) =>                                            // check before closing
                 {
-                    if (name.Text.Trim() == "") { MessageBox.Show(f, "Give the job a name.", "NightShift"); return; }
-                    if (run.Text.Trim() == "") { MessageBox.Show(f, "Choose the script or program to run.", "NightShift"); return; }
+                    if (name.Text.Trim() == "") { DesktopMessage.Show(f, "Give the job a name.", "NightShift"); return; }
+                    if (run.Text.Trim() == "") { DesktopMessage.Show(f, "Choose the script or program to run.", "NightShift"); return; }
                     if (rx.Text.Trim() != "")
                     {
                         try { new Regex(rx.Text.Trim()); }
-                        catch (ArgumentException ex) { MessageBox.Show(f, "The progress pattern isn't a valid regex:\n" + ex.Message, "NightShift"); return; }
+                        catch (ArgumentException ex) { DesktopMessage.Show(f, "The progress pattern isn't a valid regex:\n" + ex.Message, "NightShift"); return; }
                     }
                     if (pass.Text.Trim() != "")                                  // the check's pass pattern must be a valid regex too
                     {
                         try { new Regex(pass.Text.Trim()); }
-                        catch (ArgumentException ex) { MessageBox.Show(f, "The check pattern isn't a valid regex:\n" + ex.Message, "NightShift"); return; }
+                        catch (ArgumentException ex) { DesktopMessage.Show(f, "The check pattern isn't a valid regex:\n" + ex.Message, "NightShift"); return; }
                     }
                     f.DialogResult = DialogResult.OK;                            // all fine: close
                 };
@@ -121,20 +122,20 @@ namespace NightShift
                 {
                     if (JobDialog.QueueIsActive() || JobDialog.TestIsRunning)
                     {
-                        MessageBox.Show(f, "Cannot test: the queue is running or another test is in progress.", "NightShift");
+                        DesktopMessage.Show(f, "Cannot test: the queue is running or another test is in progress.", "NightShift");
                         return;
                     }
-                    if (name.Text.Trim() == "") { MessageBox.Show(f, "Give the job a name.", "NightShift"); return; }
-                    if (run.Text.Trim() == "") { MessageBox.Show(f, "Choose the script or program to run.", "NightShift"); return; }
+                    if (name.Text.Trim() == "") { DesktopMessage.Show(f, "Give the job a name.", "NightShift"); return; }
+                    if (run.Text.Trim() == "") { DesktopMessage.Show(f, "Choose the script or program to run.", "NightShift"); return; }
                     if (rx.Text.Trim() != "")
                     {
                         try { new Regex(rx.Text.Trim()); }
-                        catch (ArgumentException ex) { MessageBox.Show(f, "The progress pattern isn't a valid regex:\n" + ex.Message, "NightShift"); return; }
+                        catch (ArgumentException ex) { DesktopMessage.Show(f, "The progress pattern isn't a valid regex:\n" + ex.Message, "NightShift"); return; }
                     }
                     if (pass.Text.Trim() != "")
                     {
                         try { new Regex(pass.Text.Trim()); }
-                        catch (ArgumentException ex) { MessageBox.Show(f, "The check pattern isn't a valid regex:\n" + ex.Message, "NightShift"); return; }
+                        catch (ArgumentException ex) { DesktopMessage.Show(f, "The check pattern isn't a valid regex:\n" + ex.Message, "NightShift"); return; }
                     }
 
                     var testJob = new Job
@@ -155,7 +156,7 @@ namespace NightShift
                         PauseAfter = pauseAfter.Checked
                     };
 
-                    var confirm = MessageBox.Show(f,
+                    var confirm = DesktopMessage.Show(f,
                         "This runs the real command with the values above.\n" +
                         "It can create or overwrite output files.\n\n" +
                         "Run the test now?",
@@ -176,7 +177,7 @@ namespace NightShift
                         });
 
                         if (result != null)
-                            MessageBox.Show(f, result, "Test Result", MessageBoxButtons.OK, result.StartsWith("FAIL") ? MessageBoxIcon.Error : MessageBoxIcon.Information);
+                            DesktopMessage.Show(f, result, "Test Result", MessageBoxButtons.OK, result.StartsWith("FAIL") ? MessageBoxIcon.Error : MessageBoxIcon.Information);
                     }
                     finally
                     {
@@ -251,6 +252,7 @@ namespace NightShift
             var templates = cfg.TemplatesForPicker();
             using (var f = new Form())
             {
+                DesktopStyle.Dress(f);                                           // themed title bar
                 float k; using (var g = f.CreateGraphics()) k = g.DpiX / 96f;   // screen scale
                 Func<int, int> S = px => (int)(px * k);                          // scale a size
                 var p = DesktopStyle.Current;
@@ -270,7 +272,7 @@ namespace NightShift
                 t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(420)));
                 f.Controls.Add(t);
 
-                var pick = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };  // the template list
+                var pick = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };  // the template list
                 foreach (var tp in templates) pick.Items.Add(tp.Name);
                 AddRow(t, "Template", pick, null);
                 var fieldsPanel = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = p.Surface };  // the template's fields
@@ -279,7 +281,8 @@ namespace NightShift
                 t.Controls.Add(fieldsPanel, 0, t.RowCount);
                 t.SetColumnSpan(fieldsPanel, 2);
                 t.RowCount++;
-                var preview = new Label { AutoSize = true, MaximumSize = new Size(S(600), 0), ForeColor = p.Muted, Padding = new Padding(0, S(6), 0, S(6)) };  // which jobs it adds
+                // Which jobs it adds. Narrower than the fields so a long line wraps instead of widening the label column.
+                var preview = new Label { AutoSize = true, MaximumSize = new Size(S(500), 0), ForeColor = p.Muted, Padding = new Padding(0, S(6), 0, S(6)) };
                 t.Controls.Add(preview, 0, t.RowCount);
                 t.SetColumnSpan(preview, 2);
                 t.RowCount++;
@@ -305,8 +308,10 @@ namespace NightShift
                     var clipper = tp as ClipperTemplate;
 #if PRO
                     var liveWatch = tp as LiveWatchTemplate;
+                    var topClips = tp as TopClipsTemplate;
 #else
-                    object liveWatch = null;                                      // Live watch is in NightShift Pro
+                    object liveWatch = null;                                      // Live watch and Top clips are in NightShift Pro
+                    object topClips = null;
 #endif
                     fieldsPanel.SuspendLayout();
                     while (fieldsPanel.Controls.Count > 0) fieldsPanel.Controls[0].Dispose();
@@ -316,23 +321,24 @@ namespace NightShift
                     {
                         Control box;
 #if PRO
-                        string value = clipper?.DefaultValue(field) ?? liveWatch?.DefaultValue(field) ?? "";
+                        string value = clipper?.DefaultValue(field) ?? liveWatch?.DefaultValue(field) ?? topClips?.DefaultValue(field) ?? "";
 #else
                         string value = clipper?.DefaultValue(field) ?? "";
 #endif
-                        bool clipTemplate = clipper != null || liveWatch != null;
+                        bool clipTemplate = clipper != null || liveWatch != null || topClips != null;
                         string[] choices = field switch
                         {
                             ClipperTemplate.UseAi when clipTemplate => new[] { "yes", "no" },
                             ClipperTemplate.Layout when clipTemplate => new[] { "fit", "split", "crop", "both", "horizontal" },
 #if PRO
                             LiveWatchTemplate.Sensitivity when liveWatch != null => new[] { "normal", "low", "high" },
+                            TopClipsTemplate.From when topClips != null => TopClipsTemplate.Periods,
 #endif
                             _ => null
                         };
                         if (choices != null)
                         {
-                            var choice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+                            var choice = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList };
                             choice.Items.AddRange(choices);
                             choice.SelectedItem = value;
                             box = choice;
@@ -340,7 +346,9 @@ namespace NightShift
                         else box = new TextBox
                         {
                             BorderStyle = BorderStyle.FixedSingle, Text = value,
-                            PlaceholderText = liveWatch != null && field == "Channel" ? "e.g. fanum, https://youtube.com/@ohnepixel/live" :
+                            PlaceholderText = liveWatch != null && field == "Channel" ? "e.g. fanum, kick.com/xqc, https://youtube.com/@ohnepixel/live" :
+                                topClips != null && field == "Channel" ? "e.g. jynxzi, kick.com/xqc (up to 5)" :
+                                topClips != null && field == "Stage clips scoring" ? "Blank = off, or e.g. 3 (100 views is about 3)" :
                                 liveWatch != null && field == ClipperTemplate.FacecamBox ? "Blank finds it automatically, or e.g. 17,70,14,30, or per channel: 12,66,22,34; auto" :
                                 clipTemplate && field == ClipperTemplate.FacecamBox ? "Blank finds it automatically, or e.g. 17,70,14,30" : ""
                         };
@@ -351,7 +359,7 @@ namespace NightShift
                     }
                     fieldsPanel.ResumeLayout();
                     const string addsOne = "Adds one job. The clips and review page are saved under clips next to nightshift.json.";
-                    preview.Text = clipper != null || liveWatch != null
+                    preview.Text = clipper != null || liveWatch != null || topClips != null
                         ? addsOne
                         : "Adds " + tp.Jobs.Count + " job(s): " + string.Join(", ", tp.Jobs.ConvertAll(j => j.Name)) +
                           "\n{Field} in the template becomes what you type; {Field:safe} becomes a file-name version of it.";
@@ -385,6 +393,65 @@ namespace NightShift
                 var row = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Dock = DockStyle.Fill };
                 row.Controls.Add(cancel);
                 row.Controls.Add(ok);
+#if PRO
+                // Live watch: record a few seconds of each channel and show the split layout before adding the job.
+                var check = new DesktopButton
+                {
+                    Text = "Check facecam", Size = new Size(S(150), S(34)), AccessibleName = "Check facecam",
+                    Margin = new Padding(3, 3, S(24), 3)
+                };
+                row.Controls.Add(check);
+                void ShowCheck() => check.Visible = templates[pick.SelectedIndex] is LiveWatchTemplate;
+                pick.SelectedIndexChanged += (s, e) => ShowCheck();
+                ShowCheck();
+                CancellationTokenSource checking = null;
+                f.FormClosed += (s, e) => checking?.Cancel();
+                check.Click += async (s, e) =>
+                {
+                    if (checking != null) { checking.Cancel(); return; }      // second click stops it
+                    if (!boxes.TryGetValue(LiveWatchTemplate.Channel, out var channelBox) ||
+                        !boxes.TryGetValue(ClipperTemplate.FacecamBox, out var camBox)) return;
+                    IReadOnlyList<string> channels;
+                    try { channels = LiveWatchTemplate.ChannelNames(channelBox.Text); }
+                    catch (ArgumentException ex) { DesktopMessage.Show(f, ex.Message, "NightShift"); channelBox.Focus(); return; }
+                    string[] typed = camBox.Text.Trim().Length == 0 ? new[] { "auto" } : camBox.Text.Split(';').Select(box => box.Trim()).ToArray();
+                    if (typed.Length > 1 && typed.Length != channels.Count)
+                    {
+                        DesktopMessage.Show(f, "Enter one facecam box for all channels, or one per channel in the same order, separated by ;.", "NightShift");
+                        camBox.Focus();
+                        return;
+                    }
+                    checking = new CancellationTokenSource();
+                    var token = checking.Token;
+                    string said = preview.Text;
+                    check.Text = "Stop checking";
+                    preview.Text = "Recording a few seconds of " + string.Join(", ", channels) + " to check the facecam (about 30 seconds)...";
+                    string root = Path.Combine(Path.GetTempPath(), "nightshift-facecam-check-" + Guid.NewGuid().ToString("N"));
+                    try
+                    {
+                        var results = await System.Threading.Tasks.Task.WhenAll(channels.Select((channel, i) =>
+                            FacecamCheck.Run(cfg, channel, typed.Length == 1 ? typed[0] : typed[i],
+                                Path.Combine(root, i.ToString(System.Globalization.CultureInfo.InvariantCulture)), token)));
+                        if (f.IsDisposed || token.IsCancellationRequested) return;
+                        preview.Text = said;
+                        string chosen = FacecamCheck.ShowResults(f, results, S);
+                        if (chosen != null && !camBox.IsDisposed) camBox.Text = chosen;
+                    }
+                    catch (OperationCanceledException) { }
+                    finally
+                    {
+                        checking.Dispose();
+                        checking = null;
+                        if (!f.IsDisposed)
+                        {
+                            check.Text = "Check facecam";
+                            if (preview.Text.StartsWith("Recording a few seconds", StringComparison.Ordinal)) preview.Text = said;
+                        }
+                        try { if (Directory.Exists(root)) Directory.Delete(root, true); }
+                        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+                    }
+                };
+#endif
                 t.Controls.Add(row, 0, t.RowCount);
                 t.SetColumnSpan(row, 2);
                 t.RowCount++;
@@ -397,12 +464,13 @@ namespace NightShift
                     var template = templates[pick.SelectedIndex];
                     foreach (var kv in boxes)
                     {
-                        bool optional = kv.Key == ClipperTemplate.FacecamBox && (template is ClipperTemplate || template.Name.StartsWith("Live watch"));
-                        if (!optional && kv.Value.Text.Trim() == "") { MessageBox.Show(f, "Fill in \"" + kv.Key + "\".", "NightShift"); kv.Value.Focus(); return; }
+                        bool builtIn = template is ClipperTemplate || template.Name.StartsWith("Live watch") || template.Name.StartsWith("Top clips");
+                        bool optional = builtIn && (kv.Key == ClipperTemplate.FacecamBox || kv.Key == "Stage clips scoring");   // blank = find it / off
+                        if (!optional && kv.Value.Text.Trim() == "") { DesktopMessage.Show(f, "Fill in \"" + kv.Key + "\".", "NightShift"); kv.Value.Focus(); return; }
                         values[kv.Key] = kv.Value.Text.Trim();
                     }
                     try { jobs = template.Make(values); }
-                    catch (ArgumentException ex) { MessageBox.Show(f, ex.Message, "NightShift"); return; }
+                    catch (ArgumentException ex) { DesktopMessage.Show(f, ex.Message, "NightShift"); return; }
                     f.DialogResult = DialogResult.OK;
                 };
 
@@ -434,6 +502,7 @@ namespace NightShift
                 StartPosition = FormStartPosition.CenterParent,
                 ClientSize = new Size(S(700), S(400))
             };
+            DesktopStyle.Dress(logForm);                                         // themed title bar
             try { logForm.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(S(12)), BackColor = p.Surface };
@@ -577,7 +646,7 @@ namespace NightShift
             {
                 if (!done.IsSet)
                 {
-                    var ans = MessageBox.Show(logForm, "The test is still running. Close anyway?", "Test Job", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    var ans = DesktopMessage.Show(logForm, "The test is still running. Close anyway?", "Test Job", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                     if (ans != DialogResult.Yes) return;
                 }
                 logForm.Close();
@@ -700,6 +769,7 @@ namespace NightShift
 
             using (var f = new Form())
             {
+                DesktopStyle.Dress(f);                                           // themed title bar
                 var p = DesktopStyle.Current;
                 f.Text = "Trim & Export: " + job.Name;
                 f.Font = new Font("Segoe UI", 10f);
@@ -850,18 +920,18 @@ namespace NightShift
             string src, string startStr, string endStr, string dst, bool reencode, string durLabel)
         {
             if (string.IsNullOrWhiteSpace(src) || !File.Exists(src))
-            { MessageBox.Show(owner, "Choose a valid source video file.", "NightShift"); return false; }
+            { DesktopMessage.Show(owner, "Choose a valid source video file.", "NightShift"); return false; }
             if (string.IsNullOrWhiteSpace(dst))
-            { MessageBox.Show(owner, "Choose a destination file.", "NightShift"); return false; }
+            { DesktopMessage.Show(owner, "Choose a destination file.", "NightShift"); return false; }
             if (Path.GetFullPath(src) == Path.GetFullPath(dst))
-            { MessageBox.Show(owner, "Destination must be different from the source.", "NightShift"); return false; }
+            { DesktopMessage.Show(owner, "Destination must be different from the source.", "NightShift"); return false; }
             if (File.Exists(dst))
-            { MessageBox.Show(owner, "Destination file already exists. Choose a different name.", "NightShift"); return false; }
+            { DesktopMessage.Show(owner, "Destination file already exists. Choose a different name.", "NightShift"); return false; }
 
             // Parse start/end
             TimeSpan start, end;
             if (!TryParseTime(startStr, out start))
-            { MessageBox.Show(owner, "Start time must be HH:MM:SS or MM:SS.", "NightShift"); return false; }
+            { DesktopMessage.Show(owner, "Start time must be HH:MM:SS or MM:SS.", "NightShift"); return false; }
             bool hasEnd = TryParseTime(endStr, out end);
 
             // Get duration from label or probe
@@ -878,12 +948,12 @@ namespace NightShift
             if (duration > TimeSpan.Zero)
             {
                 if (start >= duration)
-                { MessageBox.Show(owner, "Start time must be before the end of the video.", "NightShift"); return false; }
+                { DesktopMessage.Show(owner, "Start time must be before the end of the video.", "NightShift"); return false; }
                 if (hasEnd && end > duration)
-                { MessageBox.Show(owner, "End time must be within the video duration.", "NightShift"); return false; }
+                { DesktopMessage.Show(owner, "End time must be within the video duration.", "NightShift"); return false; }
             }
             if (hasEnd && end <= start)
-            { MessageBox.Show(owner, "End time must be after start time.", "NightShift"); return false; }
+            { DesktopMessage.Show(owner, "End time must be after start time.", "NightShift"); return false; }
 
             // Find FFmpeg
             string ffmpeg = FindFfmpeg(cfg);
@@ -893,7 +963,7 @@ namespace NightShift
                           "Install FFmpeg and add it to your PATH,\n" +
                           "or set \"FfmpegPath\" in nightshift.json to the full path of ffmpeg.exe.\n" +
                           "Download: https://ffmpeg.org/download.html";
-                MessageBox.Show(owner, msg, "NightShift", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                DesktopMessage.Show(owner, msg, "NightShift", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return false;
             }
 
@@ -1090,6 +1160,7 @@ namespace NightShift
                 StartPosition = FormStartPosition.CenterParent,
                 ClientSize = new Size(S(600), S(350))
             };
+            DesktopStyle.Dress(logForm);                                         // themed title bar
             try { logForm.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(S(12)), BackColor = p.Surface };
