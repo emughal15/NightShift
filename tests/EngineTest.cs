@@ -1563,7 +1563,7 @@ namespace NightShift
         }
 
 #if PRO
-        static void ProLicenseChecks()              // the 7-day trial, Gumroad's replies, and the Live watch gate
+        static void ProLicenseChecks()              // the 14-day trial, Gumroad's replies, and the Live watch gate
         {
             ProLicense.ResetForTests();
             Check(ProLicense.InTrial && ProLicense.Allowed && !ProLicense.Licensed, "A first run should start the free trial.");
@@ -1581,9 +1581,13 @@ namespace NightShift
 
             // an expired trial: the gate closes, a good key opens it, a refund closes it again
             string file = Path.Combine(ProLicense.StateFolder, "pro-license.json");
-            File.WriteAllText(file, "{\"TrialStartedUtc\":\"" + DateTime.UtcNow.AddDays(-8).ToString("o") + "\"}");
+            Check(Edition.TrialDays == 14, "The free trial is 14 days.");
+            File.WriteAllText(file, "{\"TrialStartedUtc\":\"" + DateTime.UtcNow.AddDays(-13).ToString("o") + "\"}");
             ProLicense.ResetForTests();
-            Check(!ProLicense.InTrial && !ProLicense.Allowed, "The trial should end after 7 days.");
+            Check(ProLicense.InTrial && ProLicense.Allowed, "Day 13 is still in the free trial.");
+            File.WriteAllText(file, "{\"TrialStartedUtc\":\"" + DateTime.UtcNow.AddDays(-15).ToString("o") + "\"}");
+            ProLicense.ResetForTests();
+            Check(!ProLicense.InTrial && !ProLicense.Allowed, "The trial should end after 14 days.");
             var saved = ProLicense.Verifier;
             try
             {

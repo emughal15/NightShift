@@ -202,10 +202,10 @@ namespace NightShift
             var proButton = new DesktopButton { Text = Edition.IsPro ? "License" : "Get Pro", AccessibleName = Edition.IsPro ? "NightShift Pro license" : "Get NightShift Pro" };
 #if PRO
             proButton.Click += (s, e) => ProLicense.ShowLicense(FindForm());
-            AddSetting("", "NightShift Pro", "Live watch and auto-post. " + Edition.TrialDays + "-day free trial, then " + Edition.ProPrice + ". See your trial or enter your Gumroad license key.", proButton);
+            AddSetting("", "NightShift Pro", "Live watch, Top clips and auto-post. Everything is free for " + Edition.TrialDays + " days, with no key or card; then " + Edition.ProPrice + ". See your trial or enter your Gumroad license key.", proButton);
 #else
-            proButton.Click += (s, e) => Edition.ShowProOffer(FindForm(), "Live watch and auto-post", Edition.LiveWatchPitch + " " + Edition.ReelsPitch);
-            AddSetting("", "NightShift Pro", "Adds Live watch and auto-post for " + Edition.ProPrice + ", with a " + Edition.TrialDays + "-day free trial. The rest of NightShift stays free and open source.", proButton);
+            proButton.Click += (s, e) => Edition.ShowProOffer(FindForm(), "Live watch, Top clips and auto-post", Edition.LiveWatchPitch + " " + Edition.ReelsPitch);
+            AddSetting("", "NightShift Pro", "Adds Live watch, Top clips and auto-post for " + Edition.ProPrice + ", free for the first " + Edition.TrialDays + " days. The rest of NightShift stays free and open source.", proButton);
 #endif
 
             var setupAgainBtn = new DesktopButton { Text = "Run setup again", AccessibleName = "Run the first-time setup wizard again" };
