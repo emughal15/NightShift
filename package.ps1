@@ -161,7 +161,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $repo 'tools\clipper\face_detection_yunet_2023mar.onnx') -Destination $scripts  # facecam auto-detect
     $proScripts = Join-Path $repo 'pro\tools\clipper'                  # NightShift Pro, when its checkout is in .\pro
     if (Test-Path -LiteralPath (Join-Path $repo 'pro\src')) {
-        foreach ($file in @('livewatch.py', 'metapost.py', 'autopost.py')) {
+        foreach ($file in @('livewatch.py', 'topclips.py', 'metapost.py', 'autopost.py')) {
             Copy-Item -LiteralPath (Join-Path $proScripts $file) -Destination $scripts
         }
         # The YouTube Shorts and TikTok drafts setup guide the README points to (Reels setup is in the public clipper README)

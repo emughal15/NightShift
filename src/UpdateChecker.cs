@@ -166,7 +166,7 @@ namespace NightShift
         {
             if (IsOwnerBuild)
             {
-                MessageBox.Show(owner, OwnerBuildMessage, "NightShift");
+                DesktopMessage.Show(owner, OwnerBuildMessage, "NightShift");
                 return;
             }
             var form = owner as Form;
@@ -191,7 +191,7 @@ namespace NightShift
                 if (zipPath == null)
                 {
                     progress.Close();
-                    MessageBox.Show(owner, "Download or verification failed. See NightShift events for details.", "NightShift");
+                    DesktopMessage.Show(owner, "Download or verification failed. See NightShift events for details.", "NightShift");
                     return;
                 }
 
@@ -209,7 +209,7 @@ namespace NightShift
                 if (!File.Exists(updaterPath))
                 {
                     progress.Close();
-                    MessageBox.Show(owner, "Updater not found. Please re-download NightShift.", "NightShift");
+                    DesktopMessage.Show(owner, "Updater not found. Please re-download NightShift.", "NightShift");
                     return;
                 }
 
@@ -236,7 +236,7 @@ namespace NightShift
             catch (Exception ex)
             {
                 progress.Close();
-                MessageBox.Show(owner, "Failed to start update: " + ex.Message, "NightShift");
+                DesktopMessage.Show(owner, "Failed to start update: " + ex.Message, "NightShift");
             }
         }
 
@@ -244,22 +244,29 @@ namespace NightShift
         sealed class UpdateProgressForm : Form
         {
             readonly Label status = new Label { AutoSize = true };
-            readonly ProgressBar bar = new ProgressBar { Style = ProgressBarStyle.Continuous, Minimum = 0, Maximum = 100 };
+            readonly DesktopProgress bar = new DesktopProgress { Maximum = 100, Dock = DockStyle.Fill };   // the Windows bar stays light in dark mode
             readonly Label detail = new Label { AutoSize = true };
 
             public UpdateProgressForm(string title)
             {
+                var p = DesktopStyle.Current;
                 Text = title;
-                Size = new Size(400, 160);
+                Font = new Font("Segoe UI", 10f);
+                BackColor = p.Surface;
+                ForeColor = p.Ink;
+                detail.ForeColor = p.Muted;
                 FormBorderStyle = FormBorderStyle.FixedDialog;
                 StartPosition = FormStartPosition.CenterParent;
                 MaximizeBox = false;
                 MinimizeBox = false;
                 ShowInTaskbar = false;
+                DesktopStyle.Dress(this);                                        // themed title bar
+                float k = DeviceDpi / 96f;
+                ClientSize = new Size((int)(420 * k), (int)(130 * k));
 
-                var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20), RowCount = 3, ColumnCount = 1 };
+                var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding((int)(20 * k)), RowCount = 3, ColumnCount = 1, BackColor = p.Surface };
                 layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, (int)(30 * k)));
                 layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                 layout.Controls.Add(status, 0, 0);
                 layout.Controls.Add(bar, 0, 1);

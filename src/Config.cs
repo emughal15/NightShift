@@ -139,7 +139,11 @@ namespace NightShift
         public string CaptionPosition { get; set; } = "auto";       // auto = each layout's own spot
         public string CaptionKeywords { get; set; } = "";           // comma-separated words coloured when said
         public bool HookBanner { get; set; } = true;                // large hook line at the start of each clip
+        public static readonly string[] TranslateLanguages = { "off", "Spanish", "Portuguese", "French", "German", "Italian", "Dutch", "Polish", "Turkish", "Indonesian" };
+        public string TranslateTo { get; set; } = "off";            // also make each clip with captions in this language (needs AI)
         public bool KeepLiveFootage { get; set; } = true;           // keep each live clip's raw moment so it can be re-cut
+        public bool ZoomOnYells { get; set; } = true;               // live clips punch in when the streamer yells
+        public bool FollowAction { get; set; } = true;              // the split layout's gameplay half pans to the action
         public Dictionary<string, string> FacecamBoxes { get; set; } = new Dictionary<string, string>();  // live channel -> its facecam box, filled into Live watch next time
 
         public static string BundledFfmpeg => Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffmpeg.exe");
@@ -278,7 +282,7 @@ namespace NightShift
         {
             var templates = new List<JobTemplate>(Templates);                           // keep the built-in out of nightshift.json
 #if PRO
-            var builtIns = new JobTemplate[] { new ClipperTemplate(this), new LiveWatchTemplate(this) };   // Live watch is a NightShift Pro feature
+            var builtIns = new JobTemplate[] { new ClipperTemplate(this), new LiveWatchTemplate(this), new TopClipsTemplate(this) };   // Live watch and Top clips are NightShift Pro features
 #else
             var builtIns = new JobTemplate[] { new ClipperTemplate(this) };
 #endif

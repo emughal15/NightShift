@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -55,7 +56,10 @@ namespace NightShift
 #endif
 #if PRO
                 LiveWatchYouTube();
+                LiveWatchKick();
+                TopClips();
 #endif
+                TranslateSetting();
                 ClipTemplateLayouts();
 #if PRO
                 ChatLogTailing();
@@ -92,6 +96,7 @@ namespace NightShift
                 UpdateFreeProSeparation();
                 UpdateSecondUpdateWithPrevious();
                 PostingQueue();
+                ThemedWindows();                    // no white Windows parts in dark mode
                 Console.WriteLine("Settings compatibility, the four engine checks and all new feature checks passed.");
                 return 0;
             }
@@ -404,8 +409,8 @@ namespace NightShift
             var custom = new JobTemplate { Name = "Clipper" };
             cfg.Templates.Add(custom);
             var templates = cfg.TemplatesForPicker();
-            Check(templates.Count == (Edition.IsPro ? 3 : 2) && templates[0] == custom && templates[1].Name == "Clipper (built-in)" &&
-                (!Edition.IsPro || templates[2].Name.StartsWith("Live watch")) && cfg.Templates.Count == 1,
+            Check(templates.Count == (Edition.IsPro ? 4 : 2) && templates[0] == custom && templates[1].Name == "Clipper (built-in)" &&
+                (!Edition.IsPro || templates[2].Name.StartsWith("Live watch") && templates[3].Name == "Top clips") && cfg.Templates.Count == 1,
                 "The built-in Clipper should be available without changing a saved template with the same name.");
 
             string python = Path.Combine(folder, "Python env", "python.exe");
@@ -525,9 +530,32 @@ namespace NightShift
             Check(template.RememberedBoxes("caseoh_") == "0,13,21,27", "Boxes typed in older Live watch jobs should be found too.");
             cfg.Jobs.Clear();
             cfg.FacecamBoxes.Clear();
-            foreach (string valid in new[] { "Ab12", "someone_123", "https://twitch.tv/Ab12/", "https://www.twitch.tv/Ab12" })
+            // "Check facecam": the script call, its PREVIEW lines, and the boxes written back in channel order.
+            var checkArgs = FacecamCheck.Arguments("lw.py", "nickeh30", " ", "C:\\tmp\\0", "C:\\ff\\ffmpeg.exe");
+            Check(string.Join("|", checkArgs) == "-u|lw.py|--preview-facecam|--channel|nickeh30|--facecam|auto|--out|C:\\tmp\\0|--ffmpeg|C:\\ff\\ffmpeg.exe",
+                "Check facecam should call livewatch.py --preview-facecam with auto for a blank box: " + string.Join(" ", checkArgs));
+            string shot = Path.Combine(folder, "preview.jpg");
+            Directory.CreateDirectory(folder);
+            File.WriteAllBytes(shot, new byte[] { 1 });
+            var checks = new[]
+            {
+                FacecamCheck.Parse("nickeh30", "0,16,34,36", "Loading\nPREVIEW: OK 0,16,34,36\n", shot),
+                FacecamCheck.Parse("lacy", "0,0,25,26", "PREVIEW: MOVED 5.5,37.2,20.3,25.7", shot),
+                FacecamCheck.Parse("cinna", "0,0,26.5,33.3", "PREVIEW: UNCHECKED 0,0,26.5,33.3", shot),
+                FacecamCheck.Parse("xqc", "auto", "PREVIEW: NOFACE", shot),
+                FacecamCheck.Parse("kaicenat", "0,42,20,23", "PREVIEW: OFFLINE", shot),
+                FacecamCheck.Parse("fanum", "", "RESULT: FAIL Could not record the stream.", shot),
+                FacecamCheck.Parse("ohnepixel", "auto", "PREVIEW: OK 1,2,3,4", Path.Combine(folder, "missing.jpg"))
+            };
+            Check(string.Join(",", checks.Select(c => c.Status)) == "ok,moved,unchecked,noface,offline,fail,fail" &&
+                checks[5].Message.Contains("Could not record the stream.") && checks[3].Image == null,
+                "Check facecam should read each PREVIEW line, and fail when the picture is missing: " + string.Join(",", checks.Select(c => c.Status)));
+            Check(FacecamCheck.Boxes(checks) == "0,16,34,36; 5.5,37.2,20.3,25.7; 0,0,26.5,33.3; auto; 0,42,20,23; auto; auto",
+                "Check facecam should write back checked boxes, auto when no cam, and the typed box when it couldn't check: " + FacecamCheck.Boxes(checks));
+            File.Delete(shot);
+            foreach (string valid in new[] { "Ab12", "someone_123", "https://twitch.tv/Ab12/", "https://www.twitch.tv/Ab12", "xqc", "https://twitch.tv/xQc" })
                 Check(LiveWatchTemplate.ChannelName(valid) != null, "Valid Twitch channel rejected: " + valid);
-            foreach (string invalid in new[] { "a b c", "abc", "https://youtube.com/abcd", "https://www.twitch.tv/videos/1234",
+            foreach (string invalid in new[] { "a b c", "ab", "https://youtube.com/abcd", "https://www.twitch.tv/videos/1234",
                 "https://www.twitch.tv.evil.invalid/abcd", "abcd/", "abcdefghijklmnopqrstuvwxyZ" })
                 Check(LiveWatchTemplate.ChannelName(invalid) == null, "Invalid Twitch channel accepted: " + invalid);
             defaults["Use AI"] = "no";
@@ -588,6 +616,73 @@ namespace NightShift
             Check(Path.GetFileName(single.WorkingFolder).EndsWith("_live_youtube-AbC_123-xYz", StringComparison.Ordinal),
                 "A YouTube watch should use the video ID in a Windows-safe output folder.");
             Console.WriteLine("PASS YouTube Live channel validation, mixed group, facecam order and output folder");
+        }
+
+        static void LiveWatchKick()
+        {
+            const string xqc = "https://kick.com/xqc";
+            foreach (string link in new[] { xqc, "https://www.kick.com/xQc/", "kick.com/XQC", "www.kick.com/xqc" })
+                Check(LiveWatchTemplate.ChannelName(link) == xqc, "Kick link was rejected or normalized incorrectly: " + link);
+            Check(LiveWatchTemplate.ChannelName("https://kick.com/some-one_1") == "https://kick.com/some-one_1", "Kick names can have - and _.");
+            foreach (string invalid in new[]
+            {
+                "http://kick.com/xqc", "https://kick.com/xq", "https://kick.com/xqc/videos", "https://kick.com.evil.test/xqc",
+                "https://evilkick.com/xqc", "https://kick.com/xqc?x=1", "https://kick.com/@xqc", "kick.com/", "https://kick.com/a.b"
+            })
+                Check(LiveWatchTemplate.ChannelName(invalid) == null, "Invalid Kick link accepted: " + invalid);
+
+            var mixed = LiveWatchTemplate.ChannelNames("xqc, kick.com/xqc https://www.youtube.com/@ohnepixel/live KICK.com/XQC");
+            Check(string.Join(",", mixed) == "xqc," + xqc + ",https://www.youtube.com/@ohnepixel",
+                "Twitch xqc and Kick xqc are different channels; a repeated Kick link is one.");
+            var template = new LiveWatchTemplate(Config.Load(Path.Combine(root, "kick-live-config.json")));
+            Job single = template.Make(new Dictionary<string, string> { ["Channel"] = "kick.com/TrainwrecksTV" })[0];
+            Check(Path.GetFileName(single.WorkingFolder).EndsWith("_live_kick-trainwreckstv", StringComparison.Ordinal) &&
+                single.Arguments.Contains("--channel https://kick.com/trainwreckstv --out ") && single.Name.StartsWith("Live watch: trainwreckstv ("),
+                "A Kick watch should pass the Kick link to Python and use a kick- output folder.");
+            Job group = template.Make(new Dictionary<string, string> { ["Channel"] = "fanum, kick.com/xqc", ["Facecam box"] = "auto; 0,42,20,23" })[0];
+            Check(group.Arguments.Contains("--channel fanum," + xqc + " --out ") && group.Arguments.Contains("--facecam \"auto;0,42,20,23\""),
+                "A Twitch + Kick group should pass both channels and their facecam boxes.");
+            Console.WriteLine("PASS Kick Live channel validation, mixed group and output folder");
+        }
+
+        static void TopClips()
+        {
+            var names = TopClipsTemplate.ChannelNames("Jynxzi, kick.com/XQC https://www.twitch.tv/jynxzi/ https://kick.com/xqc");
+            Check(string.Join(",", names) == "jynxzi,https://kick.com/xqc", "Top clips should take Twitch names and Kick links once each.");
+            foreach (string invalid in new[] { "", "https://www.youtube.com/@ohnepixel/live", "a1a,b2b,c3c,d4d,e5e,f6f", "bad-name" })
+            {
+                bool rejected = false;
+                try { TopClipsTemplate.ChannelNames(invalid); }
+                catch (ArgumentException) { rejected = true; }
+                Check(rejected, "Top clips accepted an invalid channel list: " + invalid);
+            }
+
+            var cfg = Config.Load(Path.Combine(root, "top-clips-config.json"));
+            var template = new TopClipsTemplate(cfg);
+            Job job = template.Make(new Dictionary<string, string>
+            {
+                ["Channel"] = "jynxzi, kick.com/xqc", ["Top clips from"] = "this week", ["Clips per channel"] = "3",
+                ["Stage clips scoring"] = "", ["Use AI"] = "yes", ["Layout"] = "split"
+            })[0];
+            Check(job.Name.StartsWith("Top clips: jynxzi, xqc (") && Path.GetFileName(job.WorkingFolder).EndsWith("_top", StringComparison.Ordinal) &&
+                job.Arguments.Contains("topclips.py\" --channel jynxzi,https://kick.com/xqc --out ") &&
+                job.Arguments.Contains("--range week --count 3") && job.Arguments.Contains("--layout split --facecam \"auto\"") &&
+                !job.Arguments.Contains("--stage-dir") && job.Arguments.Contains("--ollama-model") &&
+                job.ClipReview.EndsWith("review.html") && job.ProgressRegex == @"^Clip (\d+)/(\d+)$",
+                "Top clips should pass its channels, period, count and split layout with an automatic facecam: " + job.Arguments);
+            Check(ProLicense.NeedsPro(job), "Top clips jobs need Pro.");
+            Job staged = template.Make(new Dictionary<string, string> { ["Channel"] = "xqc", ["Stage clips scoring"] = "3.5", ["Use AI"] = "no" })[0];
+            Check(staged.Arguments.Contains("--range day --count 5") && staged.Arguments.Contains("--stage-score 3.5") &&
+                staged.Arguments.Contains("--no-ai") && staged.Arguments.Contains("--layout split"), "Top clips defaults: today, 5 clips, split.");
+            foreach (var bad in new[] { ("Top clips from", "month"), ("Clips per channel", "0"), ("Clips per channel", "21"),
+                                         ("Stage clips scoring", "high"), ("Use AI", "maybe") })
+            {
+                bool rejected = false;
+                try { template.Make(new Dictionary<string, string> { ["Channel"] = "xqc", [bad.Item1] = bad.Item2 }); }
+                catch (ArgumentException) { rejected = true; }
+                Check(rejected, "Top clips accepted " + bad.Item1 + " = " + bad.Item2);
+            }
+            Console.WriteLine("PASS Top clips channels, arguments and checks");
         }
 
         static void LiveWatchGroups()
@@ -669,6 +764,25 @@ namespace NightShift
         }
 
 #endif
+        static void TranslateSetting()
+        {
+            var cfg = Config.Load(Path.Combine(root, "translate-config.json"));
+            string Arguments() => new ClipperTemplate(cfg).Make(new Dictionary<string, string>
+            {
+                ["Video link"] = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            })[0].Arguments;
+            Check(cfg.TranslateTo == "off" && !Arguments().Contains("--translate"), "Translation is off by default.");
+            foreach (var (setting, expected) in new[] { ("Spanish", "--translate Spanish"), ("Indonesian", "--translate Indonesian"),
+                                                         ("off", null), ("Klingon", null), (null, null) })
+            {
+                cfg.TranslateTo = setting;
+                string args = Arguments();
+                Check(expected == null ? !args.Contains("--translate") : args.Contains(expected),
+                    "Translate setting " + (setting ?? "null") + " gave: " + args);
+            }
+            Console.WriteLine("PASS Translate setting adds --translate only for a listed language");
+        }
+
         static void ClipTemplateLayouts()
         {
             var cfg = Config.Load(Path.Combine(root, "layouts.json"));
@@ -1783,6 +1897,40 @@ namespace NightShift
         static void Check(bool condition, string message)
         {
             if (!condition) throw new InvalidOperationException(message);
+        }
+
+        /// Windows draws its own drop-downs, number arrows, message boxes and title bars white in dark mode.
+        /// The app uses its themed ones instead; this catches a new window or control that slips back to the white kind.
+        static void ThemedWindows()
+        {
+            var (labels, results) = DesktopMessage.Buttons(System.Windows.Forms.MessageBoxButtons.YesNo);
+            Check(string.Join(",", labels) == "Yes,No" && results[1] == System.Windows.Forms.DialogResult.No, "YesNo should give Yes and No.");
+            (labels, results) = DesktopMessage.Buttons(System.Windows.Forms.MessageBoxButtons.OKCancel);
+            Check(string.Join(",", labels) == "OK,Cancel" && results[0] == System.Windows.Forms.DialogResult.OK, "OKCancel should give OK and Cancel.");
+            Check(DesktopMessage.Buttons(System.Windows.Forms.MessageBoxButtons.OK).labels.Length == 1, "OK should be one button.");
+
+            string root = AppContext.BaseDirectory;                     // the repo: the folder with NightShift.csproj
+            while (root != null && !File.Exists(Path.Combine(root, "NightShift.csproj"))) root = Path.GetDirectoryName(root.TrimEnd(Path.DirectorySeparatorChar, '/'));
+            if (root == null) { Console.WriteLine("SKIP themed windows source check (run from outside the repo)"); return; }
+            var files = Directory.GetFiles(Path.Combine(root, "src"), "*.cs").ToList();
+            string pro = Path.Combine(root, "pro", "src");
+            if (Directory.Exists(pro)) files.AddRange(Directory.GetFiles(pro, "*.cs"));
+            var problems = new List<string>();
+            foreach (string file in files)
+            {
+                string name = Path.GetFileName(file);
+                string code = File.ReadAllText(file);
+                if (code.Contains("new ComboBox")) problems.Add(name + ": new ComboBox (use DesktopCombo)");
+                if (code.Contains("new NumericUpDown")) problems.Add(name + ": new NumericUpDown (use DesktopNumber)");
+                if (code.Contains("TaskDialog.ShowDialog")) problems.Add(name + ": TaskDialog (use DesktopMessage.Choose)");
+                if (name != "Program.cs" && name != "DesktopMessage.cs" && code.Contains("MessageBox.Show("))
+                    problems.Add(name + ": MessageBox.Show (use DesktopMessage.Show)");
+                int windows = Regex.Matches(code, @"new Form\b|:\s*Form\b").Count;
+                int dressed = Regex.Matches(code, @"DesktopStyle\.Dress\(|DarkTitleBar\.Set\(").Count;
+                if (windows > dressed) problems.Add(name + ": " + windows + " windows but only " + dressed + " with a themed title bar (DesktopStyle.Dress)");
+            }
+            Check(problems.Count == 0, "White Windows parts would show in dark mode:\n  " + string.Join("\n  ", problems));
+            Console.WriteLine("PASS themed windows: no white drop-downs, number arrows, message boxes or title bars");
         }
 
         static void PostingQueue()

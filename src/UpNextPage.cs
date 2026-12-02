@@ -192,7 +192,7 @@ namespace NightShift
                 try { action(); }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
-                    MessageBox.Show(FindForm(), ex.Message, "NightShift");
+                    DesktopMessage.Show(FindForm(), ex.Message, "NightShift");
                 }
                 Reload(folder);
             };

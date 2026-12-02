@@ -190,7 +190,7 @@ namespace NightShift
             settingsPage.SaveRequested += (s, e) =>
             {
                 string problem = settingsPage.Problem();                     // check the boxes first
-                if (problem != null) { MessageBox.Show(this, problem, "NightShift"); return; }
+                if (problem != null) { DesktopMessage.Show(this, problem, "NightShift"); return; }
                 settingsPage.ApplyTo(cfg);
                 try { Startup.Set(cfg.StartWithWindows); }                   // add or remove the "start with Windows" entry
                 catch (Exception ex) { AddEvent("Could not change starting with Windows: " + ex.Message); }
@@ -199,7 +199,7 @@ namespace NightShift
                     AddEvent("Settings saved.");
                     ShowQueue();
                 }
-                else MessageBox.Show(this, "NightShift could not save the settings. See NightShift events for details.", "NightShift");
+                else DesktopMessage.Show(this, "NightShift could not save the settings. See NightShift events for details.", "NightShift");
             };
             settingsPage.TestAlertRequested += (s, e) => TestAlerts();
             settingsPage.CancelRequested += (s, e) => ShowQueue();
@@ -210,7 +210,7 @@ namespace NightShift
                     var args = new System.Collections.Generic.List<string>();
                     ClipperTemplate.AddCaptionArguments(cfg, args, quote: false);
                     return args;
-                })
+                }, AddTopClips)
                 { Dock = DockStyle.Fill, Visible = false };
             upNextPage = new UpNextPage(S) { Dock = DockStyle.Fill, Visible = false };
 
@@ -620,20 +620,13 @@ namespace NightShift
             catch (TaskCanceledException) { }                           // the local server did not respond
             if (closing || IsDisposed) return;
 
-            var visit = new TaskDialogButton("Open ollama.com");
-            var page = new TaskDialogPage
-            {
-                Caption = "NightShift",
-                Heading = "Ollama is optional",
-                Text = "NightShift can make clips while Ollama is offline. For AI titles and clip selection, " +
-                    "install or start Ollama, then run this in PowerShell:\n\nollama pull gemma4:12b",
-                AllowCancel = true,
-                Buttons = { visit, TaskDialogButton.OK }
-            };
-            var choice = TaskDialog.ShowDialog(this, page);
+            int choice = DesktopMessage.Choose(this, "NightShift", "Ollama is optional",
+                "NightShift can make clips while Ollama is offline. For AI titles and clip selection, " +
+                "install or start Ollama, then run this in PowerShell:\n\nollama pull gemma4:12b",
+                "Open ollama.com", "OK");
             cfg.OllamaNoticeShown = true;
             Save();
-            if (choice == visit)
+            if (choice == 0)
             {
                 try { Process.Start(new ProcessStartInfo("https://ollama.com/") { UseShellExecute = true })?.Dispose(); }
                 catch (System.ComponentModel.Win32Exception ex) { AddEvent("Could not open ollama.com: " + ex.Message); }
@@ -659,7 +652,7 @@ namespace NightShift
             try { cfg = Config.Load(path); }
             catch (Exception ex)                                       // the file has a mistake in it
             {
-                MessageBox.Show("NightShift could not read its settings file:\n" + path + "\n\n" + ex.Message +
+                DesktopMessage.Show("NightShift could not read its settings file:\n" + path + "\n\n" + ex.Message +
                     "\n\nFix the file (or delete it to start fresh) and open NightShift again.", "NightShift", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 Environment.Exit(1);                                   // can't go on without settings
             }
@@ -1222,7 +1215,7 @@ namespace NightShift
         {
             var j = Selected;
             if (j == null) return;
-            if (j == runner.Current) { MessageBox.Show(this, "Pause the queue before editing the running job.", "NightShift"); return; }
+            if (j == runner.Current) { DesktopMessage.Show(this, "Pause the queue before editing the running job.", "NightShift"); return; }
             var copy = j.Copy();                                       // edit a copy, so Cancel changes nothing
             if (!JobDialog.Edit(this, copy, "Edit job")) return;
             int i = cfg.Jobs.IndexOf(j);
@@ -1237,7 +1230,7 @@ namespace NightShift
         {
             var j = Selected;
             if (j == null || j == runner.Current) return;
-            if (MessageBox.Show(this, "Remove \"" + j.Name + "\" from the queue?\n(Its files are not touched.)", "NightShift", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            if (DesktopMessage.Show(this, "Remove \"" + j.Name + "\" from the queue?\n(Its files are not touched.)", "NightShift", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
             int i = cfg.Jobs.IndexOf(j);
             cfg.Jobs.Remove(j);
             Save();
@@ -1277,6 +1270,15 @@ namespace NightShift
             AddFromTemplate(typeof(LiveWatchTemplate));
 #else
             Edition.ShowProOffer(this, "Live watch", Edition.LiveWatchPitch);
+#endif
+        }
+        void AddTopClips()                                             // Clips page > "Top clips"
+        {
+#if PRO
+            if (!ProLicense.Require(this, "Top clips")) return;
+            AddFromTemplate(typeof(TopClipsTemplate));
+#else
+            Edition.ShowProOffer(this, "Top clips", Edition.TopClipsPitch);
 #endif
         }
         void AddFromTemplate(Type initialTemplate = null)              // "From template": a few fields in, a set of jobs out
@@ -1343,7 +1345,7 @@ namespace NightShift
 
             if (targetPath == null)
             {
-                MessageBox.Show(this, "Could not locate an output file or folder for this job.\n\nThe job's \"Done if this file exists\" path is not set or does not exist.", "NightShift", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                DesktopMessage.Show(this, "Could not locate an output file or folder for this job.\n\nThe job's \"Done if this file exists\" path is not set or does not exist.", "NightShift", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
@@ -1399,8 +1401,8 @@ namespace NightShift
             string title = "Test alert", msg = "This is a test from NightShift. Alerts work.";
             ShowPopup(title, msg);                                     // always show the pop-up for a test
             var web = Notifier.Build(trial, title, msg);
-            if (web.Count == 0) { MessageBox.Show(this, "A test pop-up was shown.\n\nNo Discord webhook or ntfy topic is set, so nothing would be posted.", "NightShift"); return; }
-            var answer = MessageBox.Show(this, "A test pop-up was shown. These would be posted:\n\n" + Notifier.Preview(web) + "\n\nSend them now?",
+            if (web.Count == 0) { DesktopMessage.Show(this, "A test pop-up was shown.\n\nNo Discord webhook or ntfy topic is set, so nothing would be posted.", "NightShift"); return; }
+            var answer = DesktopMessage.Show(this, "A test pop-up was shown. These would be posted:\n\n" + Notifier.Preview(web) + "\n\nSend them now?",
                 "NightShift", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (answer == DialogResult.Yes) Notifier.Send(web, line => BeginInvoke(new Action(() => AddEvent(line))));
         }
@@ -1435,7 +1437,7 @@ namespace NightShift
                 }
                 catch { path = null; }
             }
-            if (path == null) { MessageBox.Show(this, "No morning report has been made yet.", "NightShift"); return; }
+            if (path == null) { DesktopMessage.Show(this, "No morning report has been made yet.", "NightShift"); return; }
             OpenReport(path);
         }
 
@@ -1469,7 +1471,7 @@ namespace NightShift
             }
             else if (runner != null && runner.JobRunning && e.CloseReason == CloseReason.UserClosing)  // a job is running: ask first
             {
-                var answer = MessageBox.Show(this, "A job is running. Closing NightShift stops it (it starts again next time you press Start).\n\nClose anyway?",
+                var answer = DesktopMessage.Show(this, "A job is running. Closing NightShift stops it (it starts again next time you press Start).\n\nClose anyway?",
                     "NightShift", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (answer != DialogResult.Yes) { e.Cancel = true; return; }
             }

@@ -43,7 +43,7 @@ namespace NightShift
         string clipsFolder, runningFolder, ffmpegPath;
 
         public ClipsPage(Func<int, int> scale, Action newJob, Action liveWatch, Action refreshRuns, Action openFolder,
-            Func<string> clipperPython, Func<IEnumerable<string>> captionArgs = null)
+            Func<string> clipperPython, Func<IEnumerable<string>> captionArgs = null, Action topClips = null)
         {
             S = scale;
             this.refreshRuns = refreshRuns;
@@ -53,6 +53,7 @@ namespace NightShift
             toolbar.Padding = new Padding(0, 0, 0, S(10));
             AddButton(toolbar, "New clip job", 121, newJob, ButtonStyle.Primary);
             AddButton(toolbar, "Live watch", 100, liveWatch);
+            if (topClips != null) AddButton(toolbar, "Top clips", 90, topClips);
             AddButton(toolbar, "Refresh", 82, refreshRuns);
             AddButton(toolbar, "Open clips folder", 138, openFolder);
             combineButton = AddButton(toolbar, "Combine (0)", 112, StartCombine);

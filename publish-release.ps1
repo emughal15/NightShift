@@ -70,7 +70,7 @@ function Build-Edition($EditionName, $ProFlag) {
             }
             if (-not $ProFlag) {
                 # package.ps1 adds the Pro scripts and guides when pro\ is checked out: the free zip leaves them out.
-                foreach ($proFile in @('tools\clipper\livewatch.py', 'tools\clipper\metapost.py', 'tools\clipper\autopost.py',
+                foreach ($proFile in @('tools\clipper\livewatch.py', 'tools\clipper\topclips.py', 'tools\clipper\metapost.py', 'tools\clipper\autopost.py',
                                        'tools\meta_reels', 'docs')) {
                     $path = Join-Path $stage $proFile
                     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
