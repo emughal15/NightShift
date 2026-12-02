@@ -1,13 +1,17 @@
 # NightShift
 
-**NightShift watches Twitch streams live and turns the best moments into ready-to-post vertical clips for YouTube Shorts, TikTok and Reels, all on your own PC.**
+**NightShift watches Twitch, Kick and YouTube streams live and turns the best moments into ready-to-post vertical clips for YouTube Shorts, TikTok and Reels, all on your own PC.**
 
-Point it at up to three channels and leave it running. NightShift:
-- keeps a rolling 10-minute buffer of each stream and reads Twitch chat (anonymously; it never posts);
-- spots a moment when chat suddenly speeds up and fills with hype, and cuts the video around it;
-- uses local AI (Whisper for captions, Ollama for judgement) to drop spam, trim to clean sentence boundaries and write a title, description and hashtags;
-- renders a clip with burned-in captions: a 1080×1920 vertical clip, either a split view with the streamer's facecam on top or the full stream fitted to vertical, or a 1920×1080 horizontal clip for regular YouTube and Twitch highlights;
-- writes a credit line with the streamer's Twitch link next to every clip, and can copy the best ones (by score) into a `to-upload` folder ready to drag into YouTube Studio or TikTok.
+Point it at up to three channels in one job and leave it running. NightShift:
+- keeps a rolling 10-minute buffer of each stream and reads its chat (anonymously; it never posts);
+- clips a moment when chat suddenly speeds up and fills with hype, when the streamer yells, or when a mod (or three viewers) types `!clip`;
+- uses local AI (Whisper for captions, Ollama for judgement) to drop spam, trim to clean sentence boundaries and write a title, hook, description and hashtags;
+- renders a clip with burned-in captions: a 1080×1920 vertical clip, either a split view with the streamer's facecam on top (found automatically) or the full stream fitted to vertical, or a 1920×1080 horizontal clip for regular YouTube and Twitch highlights;
+- punches in on the streamer when they yell and pans the gameplay to follow the action;
+- can also make a copy of each clip with captions and post text in another language, such as Spanish or Portuguese;
+- writes a credit line with the streamer's link next to every clip, and can copy the best ones (by score) into a `to-upload` folder ready to drag into YouTube Studio or TikTok.
+
+**Top clips** does the same for clips viewers already made: it takes a Twitch or Kick channel's most-viewed clips of the day or week and re-makes them as captioned vertical clips.
 
 NightShift also has a general job queue for long GPU work such as overnight renders. It pauses for games, keeps to set hours, rests a hot GPU, checks each job's output and sends you a morning report. The queue is described [further down](#the-job-queue).
 
@@ -31,15 +35,15 @@ NightShift is open core. This repository is the free edition (MIT): the job queu
    | Field | Example | What it does |
    |---|---|---|
    | Channel | `kaicenat, kick.com/xqc` | 1–3 Twitch names, or Twitch, Kick or YouTube Live links, mixed in one job |
-   | Seconds before / after | `70` / `30` | Video kept around each chat spike (up to 540 s in total) |
-   | Min clip seconds | `65` | Shortest clip to keep. Use 61 or more for TikTok's over-a-minute rewards; it can't be more than before + after |
+   | Seconds before / after | `25` / `15` | Video kept around each moment (up to 540 s in total). Short windows make 20–40 second clips |
+   | Min clip seconds | `20` | Shortest clip to keep. Use 61 or more (with a longer window, such as 60 before and 30 after) for TikTok's over-a-minute rewards; it can't be more than before + after |
    | Stage clips scoring | `3.5` | Copy clips at or above this score, with their post text, into `to-upload` beside `nightshift.json`. Leave blank to turn off |
    | Sensitivity | `high` | How big a chat spike has to be (low, normal or high) |
    | Max clips per hour | `6` | Hourly cap. A spike that beats every clip made in the last hour still gets through after the cap is full |
    | Watch for hours | `6` | How long to watch |
    | Use AI | `yes` | Let Ollama review, trim and title each moment |
    | Layout | `split` | `split` (facecam on top), `fit` (whole stream), `both`, or `horizontal` (1920×1080, 16:9) |
-   | Facecam box | `0,40,20,20; 15,68,13,32` | Facecam position as left, top, width and height in % of the frame, one box per channel separated by `;` |
+   | Facecam box | `0,40,20,20; 15,68,13,32` | Facecam position as left, top, width and height in % of the frame, one box per channel separated by `;`. Leave blank to find it automatically. NightShift remembers each channel's box and fills it in next time; **Check facecam** records a few seconds and shows the split layout before you add the job |
 3. Start the queue. Clips show up on the **Clips** page as they render. Each one gets a score, the AI's reason, a `.txt` post with title, description, credit and hashtags, and a review page.
 
 A live job ignores game pauses, run hours and GPU breaks; manual Pause and the thermal guard still apply. Restarting keeps the saved clips and the original deadline, with a fresh video buffer. Only clip channels that allow it or whose clipping program you're in, and always credit the streamer.
@@ -181,7 +185,7 @@ Clipper resumes from its saved results after a pause or retry. Only clip content
 
 #### Clips page
 
-Open **Clips** on the sidebar to browse runs, newest first. Each finished video has a preview thumbnail, length, score, and selection reason. Use **Play**, **Show in folder**, or **Copy title** on any card. **New clip job** opens the Clipper template, and **Open clips folder** opens the output directory. The page updates when you open it or when a Clipper job finishes. Use **Refresh** to pick up changes made outside NightShift.
+Open **Clips** on the sidebar to browse runs, newest first. Each finished video has a preview thumbnail, length, score, and selection reason. Use **Play**, **Show in folder**, or **Copy title** on any card. **Trim / re-layout** re-cuts a clip: move its start or end, switch between split and fit, fix the facecam box or change the hook banner. **New clip job** opens the Clipper template, **Live watch** and **Top clips** (Pro) open theirs, and **Open clips folder** opens the output directory. The page updates when you open it or when a Clipper job finishes. Use **Refresh** to pick up changes made outside NightShift.
 
 ### Live watch (Pro)
 
@@ -242,7 +246,10 @@ The queue and settings in `nightshift.json` survive a power cut or a PC crash:
 | `TranslateTo` | `off` | Also make a copy of each new clip with its captions, hook, title and post text in Spanish, Portuguese, French, German, Italian, Dutch, Polish, Turkish or Indonesian, saved in `clips\<Language>` inside the run folder. Needs Use AI. A re-cut removes the old copy |
 | `AutoPostReels` | off | Post clips from `to-reels` to Facebook and Instagram Reels (see [Auto-post Reels](#auto-post-reels-pro)) |
 | `AutoPostShorts`, `AutoPostTikTok` | off, off | Upload clips from `to-shorts` to YouTube, and send clips from `to-tiktok` to TikTok drafts (see [YouTube Shorts and TikTok drafts](#youtube-shorts-and-tiktok-drafts-pro)) |
+| `HookBanner` | on | A short AI-written hook across the top of each clip for its first 2.5 seconds |
 | `KeepLiveFootage` | on | Pro: keep each live clip's raw footage so the Clips page can trim or re-layout it |
+| `ZoomOnYells`, `FollowAction` | on, on | Pro: punch in on the streamer when they yell; pan the gameplay part of split, crop and both clips to the action |
+| `FacecamBoxes` | empty | Pro: each live channel's facecam box, filled in automatically and used next time |
 | Per job: `PauseAfter` | off | Pause the queue when this job ends |
 | Per job: `CheckCommand`, `CheckPassPattern` | empty | Output check after success, and the regex its output must match |
 
@@ -265,7 +272,7 @@ Run this command in PowerShell from the project folder. It uses the demo script 
 dotnet run --project .\tests\EngineTest.csproj -- .\examples\demo-job.ps1
 ```
 
-With the NightShift Pro checkout in `.\pro`, the same command builds and tests Pro too. Its Python tests cover Live watch's AI clip picks, YouTube and Kick Live links and chat, and the Reels poster. They need no network and use the Clipper's own Python:
+With the NightShift Pro checkout in `.\pro`, the same command builds and tests Pro too. Its Python tests cover Live watch's AI clip picks, YouTube and Kick Live links and chat, the `!clip`, loud-streamer and moderator checks, Top clips, zoom on yells, follow the action, translated copies and the Reels poster. They need no network and use the Clipper's own Python (set `NIGHTSHIFT_FFMPEG` to ffmpeg.exe if FFmpeg isn't on `PATH`, so the render tests run too):
 
 ```powershell
 .\tools\clipper\.venv\Scripts\python.exe -m unittest discover -s .\pro\tests -p "test_*.py"
