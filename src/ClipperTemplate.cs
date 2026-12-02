@@ -162,7 +162,7 @@ namespace NightShift
             args.AddRange(new[] { "--facecam", Quote(string.Join(";", boxes)) });
         }
 
-        static string NormalizeBox(string facecam)
+        internal static string NormalizeBox(string facecam)
         {
             if (string.Equals(facecam, "auto", StringComparison.OrdinalIgnoreCase)) return "auto";
             string[] fields = facecam.Split(',');
