@@ -667,6 +667,7 @@ namespace NightShift
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
             start.Environment["PYTHONIOENCODING"] = "utf-8";
+            AppInfo.PrepareChildProcess(start);
             start.ArgumentList.Add("-u");
             start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "tools", "clipper", "clipper.py"));
             foreach (string arg in args) start.ArgumentList.Add(arg);

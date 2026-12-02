@@ -87,6 +87,7 @@ namespace NightShift
                 ShortsAndTikTokPosters();           // each platform has its own folder, setup file and switch
 #endif
                 SetupWizardChecks();                // first-run setup wizard
+                BrandingChecks();                   // channel logo, watermark and end card become clipper flags
                 // Auto-update tests
                 UpdateVersionComparison();
                 UpdateManifestParsing();
@@ -96,6 +97,8 @@ namespace NightShift
                 UpdateFreeProSeparation();
                 UpdateSecondUpdateWithPrevious();
                 PostingQueue();
+                PackagedPaths();                    // Store package writes under LocalAppData; portable stays put
+                TrialReminderChecks();              // trial countdown and the two one-time reminders
                 ThemedWindows();                    // no white Windows parts in dark mode
                 Console.WriteLine("Settings compatibility, the four engine checks and all new feature checks passed.");
                 return 0;
@@ -1755,6 +1758,44 @@ namespace NightShift
         }
 #endif
 
+        static void BrandingChecks()
+        {
+            var cfg = new Config();
+            var live = new LiveWatchTemplate(cfg);
+            var values = new Dictionary<string, string> { ["Channel"] = "ninja" };
+            string plain = live.Make(values)[0].Arguments;
+            Check(!plain.Contains("--logo") && !plain.Contains("--watermark-text") && !plain.Contains("--end-card-text") && !plain.Contains("--brand-map"),
+                "A channel with no branding adds no brand arguments.");
+
+            cfg.Branding["ninja"] = new ChannelBrand
+            {
+                Logo = @"C:\brand\logo.png",
+                Corner = "bottom-right",
+                Size = 10,
+                Opacity = 60,
+                Watermark = "@ninja",
+                EndCard = "Follow for more"
+            };
+            string branded = live.Make(values)[0].Arguments;
+            Check(branded.Contains("--logo") && branded.Contains("logo.png") && branded.Contains("--logo-corner bottom-right")
+                && branded.Contains("--logo-size 10") && branded.Contains("--logo-opacity 60")
+                && branded.Contains("--watermark-text") && branded.Contains("@ninja")
+                && branded.Contains("--end-card-text") && branded.Contains("Follow for more")
+                && branded.Contains("--brand-map"),
+                "Branding settings should become clipper arguments: " + branded);
+            values["Channel"] = "othername";
+            string other = live.Make(values)[0].Arguments;
+            Check(!other.Contains("--logo") && !other.Contains("--watermark-text") && other.Contains("--brand-map") && other.Contains("logo.png"),
+                "Another channel does not get this logo, and the saved brand stays on the map.");
+
+            var vod = new ClipperTemplate(cfg).Make(new Dictionary<string, string>
+            {
+                ["Video link"] = "https://www.youtube.com/watch?v=test_id"
+            })[0].Arguments;
+            Check(vod.Contains("--brand-map") && vod.Contains("logo.png") && !vod.Contains("--logo ") && !vod.Contains("--logo\""),
+                "A video-link run passes the brand map so the streamer can be matched after download.");
+        }
+
         static void SetupWizardChecks()                 // first-run setup: detection, the startup rule and the test clip (no real installs or downloads)
         {
             var cfg = new Config { FilePath = Path.Combine(root, "setup", "nightshift.json") };
@@ -1803,10 +1844,32 @@ namespace NightShift
                 answers["ffmpeg -hide_banner -h filter=subtitles"] = new SetupTools.ToolRun { ExitCode = 0, Output = "Filter subtitles" };
                 var ff = Ff();
                 Check(ff.Status == SetupStatus.Found && ff.Detail.Contains("n8.1"), "A complete FFmpeg should be Found.");
-                Check(!SetupWizard.NeededAtStartup(cfg).Result, "With Python and FFmpeg working, the wizard should not open by itself.");
+                Check(SetupWizard.NeededAtStartup(cfg).Result, "A first run opens the wizard even when Python and FFmpeg are already there.");
                 cfg.SetupDone = true;
+                Check(!SetupWizard.NeededAtStartup(cfg).Result, "After setup, a working PC should not open the wizard.");
                 answers.Clear();
-                Check(!SetupWizard.NeededAtStartup(cfg).Result, "After Finish, the wizard should never open by itself.");
+                Check(SetupWizard.NeededAtStartup(cfg).Result, "After setup, a missing Python or FFmpeg opens the wizard again.");
+                answers["python -c"] = new SetupTools.ToolRun { ExitCode = 0, Output = "PY 3.13.5" };
+                answers["ffmpeg -hide_banner -version"] = new SetupTools.ToolRun { ExitCode = 0, Output = "ffmpeg version n8.1" };
+                answers["ffmpeg -hide_banner -h filter=subtitles"] = new SetupTools.ToolRun { ExitCode = 0, Output = "Filter subtitles" };
+                answers["ffprobe -hide_banner -version"] = new SetupTools.ToolRun { ExitCode = 0, Output = "ffprobe version n8.1" };
+
+                var tags = SetupTools.OllamaTags;
+                try
+                {
+                    SetupTools.OllamaTags = t => System.Threading.Tasks.Task.FromException<string>(new System.Net.Http.HttpRequestException("offline"));
+                    var offline = SetupTools.CheckOllama(cfg, default).Result;
+                    Check(offline.Status != SetupStatus.Missing && offline.Status != SetupStatus.Broken && offline.Detail.Contains("Optional: AI titles"),
+                        "Ollama offline is optional, never Missing or Broken.");
+                    cfg.OllamaModel = "gemma4:12b";
+                    SetupTools.OllamaTags = t => System.Threading.Tasks.Task.FromResult("{\"models\":[{\"name\":\"other:latest\"}]}");
+                    var pulled = SetupTools.CheckOllama(cfg, default).Result;
+                    Check(pulled.Status != SetupStatus.Found && pulled.Status != SetupStatus.Missing && pulled.Status != SetupStatus.Broken,
+                        "Ollama without the configured model is still optional.");
+                    SetupTools.OllamaTags = t => System.Threading.Tasks.Task.FromResult("{\"models\":[{\"name\":\"gemma4:12b\"}]}");
+                    Check(SetupTools.CheckOllama(cfg, default).Result.Status == SetupStatus.Found, "Ollama with the configured model should be Found.");
+                }
+                finally { SetupTools.OllamaTags = tags; }
 
                 Check(SetupTools.WhisperModelFor("NVIDIA GeForce RTX 4080") == "large-v3" && SetupTools.WhisperModelFor("AMD Radeon RX 7900 XT") == "medium",
                     "Whisper should use large-v3 only where it can run on the GPU (NVIDIA).");
@@ -1896,6 +1959,88 @@ namespace NightShift
                 Thread.Sleep(100);
             }
             throw new TimeoutException("Timed out waiting for " + description + ".");
+        }
+
+        static void TrialReminderChecks()
+        {
+            var now = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
+            Check(TrialNotice.Text(now, now.AddDays(14), false, false) == "Pro trial: 14 days left", "14 days left, rounded up.");
+            Check(TrialNotice.Text(now, now.AddDays(3), false, false) == "Pro trial: 3 days left", "3 days left.");
+            Check(TrialNotice.Text(now, now.AddHours(23), false, false) == "Pro trial: last day", "Under 24 hours is the last day.");
+            Check(TrialNotice.Text(now, now.AddMinutes(-1), false, false) == null, "An ended trial has no countdown.");
+            Check(TrialNotice.Text(now, now.AddDays(14), true, false) == null, "A license hides the countdown.");
+            Check(TrialNotice.Text(now, now.AddDays(14), false, true) == null, "The owner build hides the countdown.");
+
+            var cfg = new Config();
+            Check(TrialNotice.Due(now, now.AddDays(14), false, false, false, false) == TrialNotice.Kind.None, "14 days left is too early to remind.");
+            Check(TrialNotice.Due(now, now.AddDays(3), false, false, cfg.TrialThreeDayShown, cfg.TrialEndedShown) == TrialNotice.Kind.ThreeDays, "3 days left should remind once.");
+            TrialNotice.Mark(cfg, TrialNotice.Kind.ThreeDays);
+            Check(cfg.TrialThreeDayShown && TrialNotice.Due(now, now.AddDays(3), false, false, cfg.TrialThreeDayShown, cfg.TrialEndedShown) == TrialNotice.Kind.None, "The 3-day reminder should not repeat.");
+            var ended = now.AddHours(-1);
+            Check(TrialNotice.Due(now, ended, false, false, cfg.TrialThreeDayShown, cfg.TrialEndedShown) == TrialNotice.Kind.Ended, "The first launch after the trial should say it ended.");
+            TrialNotice.Mark(cfg, TrialNotice.Kind.Ended);
+            Check(cfg.TrialEndedShown && TrialNotice.Due(now, ended, false, false, cfg.TrialThreeDayShown, cfg.TrialEndedShown) == TrialNotice.Kind.None, "The ended reminder should not repeat.");
+            Check(TrialNotice.Due(now, ended, true, false, false, false) == TrialNotice.Kind.None, "A license shows no reminder.");
+            Check(TrialNotice.Due(now, ended, false, true, false, false) == TrialNotice.Kind.None, "The owner build shows no reminder.");
+#if PRO_OWNER
+            Check(TrialNotice.Live() == null, "An owner build never shows the trial pill.");
+#elif PRO
+            string file = Path.Combine(ProLicense.StateFolder, "pro-license.json");
+            Directory.CreateDirectory(ProLicense.StateFolder);
+            string backup = File.Exists(file) ? File.ReadAllText(file) : null;
+            try
+            {
+                File.WriteAllText(file, "{\"TrialStartedUtc\":\"" + DateTime.UtcNow.AddDays(-1).ToString("o") + "\",\"Key\":\"TEST\",\"VerifiedUtc\":\"" + DateTime.UtcNow.ToString("o") + "\"}");
+                ProLicense.ResetForTests();
+                Check(ProLicense.Licensed && TrialNotice.Live() == null, "A licensed PC shows no trial pill.");
+            }
+            finally
+            {
+                if (backup == null) { if (File.Exists(file)) File.Delete(file); }
+                else File.WriteAllText(file, backup);
+                ProLicense.ResetForTests();
+            }
+#endif
+        }
+
+        static void PackagedPaths()
+        {
+            bool? saved = AppInfo.PackagedOverride;
+            string savedFolder = SetupTools.AppFolder;
+            AppInfo.PackagedOverride = false;
+            SetupTools.AppFolder = Path.Combine(root, "setup", "app");
+            string unpacked = Config.FindPath();
+            string portableTools = SetupTools.DownloadFolder;
+            try
+            {
+                Check(string.Equals(portableTools, SetupTools.AppFolder, StringComparison.OrdinalIgnoreCase),
+                    "Portable downloads stay in the NightShift folder.");
+                var portable = new Config { FilePath = Path.Combine(root, "setup", "nightshift.json") };
+                Check(string.Equals(portable.ClipsFolder, Path.Combine(Path.GetDirectoryName(portable.FilePath), "clips"), StringComparison.OrdinalIgnoreCase),
+                    "Portable clips stay next to nightshift.json.");
+
+                AppInfo.PackagedOverride = true;
+                string packed = Config.FindPath();
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                Check(packed.StartsWith(local, StringComparison.OrdinalIgnoreCase)
+                    && packed.EndsWith(Path.Combine("NightShift", "nightshift.json"), StringComparison.OrdinalIgnoreCase),
+                    "Packaged settings live in LocalAppData.");
+                var cfg = new Config { FilePath = packed };
+                Check(string.Equals(cfg.ClipsFolder, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "NightShift"), StringComparison.OrdinalIgnoreCase),
+                    "Packaged clips go to Videos\\NightShift.");
+                Check(SetupTools.DownloadFolder.StartsWith(local, StringComparison.OrdinalIgnoreCase)
+                    && SetupTools.DownloadFolder.EndsWith(Path.Combine("NightShift", "tools"), StringComparison.OrdinalIgnoreCase),
+                    "Packaged tool downloads go to LocalAppData.");
+                var update = UpdateChecker.CheckNowAsync(new Config()).Result;
+                Check(update.Error == "disabled", "The Store build does not check for zip updates.");
+            }
+            finally
+            {
+                AppInfo.PackagedOverride = saved;
+                SetupTools.AppFolder = savedFolder;
+            }
+            Check(string.Equals(Config.FindPath(), unpacked, StringComparison.OrdinalIgnoreCase),
+                "Turning packaged mode off restores the portable settings path.");
         }
 
         static void Check(bool condition, string message)

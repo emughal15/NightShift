@@ -16,6 +16,8 @@ metapost.json
 youtube.json
 tiktok.json
 *.mp4
+*.pfx
+*.cer
 tools/clipper/__pycache__/
 tools/clipper/leonida-*.png
 dist/

@@ -423,12 +423,16 @@ namespace NightShift
                         continue;
                     }
 #if PRO
-                    if (ProLicense.NeedsPro(j) && !ProLicense.Allowed)    // Live watch after the trial, without a key
+                    if (ProLicense.NeedsPro(j) && !ProLicense.Allowed)    // Live watch or Top clips after the trial, without a key
                     {
-                        j.Status = JobStatus.Failed;
-                        j.Note = "needs NightShift Pro (Settings > NightShift Pro)";
-                        Log(j.Name + " was skipped: Live watch needs NightShift Pro. " + ProLicense.Status);
-                        Fire();
+                        const string needs = "Needs Pro: trial ended";
+                        if (j.Status != JobStatus.Paused || j.Note != needs)
+                        {
+                            j.Status = JobStatus.Paused;
+                            j.Note = needs;
+                            Log(j.Name + " is paused. " + needs + ".");
+                            Fire();
+                        }
                         continue;
                     }
 #endif
@@ -534,6 +538,7 @@ namespace NightShift
                 WorkingDirectory = WorkFolder(job),
             };
             psi.Environment["PYTHONIOENCODING"] = "utf-8";
+            AppInfo.PrepareChildProcess(psi);
 
             Directory.CreateDirectory(cfg.LogsFolder);
             using (var log = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false)) { AutoFlush = true })
@@ -626,6 +631,7 @@ namespace NightShift
             }
             psi.WorkingDirectory = WorkFolder(job);                       // where it runs
             if (!string.IsNullOrWhiteSpace(job.ClipReview)) psi.Environment["PYTHONIOENCODING"] = "utf-8";
+            AppInfo.PrepareChildProcess(psi);
 
             Directory.CreateDirectory(cfg.LogsFolder);                    // make the logs folder
             capture = new StreamWriter(new FileStream(CapturePath(job), FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false)) { AutoFlush = true };  // open the capture file
@@ -824,6 +830,7 @@ namespace NightShift
                 WorkingDirectory = WorkFolder(job),                       // same folder as the job
             };
             psi.Environment["PYTHONIOENCODING"] = "utf-8";                // Python checks print UTF-8 (so names with accents survive)
+            AppInfo.PrepareChildProcess(psi);
             var c = new CheckRun { Job = job, Started = DateTime.Now, P = new Process { StartInfo = psi }, Group = new ProcessGroup() };
             try
             {

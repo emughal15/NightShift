@@ -1,5 +1,8 @@
 NightShift Portable
 
+NightShift isn't code-signed yet, so Windows may show "Windows protected your PC".
+Click More info, then Run anyway. This shows once per version.
+
 1. Extract the entire NightShift-Portable folder to a folder you can write to.
    Pick its location before adding jobs, since saved jobs can contain
    absolute paths. Open NightShift.exe from the extracted folder.

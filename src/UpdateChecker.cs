@@ -47,7 +47,7 @@ namespace NightShift
         /// Called at startup to schedule the first check.
         public static void ScheduleStartupCheck(Config cfg)
         {
-            if (IsOwnerBuild || !cfg.CheckForUpdates) return;
+            if (IsOwnerBuild || AppInfo.IsPackaged || !cfg.CheckForUpdates) return;
             Task.Delay(StartupDelay).ContinueWith(_ => CheckAsync(cfg, manual: false));
         }
 
@@ -60,6 +60,7 @@ namespace NightShift
         /// Core check logic.
         static async Task<UpdateCheckResult> CheckAsync(Config cfg, bool manual)
         {
+            if (AppInfo.IsPackaged) return new UpdateCheckResult { Error = "disabled", CheckedAt = DateTime.UtcNow };
             if (IsOwnerBuild) return new UpdateCheckResult { Error = OwnerBuildMessage, CheckedAt = DateTime.UtcNow };
             if (checking) return lastResult ?? new UpdateCheckResult { Error = "Check already in progress" };
             if (!cfg.CheckForUpdates && !manual) return new UpdateCheckResult { Error = "Auto-check disabled" };
