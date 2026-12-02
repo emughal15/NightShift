@@ -33,6 +33,7 @@ namespace NightShift
         {
             public int ExitCode;          // -1: the program could not be started (not installed)
             public string Output = "";    // stdout and stderr together
+            public string Folder = "";    // the sample clip's folder, when this ran a test clip
         }
 
         /// Runs a program and collects its output while it runs (so a chatty program can't fill the pipe and hang).
@@ -48,10 +49,16 @@ namespace NightShift
         const string FfmpegRelease = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/tags/latest";
         const string FfmpegAsset = "ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip";   // the LGPL build package.ps1 bundles
 
-        static string ClipperFolder => Path.Combine(AppFolder, "tools", "clipper");
-        public static string VenvPython => Path.Combine(ClipperFolder, ".venv", "Scripts", "python.exe");
+        static string ClipperFolder => Path.Combine(AppFolder, "tools", "clipper");   // scripts that ship with the app
+        /// Where Fix downloads Python, FFmpeg and Node. The install folder when portable; LocalAppData when packaged.
+        public static string DownloadFolder => AppInfo.IsPackaged ? Path.Combine(AppInfo.DataFolder, "tools") : AppFolder;
+        static string VenvRoot => AppInfo.IsPackaged
+            ? Path.Combine(DownloadFolder, "clipper", ".venv")
+            : Path.Combine(AppFolder, "tools", "clipper", ".venv");
+        public static string VenvPython => Path.Combine(VenvRoot, "Scripts", "python.exe");
         public static string BundledNode => Path.Combine(AppFolder, "node", "node.exe");
-        public static string WhisperFolder(string model) => Path.Combine(AppFolder, "models", "whisper", model);
+        static string NodeInstall => AppInfo.IsPackaged ? Path.Combine(DownloadFolder, "node", "node.exe") : BundledNode;
+        public static string WhisperFolder(string model) => Path.Combine(AppInfo.IsPackaged ? AppInfo.DataFolder : AppFolder, "models", "whisper", model);
 
         static async Task<ToolRun> RunProcess(string file, IReadOnlyList<string> args, TimeSpan timeout, Action<string> log, CancellationToken token)
         {
@@ -60,10 +67,12 @@ namespace NightShift
                 UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
-                WorkingDirectory = AppFolder,
+                WorkingDirectory = AppInfo.IsPackaged ? AppInfo.DataFolder : AppFolder,
             };
+            if (AppInfo.IsPackaged) Directory.CreateDirectory(AppInfo.DataFolder);
             foreach (var a in args) psi.ArgumentList.Add(a);
             psi.Environment["PYTHONIOENCODING"] = "utf-8";
+            AppInfo.PrepareChildProcess(psi);
             var all = new StringBuilder();
             void Line(string text)
             {
@@ -98,7 +107,7 @@ namespace NightShift
             }
         }
 
-        static string LastLine(string text) =>
+        public static string LastLine(string text) =>
             (text ?? "").Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 0) ?? "";
 
         // ---------- checks ----------
@@ -138,7 +147,7 @@ namespace NightShift
 
         public static async Task<SetupResult> CheckNode(CancellationToken token)
         {
-            string node = File.Exists(BundledNode) ? BundledNode : "node";
+            string node = File.Exists(BundledNode) ? BundledNode : File.Exists(NodeInstall) ? NodeInstall : "node";
             var r = await Run(node, new[] { "--version" }, TimeSpan.FromSeconds(30), null, token);
             if (r.ExitCode == 0) return new SetupResult(SetupStatus.Found, "Node.js " + LastLine(r.Output) + " (YouTube downloads need it)");
             return new SetupResult(SetupStatus.Missing, "YouTube downloads need Node.js. Fix puts a copy inside the NightShift folder. Twitch works without it.");
@@ -157,24 +166,30 @@ namespace NightShift
                 " GB) downloads on your first clip. Fix downloads it now so that clip starts straight away.");
         }
 
+        /// Tests point this at a fake reply. The real one asks the Ollama app on this PC.
+        public static Func<CancellationToken, Task<string>> OllamaTags = FetchOllamaTags;
+
+        static async Task<string> FetchOllamaTags(CancellationToken token)
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+            return await http.GetStringAsync("http://localhost:11434/api/tags", token);
+        }
+
         public static async Task<SetupResult> CheckOllama(Config cfg, CancellationToken token)
         {
+            string want = string.IsNullOrWhiteSpace(cfg.OllamaModel) ? "gemma4:12b" : cfg.OllamaModel.Trim();
             try
             {
-                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-                using var doc = JsonDocument.Parse(await http.GetStringAsync("http://localhost:11434/api/tags", token));
+                using var doc = JsonDocument.Parse(await OllamaTags(token));
                 var names = doc.RootElement.GetProperty("models").EnumerateArray()
                     .Select(m => m.GetProperty("name").GetString() ?? "").Where(n => n != "").ToList();
-                if (names.Count == 0) return new SetupResult(SetupStatus.Missing, "Ollama is running but has no models. Fix downloads " + cfg.OllamaModel + ".");
-                string want = cfg.OllamaModel ?? "";
-                bool have = names.Any(n => n == want || n.StartsWith(want + ":", StringComparison.OrdinalIgnoreCase));
-                return new SetupResult(SetupStatus.Found, have
-                    ? "Ollama is running with " + want
-                    : "Ollama is running (" + names.Count + " models). " + want + " isn't one of them, so Clipper uses your best one.");
+                bool have = names.Any(n => n.Equals(want, StringComparison.OrdinalIgnoreCase) || n.StartsWith(want + ":", StringComparison.OrdinalIgnoreCase));
+                if (have) return new SetupResult(SetupStatus.Found, "Ollama is running with " + want + ".");
+                return new SetupResult(SetupStatus.Skipped, "Optional: AI titles. Ollama is running, but " + want + " is not pulled yet.");
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or KeyNotFoundException or InvalidOperationException)
             {
-                return new SetupResult(SetupStatus.Missing, "Optional. Ollama isn't running. Without it, clips are picked by chat and audio scores and get simple titles.");
+                return new SetupResult(SetupStatus.Skipped, "Optional: AI titles. Ollama isn't running, so clips use chat and audio scores.");
             }
         }
 
@@ -220,8 +235,8 @@ namespace NightShift
             log("Using " + basePython);
             if (!File.Exists(VenvPython))
             {
-                log("Creating tools\\clipper\\.venv ...");
-                var v = await Run(basePython, new[] { "-m", "venv", Path.Combine(ClipperFolder, ".venv") }, TimeSpan.FromMinutes(5), log, token);
+                log("Creating " + VenvRoot + " ...");
+                var v = await Run(basePython, new[] { "-m", "venv", VenvRoot }, TimeSpan.FromMinutes(5), log, token);
                 if (v.ExitCode != 0) return "Couldn't create the Python environment: " + LastLine(v.Output);
             }
             string requirements = Path.Combine(ClipperFolder, "requirements.txt");
@@ -302,11 +317,11 @@ namespace NightShift
                 string bin = Directory.GetFiles(Path.Combine(work, "x"), "ffmpeg.exe", SearchOption.AllDirectories)
                     .Select(Path.GetDirectoryName).FirstOrDefault(b => File.Exists(Path.Combine(b, "ffprobe.exe")));
                 if (bin == null) return "The FFmpeg download didn't contain ffmpeg.exe and ffprobe.exe.";
-                string target = Path.GetDirectoryName(Config.BundledFfmpeg);
+                string target = AppInfo.IsPackaged ? Path.Combine(DownloadFolder, "ffmpeg") : Path.GetDirectoryName(Config.BundledFfmpeg);
                 Directory.CreateDirectory(target);
                 foreach (string file in Directory.GetFiles(bin))                 // the exes and every DLL they need
                     File.Copy(file, Path.Combine(target, Path.GetFileName(file)), true);
-                cfg.FfmpegPath = "";                                              // use the bundled copy
+                cfg.FfmpegPath = AppInfo.IsPackaged ? Path.Combine(target, "ffmpeg.exe") : "";   // portable keeps using the copy beside the exe
                 log("FFmpeg is in " + target);
                 return null;
             }
@@ -326,10 +341,10 @@ namespace NightShift
                 {
                     var exe = archive.Entries.FirstOrDefault(e => e.FullName.EndsWith("/node.exe", StringComparison.OrdinalIgnoreCase));
                     if (exe == null) return "The Node.js download didn't contain node.exe.";
-                    Directory.CreateDirectory(Path.GetDirectoryName(BundledNode));
-                    exe.ExtractToFile(BundledNode, true);
+                    Directory.CreateDirectory(Path.GetDirectoryName(NodeInstall));
+                    exe.ExtractToFile(NodeInstall, true);
                 }
-                log("Node.js is in " + Path.GetDirectoryName(BundledNode));
+                log("Node.js is in " + Path.GetDirectoryName(NodeInstall));
                 return null;
             }
             finally { try { Directory.Delete(work, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
@@ -359,10 +374,25 @@ namespace NightShift
             return pull.ExitCode == 0 ? null : "ollama pull failed: " + LastLine(pull.Output);
         }
 
+        /// Runs the offline test clip and returns Clipper's RESULT line (empty if it printed none).
+        public static async Task<ToolRun> RunTestClip(Config cfg, Action<string> log, CancellationToken token)
+        {
+            var job = TestClipJob(cfg);
+            Directory.CreateDirectory(job.WorkingFolder);
+            var args = new List<string> { "-u", Path.Combine(ClipperFolder, "clipper.py"), "--self-test", "--no-ai", "--out", job.WorkingFolder };
+            ClipperTemplate.AddFfmpegArgument(cfg, args);
+            var run = await Run(ClipperTemplate.PythonFor(cfg), args, TimeSpan.FromMinutes(10), log, token);
+            run.Folder = job.WorkingFolder;
+            return run;
+        }
+
+        public static string ResultLine(string output) =>
+            (output ?? "").Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.StartsWith("RESULT:", StringComparison.Ordinal)) ?? "";
+
         /// A Clipper self-test job: it makes two real clips from a built-in test video, with no download and no AI.
         public static Job TestClipJob(Config cfg)
         {
-            string output = Path.Combine(cfg.Folder ?? AppFolder, "clips", "setup-test-" + DateTime.Now.ToString("yyyy-MM-dd_HHmmss"));
+            string output = Path.Combine(cfg.ClipsFolder, "setup-test-" + DateTime.Now.ToString("yyyy-MM-dd_HHmmss"));
             var args = new List<string> { "-u", ClipperTemplate.Quote(Path.Combine(ClipperFolder, "clipper.py")), "--self-test", "--no-ai", "--out", ClipperTemplate.Quote(output) };
             ClipperTemplate.AddFfmpegArgument(cfg, args);
             return new Job
@@ -391,9 +421,12 @@ namespace NightShift
             public SetupResult Result = new SetupResult(SetupStatus.Checking, "Checking...");
             public Func<CancellationToken, Task<SetupResult>> Check;
             public Func<Action<string>, CancellationToken, Task<string>> Fix;   // returns null when it worked, else why not
+            public bool Ollama;
             public CardPanel Card;
             public Label Status, Detail;
             public DesktopButton FixButton, SkipButton;
+            public Panel Extra;
+            public TextBox Pull;
         }
 
         readonly Config cfg;
@@ -404,18 +437,30 @@ namespace NightShift
         readonly TextBox log = new TextBox();
         readonly DesktopButton fixAll = new DesktopButton { Text = "Fix everything", Style = ButtonStyle.Primary };
         readonly DesktopButton recheck = new DesktopButton { Text = "Recheck" };
-        readonly DesktopButton testClip = new DesktopButton { Text = "Make a test clip" };
+        readonly DesktopButton testClip = new DesktopButton { Text = "Make a sample clip now" };
         readonly DesktopButton finish = new DesktopButton { Text = "Finish" };
         readonly DesktopButton copy = new DesktopButton { Text = "Copy details" };
         readonly Label summary = new Label { AutoSize = true };
+        readonly Panel sample = new Panel { Visible = false };
+        readonly PictureBox sampleThumb = new PictureBox { SizeMode = PictureBoxSizeMode.Zoom };
+        readonly Label sampleText = new Label { AutoSize = true };
+        readonly DesktopButton samplePlay = new DesktopButton { Text = "Play" };
+        readonly DesktopButton sampleClips = new DesktopButton { Text = "Open Clips" };
+        readonly DesktopButton sampleCopy = new DesktopButton { Text = "Copy details" };
+        TextBox clipsFolder;
         string gpuName = "";
+        string sampleVideo = "";
+        string sampleOutput = "";
+        RowStyle sampleRow;
 
         public event EventHandler<SetupCompleteEventArgs> SetupComplete;
+        public event Action OpenClips;
 
-        /// Should the wizard open by itself at startup? Only the first time, and only if something Clipper needs is missing.
+        /// First run always. After that, only when Python or FFmpeg is missing. Closing the window does not count as finishing.
         public static async Task<bool> NeededAtStartup(Config cfg)
         {
-            if (cfg.SetupDone) return false;
+            if (cfg == null) return false;
+            if (!cfg.SetupDone) return true;
             var token = CancellationToken.None;
             return (await SetupTools.CheckPython(cfg, token)).Status != SetupStatus.Found ||
                    (await SetupTools.CheckFfmpeg(cfg, token)).Status != SetupStatus.Found;
@@ -446,8 +491,12 @@ namespace NightShift
             AddStep("Whisper caption model", "Turns speech into captions. Big one-time download.", true,
                 t => Task.FromResult(SetupTools.CheckWhisper(SetupTools.WhisperModelFor(gpuName))),
                 (l, t) => SetupTools.FixWhisper(cfg, SetupTools.WhisperModelFor(gpuName), l, t));
-            AddStep("Ollama", "Local AI that picks the best moments and writes titles.", true,
-                t => SetupTools.CheckOllama(cfg, t), (l, t) => SetupTools.FixOllama(cfg, l, t));
+            var ollama = new Step
+            {
+                Title = "Ollama", Why = "Optional: AI titles and clip selection. Clips still work without it.", Optional = true, Ollama = true,
+                Check = t => SetupTools.CheckOllama(cfg, t)
+            };
+            steps.Add(ollama);
             AddStep("Graphics card", "Shown for information. NightShift shares it with your games.", true,
                 async t =>
                 {
@@ -475,10 +524,12 @@ namespace NightShift
         void BuildLayout()
         {
             var p = DesktopStyle.Current;
-            var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(S(22), S(18), S(22), S(16)) };
+            var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(S(22), S(18), S(22), S(16)) };
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, S(130)));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, S(110)));
+            sampleRow = new RowStyle(SizeType.Absolute, 0);
+            root.RowStyles.Add(sampleRow);
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Controls.Add(root);
 
@@ -490,6 +541,7 @@ namespace NightShift
             root.Controls.Add(head, 0, 0);
 
             var list = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Margin = Padding.Empty };
+            list.Controls.Add(BuildWelcome());
             foreach (var step in steps) list.Controls.Add(BuildCard(step));
             list.Resize += (s, e) => { foreach (Control c in list.Controls) c.Width = list.ClientSize.Width - S(4); };
             root.Controls.Add(list, 0, 1);
@@ -501,22 +553,111 @@ namespace NightShift
             log.PlaceholderText = "What each fix is doing shows here.";
             root.Controls.Add(log, 0, 2);
             DesktopStyle.FollowThemeNatively(log);
+            BuildSample();
+            root.Controls.Add(sample, 0, 3);
 
             var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, Margin = Padding.Empty };
             foreach (var b in new[] { finish, testClip, fixAll, recheck, copy })
             {
-                b.Size = new Size(S(b == fixAll || b == testClip ? 132 : 104), S(34));
+                b.Size = new Size(S(b == testClip ? 176 : b == fixAll ? 132 : 104), S(34));
                 b.Margin = new Padding(S(8), 0, 0, 0);
                 buttons.Controls.Add(b);
             }
-            root.Controls.Add(buttons, 0, 3);
+            root.Controls.Add(buttons, 0, 4);
 
             fixAll.Click += async (s, e) => await FixAll();
             recheck.Click += async (s, e) => await CheckAll();
             copy.Click += (s, e) => { try { Clipboard.SetText(DetailsText()); Say("Copied the details to the clipboard."); } catch (System.Runtime.InteropServices.ExternalException) { } };
-            testClip.Click += (s, e) => MakeTestClip();
-            finish.Click += (s, e) => { cfg.SetupDone = true; cfg.Save(); SetupComplete?.Invoke(this, new SetupCompleteEventArgs()); Close(); };
+            testClip.Click += async (s, e) => await Busy(MakeSample);
+            finish.Click += (s, e) => Finish(false);
             Recolor();
+        }
+
+        Control BuildWelcome()
+        {
+            var p = DesktopStyle.Current;
+            var card = new CardPanel { Height = S(118), Margin = new Padding(0, 0, 0, S(8)), Padding = new Padding(S(14), S(10), S(12), S(10)) };
+            var stack = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = p.Card };
+            stack.Controls.Add(new Label
+            {
+                Text = "Welcome", AutoSize = true, Font = new Font("Segoe UI Semibold", 10f), ForeColor = p.Ink, BackColor = Color.Transparent, Margin = Padding.Empty
+            });
+            stack.Controls.Add(new Label
+            {
+                Text = "NightShift turns the best moments of a stream into vertical clips, on your PC.",
+                AutoSize = true, ForeColor = p.Muted, BackColor = Color.Transparent, Margin = new Padding(0, S(2), 0, S(8))
+            });
+            var line = new FlowLayoutPanel { AutoSize = true, WrapContents = false, BackColor = p.Card, Margin = Padding.Empty };
+            line.Controls.Add(new Label { Text = "Where should clips go?", AutoSize = true, ForeColor = p.Ink, BackColor = Color.Transparent, Margin = new Padding(0, S(6), S(8), 0) });
+            clipsFolder = new TextBox { Width = S(280), Text = cfg.ClipsFolder, BorderStyle = BorderStyle.FixedSingle, BackColor = p.TextBoxBack, ForeColor = p.TextBoxFore };
+            var browse = new DesktopButton { Text = "Browse", Size = new Size(S(76), S(28)), Margin = new Padding(S(8), 0, S(8), 0) };
+            var skip = new DesktopButton { Text = "Skip", Size = new Size(S(64), S(28)) };
+            browse.Click += (s, e) =>
+            {
+                using var pick = new FolderBrowserDialog { Description = "Where should clips go?", SelectedPath = clipsFolder.Text };
+                if (pick.ShowDialog(this) == DialogResult.OK) { clipsFolder.Text = pick.SelectedPath; SaveClipsFolder(); }
+            };
+            clipsFolder.Leave += (s, e) => SaveClipsFolder();
+            skip.Click += (s, e) => { clipsFolder.Text = cfg.ClipsFolder; Say("Clips stay in " + cfg.ClipsFolder + "."); };
+            line.Controls.Add(clipsFolder);
+            line.Controls.Add(browse);
+            line.Controls.Add(skip);
+            stack.Controls.Add(line);
+            card.Controls.Add(stack);
+            return card;
+        }
+
+        void SaveClipsFolder()
+        {
+            string path = (clipsFolder.Text ?? "").Trim();
+            if (path.Length == 0 || string.Equals(path, cfg.ClipsFolder, StringComparison.OrdinalIgnoreCase)) return;
+            cfg.ClipsPath = path;
+            try { cfg.Save(); Say("Clips will go in " + path + "."); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Say("Couldn't save that folder: " + ex.Message); }
+        }
+
+        void BuildSample()
+        {
+            var p = DesktopStyle.Current;
+            sample.Dock = DockStyle.Fill;
+            sample.BackColor = p.Card;
+            sample.Padding = new Padding(S(8), S(8), S(8), 0);
+            sampleThumb.Size = new Size(S(72), S(96));
+            sampleThumb.Margin = new Padding(0, 0, S(12), 0);
+            sampleThumb.BackColor = p.Surface;
+            var words = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = p.Card };
+            sampleText.MaximumSize = new Size(S(520), 0);
+            sampleText.ForeColor = p.Ink;
+            words.Controls.Add(sampleText);
+            var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, BackColor = p.Card, Margin = new Padding(0, S(8), 0, 0) };
+            foreach (var b in new[] { samplePlay, sampleClips, sampleCopy })
+            {
+                b.Size = new Size(S(110), S(30));
+                b.Margin = new Padding(0, 0, S(8), 0);
+                row.Controls.Add(b);
+            }
+            words.Controls.Add(row);
+            var line = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, BackColor = p.Card };
+            line.Controls.Add(sampleThumb);
+            line.Controls.Add(words);
+            sample.Controls.Add(line);
+            samplePlay.Click += (s, e) =>
+            {
+                if (sampleVideo == "") return;
+                try { Process.Start(new ProcessStartInfo(sampleVideo) { UseShellExecute = true })?.Dispose(); }
+                catch (System.ComponentModel.Win32Exception ex) { Say(ex.Message); }
+            };
+            sampleClips.Click += (s, e) => { OpenClips?.Invoke(); Finish(false); };
+            sampleCopy.Click += (s, e) => { try { Clipboard.SetText(sampleOutput.Length > 0 ? sampleOutput : DetailsText()); Say("Copied the details to the clipboard."); } catch (System.Runtime.InteropServices.ExternalException) { } };
+        }
+
+        void Finish(bool keepOpen)
+        {
+            cfg.SetupDone = true;
+            cfg.OllamaNoticeShown = true;                         // the wizard covered it, so the old startup notice stays quiet
+            try { cfg.Save(); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            SetupComplete?.Invoke(this, new SetupCompleteEventArgs { MadeTestClip = sampleVideo != "" });
+            if (!keepOpen) Close();
         }
 
         Control BuildCard(Step step)
@@ -537,6 +678,23 @@ namespace NightShift
             step.SkipButton = new DesktopButton { Text = "Skip", Size = new Size(S(64), S(30)), Anchor = AnchorStyles.Right, Margin = new Padding(S(6), 0, 0, 0), Visible = false };
             grid.Controls.Add(step.FixButton, 2, 0); grid.SetRowSpan(step.FixButton, 2);
             grid.Controls.Add(step.SkipButton, 3, 0); grid.SetRowSpan(step.SkipButton, 2);
+            if (step.Ollama)
+            {
+                step.Extra = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Visible = false, BackColor = DesktopStyle.Current.Card, Margin = new Padding(0, S(4), 0, 0) };
+                var open = new DesktopButton { Text = "Open ollama.com", Size = new Size(S(140), S(28)), Margin = new Padding(0, 0, S(8), 0) };
+                open.Click += (s, e) =>
+                {
+                    try { Process.Start(new ProcessStartInfo("https://ollama.com/") { UseShellExecute = true })?.Dispose(); }
+                    catch (System.ComponentModel.Win32Exception) { }
+                };
+                string model = string.IsNullOrWhiteSpace(cfg.OllamaModel) ? "gemma4:12b" : cfg.OllamaModel.Trim();
+                step.Pull = new TextBox { ReadOnly = true, Width = S(240), Text = "ollama pull " + model, BorderStyle = BorderStyle.FixedSingle };
+                step.Extra.Controls.Add(open);
+                step.Extra.Controls.Add(step.Pull);
+                grid.RowCount = 3;
+                grid.Controls.Add(step.Extra, 1, 2);
+                grid.SetColumnSpan(step.Extra, 3);
+            }
             step.FixButton.Click += async (s, e) => await Busy(t => FixOne(step, t));
             step.SkipButton.Click += (s, e) => { step.Result = new SetupResult(SetupStatus.Skipped, "Skipped. " + step.Why); Show(step); Refresh(); };
             var tip = new ToolTip();
@@ -554,6 +712,7 @@ namespace NightShift
             (string text, Color color) = r.Status switch
             {
                 SetupStatus.Found => ("Found", p.StatusDone),
+                SetupStatus.Skipped when step.Ollama => ("Optional", p.Muted),
                 SetupStatus.Skipped => ("Skipped", p.Muted),
                 SetupStatus.Missing when step.Optional => ("Optional", p.Muted),
                 SetupStatus.Missing => ("Missing", p.StatusFailed),
@@ -571,8 +730,19 @@ namespace NightShift
             bool idle = working == null;
             step.FixButton.Visible = step.Fix != null && r.Status is SetupStatus.Missing or SetupStatus.Broken;
             step.FixButton.Enabled = idle;
-            step.SkipButton.Visible = step.Optional && r.Status is SetupStatus.Missing or SetupStatus.Broken;
+            step.SkipButton.Visible = r.Status is SetupStatus.Missing or SetupStatus.Broken;   // every step can be skipped
             step.SkipButton.Enabled = idle;
+            if (step.Extra != null)
+            {
+                bool offer = step.Ollama && r.Status != SetupStatus.Found && r.Status != SetupStatus.Checking && r.Status != SetupStatus.Working;
+                step.Extra.Visible = offer;
+                step.Card.Height = S(offer ? 118 : 78);
+                if (step.Pull != null)
+                {
+                    step.Pull.BackColor = p.TextBoxBack;
+                    step.Pull.ForeColor = p.TextBoxFore;
+                }
+            }
         }
 
         bool RequiredReady => steps.Where(s => !s.Optional).All(s => s.Result.Status == SetupStatus.Found);
@@ -658,15 +828,52 @@ namespace NightShift
                 await FixOne(step, t);
         });
 
-        void MakeTestClip()
+        async Task MakeSample(CancellationToken token)
         {
-            var job = SetupTools.TestClipJob(cfg);
-            cfg.Jobs.Add(job);
-            cfg.SetupDone = true;
-            cfg.Save();
-            Say("Added \"" + job.Name + "\" to the queue. Start the queue to make it.");
-            SetupComplete?.Invoke(this, new SetupCompleteEventArgs { MadeTestClip = true });
-            Close();
+            SaveClipsFolder();
+            Say("Making a sample clip (no download, no AI)...");
+            var run = await SetupTools.RunTestClip(cfg, Say, token);
+            sampleOutput = run.Output ?? "";
+            string result = SetupTools.ResultLine(sampleOutput);
+            string folder = run.Folder;
+            bool ok = result.StartsWith("RESULT: OK", StringComparison.Ordinal);
+            sampleVideo = "";
+            sampleThumb.Image?.Dispose();
+            sampleThumb.Image = null;
+            if (ok)
+            {
+                sampleVideo = FirstFile(folder, "*.mp4");
+                string thumb = FirstFile(folder, "*.jpg");
+                if (thumb == "") thumb = FirstFile(folder, "*.png");
+                if (thumb != "")
+                {
+                    try { using var img = Image.FromFile(thumb); sampleThumb.Image = new Bitmap(img); }
+                    catch (Exception ex) when (ex is ArgumentException or OutOfMemoryException or IOException) { }
+                }
+                sampleText.Text = "Your sample clip is ready.";
+                sampleText.ForeColor = DesktopStyle.Current.StatusDone;
+            }
+            else
+            {
+                string why = result.StartsWith("RESULT: FAIL", StringComparison.Ordinal) ? result.Substring("RESULT: FAIL".Length).Trim() : "";
+                if (why.Length == 0) why = SetupTools.LastLine(sampleOutput);
+                if (why.Length == 0) why = "Clipper didn't finish.";
+                sampleText.Text = why;
+                sampleText.ForeColor = DesktopStyle.Current.StatusFailed;
+            }
+            samplePlay.Visible = ok && sampleVideo != "";
+            sampleClips.Visible = ok;
+            sampleCopy.Visible = !ok;
+            sampleThumb.Visible = ok;
+            sample.Visible = true;
+            sampleRow.Height = S(120);
+            Say(ok ? "Sample clip ready." : "Sample clip didn't finish: " + sampleText.Text);
+        }
+
+        static string FirstFile(string folder, string pattern)
+        {
+            try { return Directory.Exists(folder) ? Directory.EnumerateFiles(folder, pattern, SearchOption.AllDirectories).FirstOrDefault() ?? "" : ""; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return ""; }
         }
 
         string DetailsText()

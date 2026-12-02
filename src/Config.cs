@@ -59,6 +59,30 @@ namespace NightShift
         public static bool CanRun(string s) { return s == Waiting || s == Paused; }  // jobs the queue still has to do
     }
 
+    /// Logo, text watermark and end card for one channel. Everything empty means branding is off.
+    public sealed class ChannelBrand
+    {
+        public static readonly string[] Corners = { "top-left", "top-right", "bottom-left", "bottom-right" };
+        public string Logo { get; set; } = "";
+        public string Corner { get; set; } = "top-right";
+        public int Size { get; set; } = 12;          // percent of the frame width, 5-25
+        public int Opacity { get; set; } = 80;       // percent, 20-100
+        public string Watermark { get; set; } = "";  // such as @myhandle
+        public string EndCard { get; set; } = "";    // short line on the 1.5s card; empty leaves the card off
+
+        public bool On => !string.IsNullOrWhiteSpace(Logo) || !string.IsNullOrWhiteSpace(Watermark) || !string.IsNullOrWhiteSpace(EndCard);
+
+        public void Clamp()
+        {
+            Logo = (Logo ?? "").Trim();
+            Watermark = (Watermark ?? "").Trim();
+            EndCard = (EndCard ?? "").Trim();
+            Corner = Array.IndexOf(Corners, Corner) >= 0 ? Corner : "top-right";
+            Size = Math.Clamp(Size, 5, 25);
+            Opacity = Math.Clamp(Opacity, 20, 100);
+        }
+    }
+
     /// Everything in nightshift.json.
     public class Config
     {
@@ -130,7 +154,10 @@ namespace NightShift
         public string OllamaModel { get; set; } = DefaultOllamaModel;
         public bool OllamaNoticeShown { get; set; }
         public bool SetupDone { get; set; }
+        public string ClipsPath { get; set; } = "";          // empty keeps the usual clips folder
         public bool CheckForUpdates { get; set; } = true;   // check for app updates
+        public bool TrialThreeDayShown { get; set; }         // the "3 days left" reminder has been shown
+        public bool TrialEndedShown { get; set; }            // the "trial ended" reminder has been shown
 
         // Clip captions (Clipper and Live watch)
         public static readonly string[] CaptionStyles = { "bold", "yellow", "boxed", "clean", "off" };
@@ -145,6 +172,18 @@ namespace NightShift
         public bool ZoomOnYells { get; set; } = true;               // live clips punch in when the streamer yells
         public bool FollowAction { get; set; } = true;              // the split layout's gameplay half pans to the action
         public Dictionary<string, string> FacecamBoxes { get; set; } = new Dictionary<string, string>();  // live channel -> its facecam box, filled into Live watch next time
+        public Dictionary<string, ChannelBrand> Branding { get; set; } = new Dictionary<string, ChannelBrand>();  // channel -> logo, watermark and end card (off until set)
+
+        /// The branding saved for this channel, or null when that channel has none. The match ignores case.
+        public ChannelBrand BrandFor(string channel)
+        {
+            if (string.IsNullOrWhiteSpace(channel) || Branding == null) return null;
+            foreach (var pair in Branding)
+                if (pair.Value != null && pair.Value.On &&
+                    string.Equals(pair.Key, channel.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return pair.Value;
+            return null;
+        }
 
         public static string BundledFfmpeg => Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffmpeg.exe");
         public string FfmpegFor() => !string.IsNullOrWhiteSpace(FfmpegPath) ? ProgramPath(FfmpegPath)
@@ -156,10 +195,15 @@ namespace NightShift
         public string FilePath;                       // where this file lives (not saved inside it)
         [JsonIgnore] public string Folder { get { return Path.GetDirectoryName(FilePath); } }        // its folder
         [JsonIgnore] public string LogsFolder { get { return Path.Combine(Folder, "logs"); } }      // where job output is saved
+        [JsonIgnore] public string ClipsFolder => !string.IsNullOrWhiteSpace(ClipsPath) ? ClipsPath
+            : AppInfo.IsPackaged ? AppInfo.PackagedClipsFolder : Path.Combine(Folder ?? "", "clips");
 
         /// Picks where nightshift.json lives: next to the exe if possible, else in %APPDATA%\NightShift.
+        /// A Store package always uses %LOCALAPPDATA%\NightShift, because the install folder is read-only.
         public static string FindPath()
         {
+            if (AppInfo.IsPackaged)
+                return Path.Combine(AppInfo.DataFolder, "nightshift.json");
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;                       // the exe's folder
             string local = Path.Combine(exeDir, "nightshift.json");                      // file next to the exe
             string roaming = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NightShift", "nightshift.json");  // file in AppData

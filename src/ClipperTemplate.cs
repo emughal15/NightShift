@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace NightShift
@@ -51,7 +52,7 @@ namespace NightShift
                 throw new ArgumentException("Use AI must be yes or no.");
 
             string stamp = DateTime.Now.ToString("yyyy-MM-dd_HHmmss_fff", CultureInfo.InvariantCulture) + "_" + Guid.NewGuid().ToString("N")[..6];
-            string output = Path.Combine(cfg.Folder, "clips", stamp);
+            string output = Path.Combine(cfg.ClipsFolder, stamp);
             string script = Path.Combine(AppContext.BaseDirectory, "tools", "clipper", "clipper.py");
             var args = new List<string>
             {
@@ -63,6 +64,7 @@ namespace NightShift
             AddFfmpegArgument(cfg, args);
             AddLayoutArguments(args, Value(Layout), Value(FacecamBox));
             AddCaptionArguments(cfg, args);
+            AddBrandMap(cfg, args);
             if (useAi) args.AddRange(new[] { "--ollama-model", Quote(cfg.OllamaModel) });
             else args.Add("--no-ai");
 
@@ -97,6 +99,51 @@ namespace NightShift
             if (!cfg.HookBanner) args.Add("--no-hook");
             int language = Array.IndexOf(Config.TranslateLanguages, cfg.TranslateTo);
             if (language > 0) args.AddRange(new[] { "--translate", Config.TranslateLanguages[language] });   // 0 is "off"
+        }
+
+        /// Branding for one channel. Adds nothing when that channel has none, so old jobs stay the same.
+        internal static void AddBrandingArguments(Config cfg, List<string> args, string channel, bool quote = true)
+        {
+            AddBrandingArguments(cfg?.BrandFor(channel), args, quote);
+        }
+
+        internal static void AddBrandingArguments(ChannelBrand brand, List<string> args, bool quote = true)
+        {
+            if (brand == null || !brand.On) return;
+            brand.Clamp();
+            string Text(string value) => quote ? Quote(value) : value;
+            if (brand.Logo.Length > 0 || brand.Watermark.Length > 0)
+            {
+                if (brand.Logo.Length > 0) args.AddRange(new[] { "--logo", Text(brand.Logo) });
+                args.AddRange(new[]
+                {
+                    "--logo-corner", brand.Corner,
+                    "--logo-size", brand.Size.ToString(CultureInfo.InvariantCulture),
+                    "--logo-opacity", brand.Opacity.ToString(CultureInfo.InvariantCulture)
+                });
+            }
+            if (brand.Watermark.Length > 0) args.AddRange(new[] { "--watermark-text", Text(brand.Watermark) });
+            if (brand.EndCard.Length > 0) args.AddRange(new[] { "--end-card-text", Text(brand.EndCard) });
+        }
+
+        /// Every saved channel, so a video-link run can pick the streamer after the download.
+        internal static void AddBrandMap(Config cfg, List<string> args, bool quote = true)
+        {
+            if (cfg?.Branding == null) return;
+            var map = new Dictionary<string, Dictionary<string, object>>();
+            foreach (var pair in cfg.Branding)
+            {
+                if (pair.Value == null || !pair.Value.On || string.IsNullOrWhiteSpace(pair.Key)) continue;
+                pair.Value.Clamp();
+                map[pair.Key.Trim()] = new Dictionary<string, object>
+                {
+                    ["logo"] = pair.Value.Logo, ["corner"] = pair.Value.Corner, ["size"] = pair.Value.Size,
+                    ["opacity"] = pair.Value.Opacity, ["watermark"] = pair.Value.Watermark, ["end"] = pair.Value.EndCard
+                };
+            }
+            if (map.Count == 0) return;
+            string json = JsonSerializer.Serialize(map);
+            args.AddRange(new[] { "--brand-map", quote ? Quote(json) : json });
         }
 
         /// One facecam box ("x,y,w,h" or "auto"), checked and tidied. Throws ArgumentException with a message to show.

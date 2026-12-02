@@ -577,7 +577,7 @@ namespace NightShift
                         try { wd = Path.GetDirectoryName(run); } catch { wd = ""; }
                     }
                     if (string.IsNullOrWhiteSpace(wd) || !Directory.Exists(wd))
-                        wd = AppDomain.CurrentDomain.BaseDirectory;
+                        wd = AppInfo.IsPackaged ? AppInfo.DataFolder : AppDomain.CurrentDomain.BaseDirectory;
                     psi.WorkingDirectory = wd;
 
                     Directory.CreateDirectory(Path.GetDirectoryName(logPath));
@@ -698,6 +698,7 @@ namespace NightShift
                 WorkingDirectory = workingDir,
             };
             psi.Environment["PYTHONIOENCODING"] = "utf-8";
+            AppInfo.PrepareChildProcess(psi);
 
             string checkLogPath = jobLogPath + ".check";
             var output = new StringBuilder();

@@ -190,7 +190,8 @@ def whisper_model_path(name):
     from huggingface_hub import snapshot_download
     from tqdm.auto import tqdm
 
-    app = Path(__file__).resolve().parents[2]
+    data = os.environ.get("NIGHTSHIFT_DATA")
+    app = Path(data) if data else Path(__file__).resolve().parents[2]   # a Store package cannot write next to the exe
     folder = app / "models" / "whisper" / name
     complete = folder / ".complete"
     required = ("model.bin", "config.json", "tokenizer.json")
@@ -666,6 +667,13 @@ def add_layout_options(parser):
     hooks.add_argument("--hook", dest="hook_banner", action="store_true", help="burn the hook banner (the default)")
     hooks.add_argument("--no-hook", dest="hook_banner", action="store_false", help="do not burn the hook banner")
     parser.set_defaults(hook_banner=True)
+    parser.add_argument("--logo", default="", help="PNG logo with transparency, drawn after the captions")
+    parser.add_argument("--logo-corner", default="top-right", choices=BRAND_CORNERS)
+    parser.add_argument("--logo-size", type=int, default=12, help="logo width as a percent of the frame, 5 to 25")
+    parser.add_argument("--logo-opacity", type=int, default=80, help="logo and watermark opacity, 20 to 100")
+    parser.add_argument("--watermark-text", default="", help="text watermark, such as @myhandle")
+    parser.add_argument("--end-card-text", default="", help="short line on a 1.5 second end card; empty leaves it off")
+    parser.add_argument("--brand-map", default="", help=argparse.SUPPRESS)
 
 
 def facecam_box(value):
@@ -1092,6 +1100,29 @@ def write_layout_preview(source, ffmpeg, at, layout, facecam, target, log=None):
     return target
 
 
+def preview_brand(source, ffmpeg, brand, target, at=0.0, log=None):
+    """One frame of a finished clip with the logo and watermark. Same ffmpeg the facecam preview uses."""
+    log = log or say
+    if brand is None or not brand.on():
+        raise ClipperError("Branding preview needs a logo, watermark or end card.")
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="brand-preview-", dir=target.parent) as work:
+        work = Path(work)
+        write_brand_files(work, brand, "fit")
+        graph = "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1" + brand_suffix(brand, "fit", None, log, preview=True)
+        out = work / "frame.jpg"
+        result = command([
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-ss", f"{max(0, at):.3f}", "-i", str(source), "-frames:v", "1",
+            "-filter_complex", graph, "-map", "[video]", "-frames:v", "1", "-q:v", "3", str(out)
+        ], cwd=work)
+        if result.returncode or not ready(out):
+            raise ClipperError("Could not preview the branding. " + one_line(result.stderr))
+        out.replace(target)
+    return target
+
+
 def resolve_facecam(source, folder, ffmpeg, clips, log=None):
     """The run's automatic facecam box: found once, then reused for every clip so they all match."""
     log = log or say
@@ -1149,15 +1180,229 @@ def follow_crop(path):
     return f"x='max(0,min(iw-ow,({follow_expression(path)})*iw-ow/2))'"
 
 
-def layout_filter(layout, box, ass_name, zooms=None, follow=None):
+BRAND_CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
+END_CARD_SECONDS = 1.5
+
+
+class Brand:
+    """Logo, text watermark and end card. Empty fields mean that part is off."""
+
+    def __init__(self, logo="", corner="top-right", size=12, opacity=80, watermark="", end_card=""):
+        self.logo = (logo or "").strip()
+        self.corner = corner if corner in BRAND_CORNERS else "top-right"
+        try:
+            size = int(size)
+        except (TypeError, ValueError):
+            size = 12
+        try:
+            opacity = int(opacity)
+        except (TypeError, ValueError):
+            opacity = 80
+        self.size = min(25, max(5, size))
+        self.opacity = min(100, max(20, opacity))
+        self.watermark = (watermark or "").strip()
+        self.end_card = (end_card or "").strip()
+
+    def on(self):
+        return bool(self.logo or self.watermark or self.end_card)
+
+
+def brand_from_dict(value):
+    if not isinstance(value, dict):
+        return None
+    def pick(*names):
+        for name in names:
+            if value.get(name):
+                return value.get(name)
+        return ""
+    brand = Brand(pick("logo", "Logo"), pick("corner", "Corner") or "top-right",
+                  pick("size", "Size") or 12, pick("opacity", "Opacity") or 80,
+                  pick("watermark", "Watermark"), pick("end", "endCard", "EndCard", "end_card"))
+    return brand if brand.on() else None
+
+
+def brand_from_args(args):
+    """The branding flags on this command, or None when they were left off."""
+    if args is None:
+        return None
+    logo = getattr(args, "logo", "") or ""
+    watermark = getattr(args, "watermark_text", "") or ""
+    end = getattr(args, "end_card_text", "") or ""
+    if not str(logo).strip() and not str(watermark).strip() and not str(end).strip():
+        return None
+    return Brand(logo, getattr(args, "logo_corner", None) or "top-right",
+                 getattr(args, "logo_size", None) or 12, getattr(args, "logo_opacity", None) or 80,
+                 watermark, end)
+
+
+def brand_from_map(args, *names):
+    raw = getattr(args, "brand_map", "") or ""
+    if not str(raw).strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    wanted = {str(name).strip().lower() for name in names if name}
+    for key, value in data.items():
+        if str(key).strip().lower() in wanted:
+            return brand_from_dict(value)
+    return None
+
+
+def brand_lookup(args, *names):
+    """Flags win. Otherwise the channel's entry in --brand-map."""
+    return brand_from_args(args) or brand_from_map(args, *names)
+
+
+def apply_channel_brand(args, *names):
+    """Put this channel's saved brand on a copied args, when the command didn't already set one."""
+    if brand_from_args(args):
+        return
+    brand = brand_from_map(args, *names)
+    if not brand:
+        return
+    args.logo = brand.logo
+    args.logo_corner = brand.corner
+    args.logo_size = brand.size
+    args.logo_opacity = brand.opacity
+    args.watermark_text = brand.watermark
+    args.end_card_text = brand.end_card
+
+
+def load_brand(folder):
+    path = Path(folder) / "brand.json"
+    if not ready(path):
+        return None
+    try:
+        return brand_from_dict(read_json(path))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def logo_pixels(width, size):
+    """Logo width in pixels: `size` percent of the frame, even, at least 2."""
+    return max(2, (int(width) * int(size) // 100) // 2 * 2)
+
+
+def overlay_xy(corner):
+    """Logo position. The bottom 15% and the right 10% stay clear for TikTok and Reels."""
+    if corner == "top-left":
+        return "x=W*0.04:y=H*0.04"
+    if corner == "top-right":
+        return "x=W-w-W*0.10:y=H*0.04"
+    if corner == "bottom-left":
+        return "x=W*0.04:y=H-h-H*0.15"
+    return "x=W-w-W*0.10:y=H-h-H*0.15"
+
+
+def escape_movie(path):
+    text = Path(path).resolve().as_posix()
+    return "".join("\\" + ch if ch in "\\:,'" else ch for ch in text)
+
+
+def brand_suffix(brand, layout, duration, log=None, preview=False):
+    """What to append after the caption `ass=` filter. '[video]' when branding is off, so the graph stays as it was."""
+    log = log or say
+    if brand is None or not brand.on():
+        return "[video]"
+    width, _height = frame_size("horizontal" if layout == "horizontal" else "fit")
+    logo_ok = bool(brand.logo) and Path(brand.logo).is_file()
+    if brand.logo and not logo_ok:
+        log(f"Logo file not found, skipping it: {brand.logo}")
+    pieces = []
+    current = "[base]"
+    if logo_ok:
+        pieces.append(f"movie='{escape_movie(brand.logo)}',scale={logo_pixels(width, brand.size)}:-2:flags=lanczos,"
+                      f"format=rgba,colorchannelmixer=aa={brand.opacity / 100:.2f}[logo]")
+        pieces.append(f"{current}[logo]overlay={overlay_xy(brand.corner)}[marked]")
+        current = "[marked]"
+    if brand.watermark:
+        pieces.append(f"{current}ass=brand.ass[marked]")
+        current = "[marked]"
+    show_card = bool(brand.end_card) and (preview or (duration and duration > 0))
+    if show_card and preview and not logo_ok and not brand.watermark:
+        return "[base];[base]gblur=sigma=18,ass=endcard.ass[video]"
+    if show_card and not preview:
+        start = max(0.0, float(duration) - 0.04)
+        pieces.append(f"{current}format=yuv420p,split[keep][tail];"
+                      f"[tail]trim=start={start:.3f}:duration=0.04,setpts=PTS-STARTPTS,gblur=sigma=18,"
+                      f"tpad=stop_mode=clone:stop_duration={END_CARD_SECONDS},format=yuv420p,ass=endcard.ass[card];"
+                      f"[keep][card]concat=n=2:v=1:a=0[video]")
+        return "[base];" + ";".join(pieces)
+    if not pieces:
+        return "[video]"
+    if pieces[-1].endswith("[marked]"):
+        pieces[-1] = pieces[-1][:-len("[marked]")] + "[video]"
+    return "[base];" + ";".join(pieces)
+
+
+def ass_escape(text):
+    return (text or "").replace("\\", r"\\").replace("{", r"\{").replace("}", r"\}").replace("\n", r"\N")
+
+
+def brand_header(width, height, style, size, colour, align, left, right, vertical):
+    return f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {width}
+PlayResY: {height}
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: {style},Arial,{size},{colour},&H00FFFFFF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,4,1,{align},{left},{right},{vertical},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+
+def write_brand_files(folder, brand, layout):
+    """Watermark and end-card subtitles beside the captions. The caption file itself is left alone."""
+    if brand is None or not brand.on():
+        return
+    width, height = frame_size("horizontal" if layout == "horizontal" else "fit")
+    alpha = int(round((100 - brand.opacity) / 100 * 255))
+    colour = f"&H{alpha:02X}FFFFFF&"
+    logo_shown = bool(brand.logo) and Path(brand.logo).is_file()
+    if brand.watermark:
+        left = int(width * 0.04)
+        right = int(width * 0.10)
+        vertical = int(height * (0.04 if brand.corner.startswith("top") else 0.15))
+        if logo_shown:
+            gap = logo_pixels(width, brand.size) + int(width * 0.02)
+            if brand.corner.endswith("left"):
+                left += gap
+            else:
+                right += gap
+        align = {"top-left": 7, "top-right": 9, "bottom-left": 1, "bottom-right": 3}[brand.corner]
+        header = brand_header(width, height, "Mark", max(28, width // 28), colour, align, left, right, vertical)
+        atomic_text(Path(folder) / "brand.ass", header +
+                    f"Dialogue: 0,0:00:00.00,9:59:59.00,Mark,,0,0,0,,{ass_escape(brand.watermark)}\n")
+    if brand.end_card:
+        card = max(42, width // 16)
+        header = brand_header(width, height, "Card", card, colour, 5, int(width * 0.08), int(width * 0.08), 0)
+        parts = []
+        if brand.watermark:
+            parts.append(r"{\fs" + str(card + 16) + "}" + ass_escape(brand.watermark))
+        parts.append(ass_escape(brand.end_card))
+        atomic_text(Path(folder) / "endcard.ass", header +
+                    "Dialogue: 0,0:00:00.00,0:00:01.50,Card,,0,0,0,," + r"\N".join(parts) + "\n")
+
+
+def layout_filter(layout, box, ass_name, zooms=None, follow=None, brand=None, duration=None, log=None):
     """zooms: [start, end] seconds of the clip to punch in on. follow: [(t, centre)] for the gameplay crop to pan along."""
     zooms = [window for window in zooms or [] if window[1] > window[0]]
     if layout == "crop":
         crop = center_crop()
         if follow:
             crop = crop.replace(",scale=", ":" + follow_crop(follow) + ",scale=", 1)
-        return ("[0:v:0]" + crop + (zoom_filter(zooms, 1080, 1920) if zooms else "")
-                + ",ass=" + ass_name + "[video]")
+        body = ("[0:v:0]" + crop + (zoom_filter(zooms, 1080, 1920) if zooms else "")
+                + ",ass=" + ass_name)
+        return body + brand_suffix(brand, layout, duration, log)
 
     # Normalize non-square source pixels before calculating the percent crop.
     graph = "[0:v:0]scale=w='max(2,trunc(iw*sar/2)*2)':h=ih,setsar=1,split=2[a][b];"
@@ -1178,7 +1423,7 @@ def layout_filter(layout, box, ass_name, zooms=None, follow=None):
                   f"scale={width}:{height}[bg];"
                   f"[b]scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fg];"
                   "[bg][fg]overlay=(W-w)/2:(H-h)/2" + (zoom_filter(zooms, width, height) if zooms else ""))
-    return graph + ",ass=" + ass_name + "[video]"
+    return graph + ",ass=" + ass_name + brand_suffix(brand, layout, duration, log)
 
 
 def action_path(source, ffmpeg, start, end, box=None):
@@ -1513,7 +1758,7 @@ def translated_path(folder, index, language, title):
 
 
 def render_translation(source, folder, ffmpeg, clip, words, index, translate, captions, temporary, layout, facecam, encoders,
-                       log, caption_style, banners):
+                       log, caption_style, banners, brand=None):
     """A copy of one clip with translated captions and hook. Saved as clip["translation"]."""
     language, model = translate
     saved = clip.get("translation")
@@ -1529,7 +1774,7 @@ def render_translation(source, folder, ffmpeg, clip, words, index, translate, ca
     target.unlink(missing_ok=True)
     render_variant(source, ffmpeg, clip, translated_words(groups, result["lines"]), captions,
                    f"{index:02d}-{language.lower()}.ass", target, temporary, layout, facecam, encoders, quiet=True, log=log,
-                   caption_style=caption_style, hook=result["hook"] if banners else "")
+                   caption_style=caption_style, hook=result["hook"] if banners else "", brand=brand)
     clip["translation"] = {"language": language, "title": result["title"], "hook": result["hook"],
                            "description": result["description"], "start": clip["start"], "end": clip["end"]}
     log(f"Made the {language} copy of clip {index}: {target.name}")
@@ -1610,7 +1855,7 @@ VIDEO_ENCODERS = [  # NVIDIA and AMD first, then software H.264 encoders
 
 
 def render_variant(source, ffmpeg, clip, words, captions, ass_name, target, temporary, layout, facecam, encoders, quiet=False, log=None,
-                   caption_style=None, hook=None):
+                   caption_style=None, hook=None, brand=None):
     """clip["zooms"]: [start, end] seconds into the clip to punch in on; clip["follow"]: pan the gameplay crop with the action."""
     log = log or say
     if ready(target):
@@ -1618,6 +1863,8 @@ def render_variant(source, ffmpeg, clip, words, captions, ass_name, target, temp
         return
     start, end = clip["start"], clip["end"]
     write_ass(captions / ass_name, words, start, end, layout, caption_style, hook)
+    if brand is not None and brand.on():
+        write_brand_files(captions, brand, layout)
     follow = None
     if clip.get("follow") and layout in ("split", "crop"):
         try:
@@ -1625,12 +1872,19 @@ def render_variant(source, ffmpeg, clip, words, captions, ass_name, target, temp
         except (OSError, ValueError, ImportError, subprocess.SubprocessError) as exc:
             log("Could not follow the action; keeping the picture centred. " + one_line(exc)[:200])
     zooms = [(max(0.0, a), min(end - start, b)) for a, b in clip.get("zooms") or [] if b > 0 and a < end - start]
+    length = end - start
+    graph = layout_filter(layout, facecam, ass_name, zooms, follow, brand, length, log)
+    audio = "loudnorm=I=-14:TP=-1.5:LRA=11"
+    span = ["-ss", f"{start:.3f}", "-i", str(source), "-t", f"{length:.3f}"]
+    if "endcard.ass" in graph:
+        audio += f",apad=pad_dur={END_CARD_SECONDS}"  # the card adds 1.5s after the clip
+        span = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(source)]  # cut the input, so the card isn't cut off
     render = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        "-ss", f"{start:.3f}", "-i", str(source), "-t", f"{end-start:.3f}",
-        "-filter_complex_threads", "2", "-filter_complex", layout_filter(layout, facecam, ass_name, zooms, follow),
+        *span,
+        "-filter_complex_threads", "2", "-filter_complex", graph,
         "-map", "[video]", "-map", "0:a:0?", "-r", "30", "-pix_fmt", "yuv420p",
-        "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-c:a", "aac", "-ar", "48000", "-b:a", "160k",
+        "-af", audio, "-c:a", "aac", "-ar", "48000", "-b:a", "160k",
         "-movflags", "+faststart"
     ]
     while True:
@@ -1648,12 +1902,15 @@ def render_variant(source, ffmpeg, clip, words, captions, ass_name, target, temp
 
 
 def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=None, temporary=None, layout="fit", facecam=None, log=None,
-                 caption_style=None, banners=True, translate=None):
+                 caption_style=None, banners=True, translate=None, brand=None):
     """translate: (language, Ollama model) to also make a translated copy of each clip, or None."""
     log = log or say
     captions = folder / "captions"
     captions.mkdir(exist_ok=True)
     (folder / "clips").mkdir(exist_ok=True)
+    if brand is not None and brand.on():
+        save_json(folder / "brand.json", {"logo": brand.logo, "corner": brand.corner, "size": brand.size,
+                                          "opacity": brand.opacity, "watermark": brand.watermark, "end": brand.end_card})
     temporary = temporary or folder / ".clip-in-progress.mp4"
     if encoders is None:
         encoders = list(VIDEO_ENCODERS)  # drop an encoder after its first failure
@@ -1680,11 +1937,13 @@ def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=N
             fit = clip_path(folder, index, clip["title"], fit_variant=True)
             banner = clip_hook(clip) if banners else ""
             render_variant(source, ffmpeg, clip, words, captions, f"{index:02d}.ass", target, temporary,
-                           "split", settings["facecam"], encoders, log=log, caption_style=caption_style, hook=banner)
+                           "split", settings["facecam"], encoders, log=log, caption_style=caption_style, hook=banner,
+                           brand=brand)
             clip["variants"] = ["split"]
             try:
                 render_variant(source, ffmpeg, clip, words, captions, f"{index:02d}-fit.ass", fit, temporary,
-                               "fit", None, list(encoders), quiet=True, log=log, caption_style=caption_style, hook=banner)
+                               "fit", None, list(encoders), quiet=True, log=log, caption_style=caption_style, hook=banner,
+                               brand=brand)
             except (ClipperError, OSError, subprocess.SubprocessError) as exc:
                 try:
                     temporary.unlink(missing_ok=True)
@@ -1696,14 +1955,15 @@ def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=N
         else:
             render_variant(source, ffmpeg, clip, words, captions, f"{index:02d}.ass", target, temporary,
                            layout, settings["facecam"], encoders, log=log, caption_style=caption_style,
-                           hook=clip_hook(clip) if banners else "")
+                           hook=clip_hook(clip) if banners else "", brand=brand)
             if fell_back:
                 clip["variants"] = ["fit"]  # a "both" run with no facecam found: this one clip is fit only
         if translate:
             shown = "split" if layout == "both" else layout
             try:
                 render_translation(source, folder, ffmpeg, clip, words, index, translate, captions, temporary, shown,
-                                   settings["facecam"] if shown == "split" else None, encoders, log, caption_style, banners)
+                                   settings["facecam"] if shown == "split" else None, encoders, log, caption_style, banners,
+                                   brand)
             except (ClipperError, OSError, ValueError, TypeError, KeyError, ImportError, subprocess.SubprocessError) as exc:
                 try:
                     temporary.unlink(missing_ok=True)
@@ -1756,7 +2016,7 @@ def preview_reedit(folder, number, ffmpeg, layout="fit", facecam=None, target=No
 
 
 def reedit(folder, number, ffmpeg, shift_start=0.0, shift_end=0.0, layout="fit", facecam=None, caption_style=None, log=None,
-           hook_text=None, banners=True):
+           hook_text=None, banners=True, brand=None):
     """Re-render one finished clip with a new start, end or layout, in place of the old file."""
     log = log or say
     if layout not in EDIT_LAYOUTS:
@@ -1794,10 +2054,12 @@ def reedit(folder, number, ffmpeg, shift_start=0.0, shift_end=0.0, layout="fit",
         captions = folder / "captions"
         captions.mkdir(exist_ok=True)
         log(f"Re-cutting clip {number} as {layout}: {time_label(new_start + offset)}–{time_label(new_end + offset)}")
+        if brand is None or not brand.on():
+            brand = load_brand(folder)  # the same logo and end card the clip was made with
         try:
             render_variant(source, ffmpeg, recut, words, captions, f"{number:02d}.ass", rendered, work / ".in-progress.mp4",
                            layout, box if layout == "split" else None, list(VIDEO_ENCODERS), log=log,
-                           caption_style=caption_style, hook=clip_hook(recut) if banners else "")
+                           caption_style=caption_style, hook=clip_hook(recut) if banners else "", brand=brand)
             rendered.replace(target)
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -2001,9 +2263,12 @@ def pipeline(args, folder, ffmpeg, self_test=False):
             say(f"The source fits {len(clips)} non-overlapping clips at the requested minimum length.")
 
         say("Step 4/5 render")
+        info = read_json(folder / "source.json") if ready(folder / "source.json") else {}
+        brand = None if self_test else brand_lookup(args, info.get("channel"), info.get("uploader"))
         try:
             outputs = render_clips(source, folder, ffmpeg, clips, words, **layout, caption_style=caption_settings(args),
-                                   banners=args.hook_banner, translate=None if self_test else translation_for(args))
+                                   banners=args.hook_banner, translate=None if self_test else translation_for(args),
+                                   brand=brand)
         finally:
             if layout["layout"] == "both":
                 save_json(picks_file, clips)
@@ -2482,6 +2747,8 @@ def main():
     parser.add_argument("--shift-start", type=float, default=0.0, help="with --reedit: seconds to move the start (negative = earlier)")
     parser.add_argument("--shift-end", type=float, default=0.0, help="with --reedit: seconds to move the end (negative = earlier)")
     parser.add_argument("--hook-text", default=None, help="with --reedit: banner text; empty removes the banner")
+    parser.add_argument("--preview-brand", action="store_true",
+                        help="write one still of --source with the logo and watermark")
     parser.add_argument("--preview-layout", type=Path, metavar="JPG",
                         help="write one still of --layout/--facecam from --source at --at seconds")
     parser.add_argument("--preview-reedit", type=Path, metavar="FOLDER",
@@ -2489,6 +2756,15 @@ def main():
     parser.add_argument("--source", type=Path, help="with --preview-layout: the source video")
     parser.add_argument("--at", type=float, default=0.0, help="with --preview-layout: source time in seconds")
     args = parser.parse_args()
+    if args.preview_brand:
+        if args.source is None or not ready(args.source.resolve()):
+            raise ClipperError("Branding preview needs --source pointing at a readable video.")
+        if args.preview_layout is None:
+            raise ClipperError("Branding preview needs --preview-layout for the still.")
+        target = preview_brand(args.source.resolve(), find_ffmpeg(args.ffmpeg), brand_from_args(args),
+                               args.preview_layout.resolve(), args.at)
+        say(f"RESULT: OK preview {target.name}")
+        return 0
     if args.preview_reedit is not None:
         if args.preview_layout is None or args.number is None:
             raise ClipperError("Re-cut preview needs --preview-layout and --number.")
@@ -2513,7 +2789,7 @@ def main():
             raise ClipperError("Re-cut needs --number and shifts of at most 600 seconds.")
         target = reedit(args.reedit.resolve(), args.number, find_ffmpeg(args.ffmpeg), args.shift_start, args.shift_end,
                         args.layout or "fit", args.facecam, caption_settings(args), hook_text=args.hook_text,
-                        banners=args.hook_banner)
+                        banners=args.hook_banner, brand=brand_from_args(args))
         say(f"RESULT: OK re-cut {target.name}")
         return 0
     if args.rebuild_review is not None:

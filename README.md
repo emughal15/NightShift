@@ -23,6 +23,14 @@ NightShift is open core. This repository is the free edition (MIT): the job queu
 
 **NightShift Pro** adds **Live watch** (live Twitch, Kick and YouTube clipping, with live chat beside each run), **Top clips** (viewers' most-viewed Twitch and Kick clips, re-made vertical) and **auto-post** (Reels, YouTube Shorts and TikTok drafts). After the trial it is $19.99 a year; enter the Gumroad license key under **Settings → NightShift Pro**. One key works on up to three PCs, and a checked key keeps working offline for 14 days. Sections marked Pro are part of the trial.
 
+## Download
+
+The portable zips are `NightShift-Portable-Free-<version>.zip` and `NightShift-Portable-Pro-<version>.zip`.
+
+NightShift isn't code-signed yet, so Windows may show "Windows protected your PC". Click More info, then Run anyway. This shows once per version.
+
+![Windows showing More info and Run anyway](docs/run-anyway.png)
+
 ## Live clipping: quick start
 
 *Live watch is part of NightShift Pro, free for your first 14 days.*

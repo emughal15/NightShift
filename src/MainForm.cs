@@ -109,11 +109,11 @@ namespace NightShift
                 PlaceSplitter();
                 RefreshAll();
                 ApplyTheme();
-                await ShowOllamaNotice();
-
-                // First-run setup wizard
-                if (await SetupWizard.NeededAtStartup(cfg))            // first run, and Python or FFmpeg is missing
+                if (await SetupWizard.NeededAtStartup(cfg))            // first run, or a required part is missing later
                     ShowSetupWizard();
+                else
+                    await ShowOllamaNotice();                          // old configs only; new users see Ollama in the wizard
+                RemindAboutTrial();
 
                 // Schedule auto-update check (1 min delay so it doesn't slow launch)
                 UpdateChecker.ScheduleStartupCheck(cfg);
@@ -218,6 +218,7 @@ namespace NightShift
             tonightPage = new TonightPage(S) { Dock = DockStyle.Fill };
             tonightPage.OpenQueue += ShowQueue;
             tonightPage.OpenClips += ShowClips;
+            tonightPage.OpenProSettings += () => ShowSettings(proSection: true);
             tonightPage.UpdateNowRequested += asset =>
             {
                 if (asset != null)
@@ -527,11 +528,41 @@ namespace NightShift
             ShowPage(queuePage, queueNav, "Queue");
         }
 
-        void ShowSettings()
+        void ShowSettings() => ShowSettings(false);
+
+        void ShowSettings(bool proSection)
         {
-            if (settingsPage.Visible) return;
-            settingsPage.LoadFrom(cfg);
-            ShowPage(settingsPage, settingsNav, "Settings");
+            if (!settingsPage.Visible)
+            {
+                settingsPage.LoadFrom(cfg);
+                ShowPage(settingsPage, settingsNav, "Settings");
+            }
+            if (proSection) settingsPage.ShowProSection();
+        }
+
+        void RemindAboutTrial()
+        {
+#if PRO && !PRO_OWNER
+            if (cfg == null) return;
+            var now = DateTime.UtcNow;
+            var due = TrialNotice.Due(now, ProLicense.TrialEndsUtc, ProLicense.Licensed, owner: false, cfg.TrialThreeDayShown, cfg.TrialEndedShown);
+            if (due == TrialNotice.Kind.None) return;
+            string heading, body;
+            if (due == TrialNotice.Kind.ThreeDays)
+            {
+                heading = TrialNotice.Text(now, ProLicense.TrialEndsUtc, false, false);
+                body = "Live watch, Top clips and auto-post stay included until the trial ends.";
+            }
+            else
+            {
+                heading = "NightShift Pro";
+                body = "Your Pro trial ended. Live watch, Top clips and auto-post need a key. Everything else stays free.";
+            }
+            int choice = DesktopMessage.Choose(this, "NightShift", heading, body, "Buy", "Later");
+            TrialNotice.Mark(cfg, due);
+            Save();
+            if (choice == 0) Edition.OpenProPage();
+#endif
         }
 
         void ShowClips()
@@ -552,18 +583,14 @@ namespace NightShift
         void ShowSetupWizard()
         {
             var wizard = new SetupWizard(cfg, S);
-            wizard.SetupComplete += (s, e) =>
-            {
-                if (e.MadeTestClip)
-                {
-                    // Open the Tonight page to show the test clip
-                    ShowTonight();
-                }
-            };
+            bool openClips = false;
+            wizard.OpenClips += () => openClips = true;
             wizard.ShowDialog(this);
+            if (openClips) ShowClips();
+            else RefreshClips();
         }
 
-        string ClipsFolder => Path.Combine(cfg.Folder, "clips");
+        string ClipsFolder => cfg.ClipsFolder;
 
         void UpdateTonight(bool clipsToo = false)                     // feed the dashboard (once a second, even while hidden, for the GPU chart)
         {
@@ -622,7 +649,7 @@ namespace NightShift
 
         async Task ShowOllamaNotice()
         {
-            if (cfg.OllamaNoticeShown) return;
+            if (!cfg.SetupDone || cfg.OllamaNoticeShown) return;   // new users get this inside the wizard; the flag stays for old configs
             using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
                 { Timeout = TimeSpan.FromSeconds(2) };
             try

@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace NightShift
@@ -74,9 +76,32 @@ namespace NightShift
         readonly ComboBox translateTo = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Also make a copy in" };
         readonly TextBox captionKeywords = new TextBox { AccessibleName = "Caption highlight words" };
         readonly DesktopSwitch hookBanner = new DesktopSwitch { AccessibleName = "Hook banner" };
-        string configFolder = AppContext.BaseDirectory;
+        readonly TextBox brandChannel = new TextBox { AccessibleName = "Branding channel" };
+        readonly TextBox brandLogo = new TextBox { AccessibleName = "Logo image" };
+        readonly ComboBox brandCorner = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Logo corner" };
+        readonly NumericUpDown brandSize = new DesktopNumber { AccessibleName = "Logo size percent", Minimum = 5, Maximum = 25, Value = 12 };
+        readonly NumericUpDown brandOpacity = new DesktopNumber { AccessibleName = "Logo opacity percent", Minimum = 20, Maximum = 100, Value = 80 };
+        readonly TextBox brandWatermark = new TextBox { AccessibleName = "Watermark text" };
+        readonly TextBox brandEndCard = new TextBox { AccessibleName = "End card line" };
+        readonly DesktopButton brandBrowse = new DesktopButton { Text = "Browse", AccessibleName = "Choose logo image" };
+        readonly DesktopButton brandPreviewBtn = new DesktopButton { Text = "Preview", AccessibleName = "Preview branding" };
+        readonly PictureBox brandPicture = new PictureBox { SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Black };
+        readonly Label brandStatus = new Label { AutoSize = true, Text = "" };
+        Dictionary<string, ChannelBrand> brandDraft = new Dictionary<string, ChannelBrand>(StringComparer.OrdinalIgnoreCase);
+        string brandShown = "";
+        bool loadingBrand;
+        string configFolder = AppInfo.IsPackaged ? AppInfo.DataFolder : AppContext.BaseDirectory;
         readonly ComboBox theme = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Theme" };
         Config cfg;
+        Label proHeading;
+#if PRO && !PRO_OWNER
+        Label proHelp;
+#endif
+#if PRO && !PRO_OWNER
+        TextBox proKey;
+        Label proKeyMessage;
+        bool? proKeyOk;
+#endif
 
         public event EventHandler SaveRequested;
         public event EventHandler CancelRequested;
@@ -166,9 +191,12 @@ namespace NightShift
             AddSetting("\uE7E8", "Start with Windows", "Open NightShift minimized when you sign in.", startup);
             AddSetting("\uE768", "Resume the queue at startup", "One minute after Windows starts it, run the queue if jobs are left.", resumeStartup);
 
-            Section("Auto-update");                                                   // feature: check for app updates
-            AddSetting("\uE8A5", "Check for updates", "Automatically check for new NightShift versions once a day.", checkUpdates,
-                field: checkNowBtn);
+            if (!AppInfo.IsPackaged)                                                  // the Store updates the app; the portable updater stays off
+            {
+                Section("Auto-update");
+                AddSetting("\uE8A5", "Check for updates", "Automatically check for new NightShift versions once a day.", checkUpdates,
+                    field: checkNowBtn);
+            }
 
             Section("FFmpeg");                                                        // feature: trim & export
             AddSetting("\uE756", "FFmpeg path", "Leave empty to use bundled FFmpeg or search PATH. Used by Trim & Export and Clipper.",
@@ -198,14 +226,31 @@ namespace NightShift
             translateTo.Items.AddRange(Config.TranslateLanguages);
             AddSetting("\uE8C1", "Also make a copy in", "Makes a second copy of each new clip with its captions, hook and post text in this language, saved in the clips folder under the language's name. Needs Use AI on the job. Off by default.", translateTo);
 
+            Section("Branding");
+            brandCorner.Items.AddRange(ChannelBrand.Corners);
+            brandCorner.MinimumSize = new Size(S(160), S(28));
+            brandChannel.Leave += OnChannelCommitted;
+            brandBrowse.Click += (s, e) =>
+            {
+                using var dialog = new OpenFileDialog { Filter = "PNG image|*.png", CheckFileExists = true, Title = "Logo image" };
+                if (dialog.ShowDialog(this) == DialogResult.OK) brandLogo.Text = dialog.FileName;
+            };
+            brandPreviewBtn.Click += async (s, e) => await PreviewBranding();
+            AddSetting("\uE8B9", "Channel branding", "A PNG logo or an @handle on new clips for one channel, and an optional 1.5 second end card on a blurred last frame. Off until you set it. The logo is drawn after the captions and stays out of the TikTok and Reels buttons.",
+                field: BrandingFields());
+
             Section(Edition.Name);                                                              // open core: Live watch and auto-post
-            var proButton = new DesktopButton { Text = Edition.IsPro ? "License" : "Get Pro", AccessibleName = Edition.IsPro ? "NightShift Pro license" : "Get NightShift Pro" };
-#if PRO
-            proButton.Click += (s, e) => ProLicense.ShowLicense(FindForm());
-            AddSetting("", "NightShift Pro", "Live watch, Top clips and auto-post. Everything is free for " + Edition.TrialDays + " days, with no key or card; then " + Edition.ProPrice + ". See your trial or enter your Gumroad license key.", proButton);
+#if PRO_OWNER
+            AddSetting("\uE8D7", "NightShift Pro", "NightShift Pro is unlocked on this PC.");
+#elif PRO
+            var proRow = ProKeyRow();
+            AddSetting("\uE8D7", "NightShift Pro", ProHelp(), field: proRow);
+            proRow.Dock = DockStyle.Top;                                 // keep the key row its own height
+            proHelp = descriptions.Count > 0 ? descriptions[^1] : null;
 #else
+            var proButton = new DesktopButton { Text = "Get Pro", AccessibleName = "Get NightShift Pro" };
             proButton.Click += (s, e) => Edition.ShowProOffer(FindForm(), "Live watch, Top clips and auto-post", Edition.LiveWatchPitch + " " + Edition.ReelsPitch);
-            AddSetting("", "NightShift Pro", "Adds Live watch, Top clips and auto-post for " + Edition.ProPrice + ", free for the first " + Edition.TrialDays + " days. The rest of NightShift stays free and open source.", proButton);
+            AddSetting("\uE8D7", "NightShift Pro", "Adds Live watch, Top clips and auto-post for " + Edition.ProPrice + ", free for the first " + Edition.TrialDays + " days. The rest of NightShift stays free and open source.", proButton);
 #endif
 
             var setupAgainBtn = new DesktopButton { Text = "Run setup again", AccessibleName = "Run the first-time setup wizard again" };
@@ -289,10 +334,62 @@ namespace NightShift
         void Section(string title)                                                               // a heading between groups of settings
         {
             var label = new Label { Text = title, AutoSize = true, ForeColor = DesktopStyle.Current.Ink, Font = new Font("Segoe UI Semibold", 12f), Margin = new Padding(0, S(14), 0, S(12)) };
+            if (title == Edition.Name) proHeading = label;
             int row = AddRow();
             rows.Controls.Add(label, 0, row);
             rows.SetColumnSpan(label, 3);
         }
+
+        /// Tonight's trial pill opens Settings here.
+        public void ShowProSection()
+        {
+            if (proHeading == null) return;
+            var at = viewport.PointToClient(proHeading.Parent.PointToScreen(proHeading.Location));
+            viewport.AutoScrollPosition = new Point(0, Math.Max(0, at.Y - viewport.AutoScrollPosition.Y - S(8)));   // the heading at the top, not just in view
+        }
+
+#if PRO && !PRO_OWNER
+        static string ProHelp()
+        {
+            if (ProLicense.Licensed) return ProLicense.Status;
+            string when = ProLicense.TrialEndsUtc.ToLocalTime().ToString("dddd d MMMM yyyy");
+            if (ProLicense.InTrial) return "Trial ends " + when + ". Then " + Edition.ProPrice + ". The key is in the Gumroad receipt.";
+            return "Your free trial ended " + when + ". Live watch, Top clips and auto-post need a key. Everything else stays free.";
+        }
+
+        Control ProKeyRow()
+        {
+            proKey = new TextBox { AccessibleName = "NightShift Pro license key", PlaceholderText = "License key from your Gumroad receipt" };
+            var framed = Input(proKey, 34);
+            framed.Width = S(280);
+            framed.Margin = new Padding(0, 0, S(8), S(8));
+            var buy = new DesktopButton { Text = "Buy Pro (" + Edition.ProPrice.Replace(" a year", "/yr") + ")", AccessibleName = "Buy NightShift Pro", Size = new Size(S(168), S(34)), Margin = new Padding(0, 0, S(8), S(8)) };
+            var activate = new DesktopButton { Text = "Activate", Style = ButtonStyle.Primary, AccessibleName = "Activate license key", Size = new Size(S(100), S(34)), Margin = new Padding(0, 0, 0, S(8)) };
+            proKeyMessage = new Label { AutoSize = true, MaximumSize = new Size(S(520), 0), ForeColor = DesktopStyle.Current.Muted, Margin = new Padding(0, S(4), 0, 0) };
+            buy.Click += (s, e) => Edition.OpenProPage();
+            activate.Click += async (s, e) =>
+            {
+                activate.Enabled = false;
+                proKeyOk = null;
+                proKeyMessage.ForeColor = DesktopStyle.Current.Muted;
+                proKeyMessage.Text = "Checking with Gumroad...";
+                string why = await ProLicense.Activate(proKey.Text);
+                if (IsDisposed) return;
+                activate.Enabled = true;
+                proKeyOk = why == null;
+                proKeyMessage.ForeColor = why == null ? DesktopStyle.Current.StatusDone : DesktopStyle.Current.StatusFailed;
+                proKeyMessage.Text = why ?? "Thanks! NightShift Pro is active.";
+            };
+            var line = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Margin = Padding.Empty };
+            line.Controls.Add(framed);
+            line.Controls.Add(buy);
+            line.Controls.Add(activate);
+            var stack = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
+            stack.Controls.Add(line);
+            stack.Controls.Add(proKeyMessage);
+            return stack;
+        }
+#endif
 
         Control Pair(string label1, Control box1, string label2, Control box2)                  // two small boxes on one line, e.g. From [23:00] until [09:00]
         {
@@ -391,7 +488,11 @@ namespace NightShift
             translateTo.SelectedIndex = Math.Max(0, Array.IndexOf(Config.TranslateLanguages, cfg.TranslateTo));
             captionKeywords.Text = cfg.CaptionKeywords;
             hookBanner.Checked = cfg.HookBanner;
+            LoadBranding(cfg);
             theme.SelectedIndex = (int)cfg.Theme;                                 // theme
+#if PRO && !PRO_OWNER
+            if (descriptions.Count > 0 && proHelp != null) proHelp.Text = ProHelp();
+#endif
         }
 
         /// Checks the boxes before saving. Returns a problem to show, or null if all is fine.
@@ -408,6 +509,8 @@ namespace NightShift
                     return "This isn't a web address: " + url;
             if (ollamaModel.Text.Trim() != "" && !ClipperTemplate.ValidModel(ollamaModel.Text.Trim()))
                 return "Enter an Ollama model name such as llama3.1 or llama3.1:8b.";
+            if (ReadBrand().On && BrandKey(brandChannel.Text).Length == 0)
+                return "Enter the channel this branding is for.";
             return Config.PythonPathProblem(pythonPath.Text, configFolder);
         }
 
@@ -456,6 +559,7 @@ namespace NightShift
             cfg.TranslateTo = Config.TranslateLanguages[Math.Max(0, translateTo.SelectedIndex)];
             cfg.CaptionKeywords = captionKeywords.Text.Trim();
             cfg.HookBanner = hookBanner.Checked;
+            SaveBranding(cfg);
             cfg.Theme = (ThemeMode)theme.SelectedIndex;                           // theme
         }
 
@@ -534,6 +638,252 @@ namespace NightShift
 
         static List<string> ParseLines(TextBox field) => field.Lines.Select(line => line.Trim()).Where(line => line.Length > 0).ToList();
 
+        static string BrandKey(string text)
+        {
+            text = (text ?? "").Trim();
+            if (text.Length == 0) return "";
+#if PRO
+            return LiveWatchTemplate.ChannelName(text) ?? text;
+#else
+            return text;
+#endif
+        }
+
+        Control BrandingFields()
+        {
+            var grid = new TableLayoutPanel
+            {
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, Dock = DockStyle.Fill,
+                Margin = new Padding(0, 0, 0, S(8))
+            };
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            void Row(string caption, Control field)
+            {
+                grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                grid.Controls.Add(new Label
+                {
+                    Text = caption, AutoSize = true, ForeColor = DesktopStyle.Current.Muted,
+                    Margin = new Padding(0, S(4), 0, S(2))
+                }, 0, grid.RowCount++);
+                field.Dock = DockStyle.Fill;
+                field.Margin = new Padding(0, 0, 0, S(8));
+                grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                grid.Controls.Add(field, 0, grid.RowCount++);
+            }
+            Row("Channel", Input(brandChannel, 34));
+            var logoLine = new TableLayoutPanel { ColumnCount = 2, Dock = DockStyle.Fill, AutoSize = true, Margin = Padding.Empty };
+            logoLine.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            logoLine.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(118)));
+            logoLine.Controls.Add(Input(brandLogo, 34), 0, 0);
+            brandBrowse.Size = new Size(S(110), S(32));
+            brandBrowse.Anchor = AnchorStyles.Right;
+            brandBrowse.Margin = new Padding(S(8), S(2), 0, 0);
+            logoLine.Controls.Add(brandBrowse, 1, 0);
+            Row("Logo (PNG)", logoLine);
+            Row("Corner", brandCorner);
+            var sizeLine = Pair("Size % of width", Input(brandSize, 34), "Opacity %", Input(brandOpacity, 34));
+            Row("Size and opacity", sizeLine);
+            Row("Watermark", Input(brandWatermark, 34));
+            Row("End card line", Input(brandEndCard, 34));
+            brandPreviewBtn.Size = new Size(S(110), S(32));
+            brandPreviewBtn.Margin = new Padding(0, S(4), 0, S(6));
+            brandStatus.ForeColor = DesktopStyle.Current.Muted;
+            brandStatus.Margin = new Padding(S(12), S(8), 0, 0);
+            var previewLine = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Dock = DockStyle.Fill };
+            previewLine.Controls.Add(brandPreviewBtn);
+            previewLine.Controls.Add(brandStatus);
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.Controls.Add(previewLine, 0, grid.RowCount++);
+            brandPicture.Height = S(180);
+            brandPicture.Dock = DockStyle.Top;
+            brandPicture.Visible = false;
+            brandPicture.Margin = new Padding(0, S(6), 0, S(8));
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.Controls.Add(brandPicture, 0, grid.RowCount++);
+            return grid;
+        }
+
+        ChannelBrand ReadBrand()
+        {
+            var brand = new ChannelBrand
+            {
+                Logo = brandLogo.Text.Trim(),
+                Corner = brandCorner.SelectedIndex >= 0 ? ChannelBrand.Corners[brandCorner.SelectedIndex] : "top-right",
+                Size = (int)brandSize.Value,
+                Opacity = (int)brandOpacity.Value,
+                Watermark = brandWatermark.Text.Trim(),
+                EndCard = brandEndCard.Text.Trim()
+            };
+            brand.Clamp();
+            return brand;
+        }
+
+        void SaveKey(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            var brand = ReadBrand();
+            if (brand.On) brandDraft[key] = brand;
+            else brandDraft.Remove(key);
+        }
+
+        void ShowBrand(string key)
+        {
+            loadingBrand = true;
+            brandShown = key ?? "";
+            brandChannel.Text = brandShown;
+            brandDraft.TryGetValue(brandShown, out var brand);
+            brand ??= new ChannelBrand();
+            brandLogo.Text = brand.Logo ?? "";
+            brandCorner.SelectedIndex = Math.Max(0, Array.IndexOf(ChannelBrand.Corners, brand.Corner));
+            brandSize.Value = Math.Clamp(brand.Size, (int)brandSize.Minimum, (int)brandSize.Maximum);
+            brandOpacity.Value = Math.Clamp(brand.Opacity, (int)brandOpacity.Minimum, (int)brandOpacity.Maximum);
+            brandWatermark.Text = brand.Watermark ?? "";
+            brandEndCard.Text = brand.EndCard ?? "";
+            loadingBrand = false;
+        }
+
+        void OnChannelCommitted(object sender, EventArgs e)
+        {
+            if (loadingBrand) return;
+            string next = BrandKey(brandChannel.Text);
+            if (string.Equals(next, brandShown, StringComparison.OrdinalIgnoreCase)) return;
+            // The channel box was still empty while the logo was filled in: keep those fields for the name just typed.
+            if (brandShown.Length == 0 && next.Length > 0 && !brandDraft.ContainsKey(next) && ReadBrand().On)
+            {
+                brandShown = next;
+                SaveKey(next);
+                return;
+            }
+            SaveKey(brandShown);
+            ShowBrand(next);
+        }
+
+        void LoadBranding(Config cfg)
+        {
+            brandDraft = new Dictionary<string, ChannelBrand>(StringComparer.OrdinalIgnoreCase);
+            if (cfg.Branding != null)
+                foreach (var pair in cfg.Branding)
+                    if (pair.Value != null && !string.IsNullOrWhiteSpace(pair.Key))
+                        brandDraft[pair.Key.Trim()] = pair.Value;
+            ShowBrand(brandDraft.Keys.OrderBy(key => key, StringComparer.OrdinalIgnoreCase).FirstOrDefault() ?? "");
+        }
+
+        void SaveBranding(Config cfg)
+        {
+            string key = BrandKey(brandChannel.Text);
+            if (brandShown.Length > 0 && key.Length > 0 && !string.Equals(key, brandShown, StringComparison.OrdinalIgnoreCase))
+                brandDraft.Remove(brandShown);
+            SaveKey(key);
+            brandShown = key;
+            cfg.Branding = new Dictionary<string, ChannelBrand>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in brandDraft)
+                if (pair.Value != null && pair.Value.On)
+                    cfg.Branding[pair.Key] = pair.Value;
+        }
+
+        static string NewestClip(string folder)
+        {
+            if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return null;
+            string best = null;
+            DateTime when = DateTime.MinValue;
+            try
+            {
+                foreach (string path in Directory.EnumerateFiles(folder, "*.mp4", SearchOption.AllDirectories))
+                {
+                    if (Path.GetFileName(path).StartsWith(".", StringComparison.Ordinal)) continue;
+                    if (!string.Equals(Path.GetFileName(Path.GetDirectoryName(path)), "clips", StringComparison.OrdinalIgnoreCase)) continue;
+                    DateTime time = File.GetLastWriteTimeUtc(path);
+                    if (time >= when) { when = time; best = path; }
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+            return best;
+        }
+
+        async Task PreviewBranding()
+        {
+            if (cfg == null) return;
+            var brand = ReadBrand();
+            if (!brand.On)
+            {
+                brandStatus.Text = "Branding is off.";
+                return;
+            }
+            if (BrandKey(brandChannel.Text).Length == 0)
+            {
+                brandStatus.Text = "Enter the channel this branding is for.";
+                return;
+            }
+            string clip = NewestClip(cfg.ClipsFolder);
+            if (clip == null)
+            {
+                brandStatus.Text = "No clip to preview yet.";
+                return;
+            }
+            string ffmpeg = File.Exists(Config.BundledFfmpeg) ? Config.BundledFfmpeg : cfg.FfmpegFor();
+            if (string.IsNullOrEmpty(ffmpeg)) ffmpeg = "ffmpeg";
+            string script = Path.Combine(AppContext.BaseDirectory, "tools", "clipper", "clipper.py");
+            if (!File.Exists(script))
+            {
+                brandStatus.Text = "Clipper was not found.";
+                return;
+            }
+            string jpg = Path.Combine(Path.GetTempPath(), "nightshift-brand-" + Guid.NewGuid().ToString("N") + ".jpg");
+            var args = new List<string>
+            {
+                "-u", script, "--preview-brand", "--source", clip, "--preview-layout", jpg,
+                "--ffmpeg", ffmpeg, "--at", "1"
+            };
+            ClipperTemplate.AddBrandingArguments(brand, args, quote: false);
+            brandPreviewBtn.Enabled = false;
+            brandStatus.Text = "Rendering a frame...";
+            string error = null;
+            try { error = await Task.Run(() => RunBrandPreview(ClipperTemplate.PythonFor(cfg), args)); }
+            catch (Exception ex) { error = ex.Message; }
+            if (IsDisposed) return;
+            brandPreviewBtn.Enabled = true;
+            if (error != null || !File.Exists(jpg))
+            {
+                brandStatus.Text = string.IsNullOrWhiteSpace(error) ? "Could not preview the branding." : error.Trim();
+                return;
+            }
+            try
+            {
+                using var stream = new FileStream(jpg, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                var image = Image.FromStream(stream);
+                var old = brandPicture.Image;
+                brandPicture.Image = image;
+                brandPicture.Visible = true;
+                old?.Dispose();
+                brandStatus.Text = Path.GetFileName(clip);
+            }
+            catch (Exception ex) { brandStatus.Text = ex.Message; }
+            try { File.Delete(jpg); } catch (IOException) { }
+        }
+
+        static string RunBrandPreview(string python, List<string> args)
+        {
+            var start = new ProcessStartInfo(python)
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (string arg in args) start.ArgumentList.Add(arg);
+            AppInfo.PrepareChildProcess(start);
+            using var proc = Process.Start(start);
+            if (proc == null) return "Could not start the preview.";
+            string stdout = proc.StandardOutput.ReadToEnd();
+            string stderr = proc.StandardError.ReadToEnd();
+            if (!proc.WaitForExit(60000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch (Exception) { }
+                return "The preview took too long.";
+            }
+            if (proc.ExitCode == 0) return null;
+            string line = stdout.Split('\n').LastOrDefault(part => part.Contains("RESULT:", StringComparison.Ordinal)) ?? stderr;
+            return string.IsNullOrWhiteSpace(line) ? "Could not preview the branding." : line.Trim();
+        }
+
         readonly List<(Panel frame, Panel interior, Control field)> inputs = new List<(Panel, Panel, Control)>();  // every framed box, for theme changes
 
         static void ThemeInput(Panel frame, Panel interior, Control field)  // light: white boxes as before; dark: slightly raised boxes
@@ -553,7 +903,7 @@ namespace NightShift
             BackColor = p.Surface;
             viewport.BackColor = p.Surface;
             foreach (var (frame, interior, field) in inputs) ThemeInput(frame, interior, field);
-            foreach (var combo in new[] { theme, captionStyle, captionPosition, translateTo })
+            foreach (var combo in new[] { theme, captionStyle, captionPosition, translateTo, brandCorner })
             {
                 combo.BackColor = p.ComboBoxBack;
                 combo.ForeColor = p.ComboBoxFore;
@@ -575,6 +925,10 @@ namespace NightShift
                 if (c is DesktopButton db) db.Invalidate();
                 if (c is DesktopSwitch ds) ds.Invalidate();
             }
+#if PRO && !PRO_OWNER
+            if (proKeyMessage != null && proKeyOk.HasValue)
+                proKeyMessage.ForeColor = proKeyOk.Value ? p.StatusDone : p.StatusFailed;
+#endif
         }
 
         protected override void Dispose(bool disposing)

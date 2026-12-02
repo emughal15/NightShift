@@ -46,8 +46,9 @@ namespace NightShift
         bool showUpdateBanner = true;              // "Later" hides it for this version
         Rectangle updateBannerRect;
         Rectangle updateNowBtn, updateLaterBtn;
+        Rectangle trialPill;
 
-        public event Action OpenQueue, OpenClips;
+        public event Action OpenQueue, OpenClips, OpenProSettings;
         public event Action<UpdateAsset> UpdateNowRequested;
 
         readonly Font small = new Font("Segoe UI Semibold", 8.25f);
@@ -61,10 +62,11 @@ namespace NightShift
             S = scale;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             DesktopStyle.ThemeChanged += Repaint;
-            MouseMove += (s, e) => Cursor = queueLink.Contains(e.Location) || clipsLink.Contains(e.Location) || clipsArea.Contains(e.Location) || updateNowBtn.Contains(e.Location) || updateLaterBtn.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
+            MouseMove += (s, e) => Cursor = queueLink.Contains(e.Location) || clipsLink.Contains(e.Location) || clipsArea.Contains(e.Location) || updateNowBtn.Contains(e.Location) || updateLaterBtn.Contains(e.Location) || trialPill.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
             MouseClick += (s, e) =>
             {
-                if (queueLink.Contains(e.Location)) OpenQueue?.Invoke();
+                if (trialPill.Contains(e.Location)) OpenProSettings?.Invoke();
+                else if (queueLink.Contains(e.Location)) OpenQueue?.Invoke();
                 else if (clipsLink.Contains(e.Location) || clipsArea.Contains(e.Location)) OpenClips?.Invoke();
                 else if (updateNowBtn.Contains(e.Location)) UpdateNowRequested?.Invoke(updateResult?.Manifest?.ForCurrentEdition());
                 else if (updateLaterBtn.Contains(e.Location)) { showUpdateBanner = false; Invalidate(); };
@@ -174,8 +176,30 @@ namespace NightShift
 
             PaintNow(g, a, p);
             PaintClipsWeek(g, Rectangle.Inflate(b, -S(10), -S(10)), p);
+            PaintTrialPill(g, p, Rectangle.Inflate(b, -S(10), -S(10)));   // after the card, so the card can't cover it
             PaintUpNext(g, Rectangle.Inflate(c, -S(10), -S(10)), p);
             PaintLatest(g, Rectangle.Inflate(d, -S(10), -S(10)), p);
+        }
+
+        void PaintTrialPill(Graphics g, DesktopStyle.Palette p, Rectangle card)   // top right of the "Clips made this week" card, where the Idle chip sits on its left neighbour
+        {
+            trialPill = Rectangle.Empty;
+#if PRO && !PRO_OWNER
+            string text = TrialNotice.Live();
+            if (string.IsNullOrEmpty(text)) return;
+            var size = TextRenderer.MeasureText(text, small);
+            var inner = Rectangle.Inflate(card, -S(20), -S(16));
+            int w = size.Width + S(22), h = S(24);
+            trialPill = new Rectangle(inner.Right - w, inner.Y - S(3), w, h);
+            using (var path = DesktopStyle.Rounded(trialPill, h / 2f))
+            {
+                using var fill = new SolidBrush(p.AccentTint);
+                g.FillPath(fill, path);
+                using var pen = new Pen(p.Accent);
+                g.DrawPath(pen, path);
+            }
+            TextRenderer.DrawText(g, text, small, trialPill, p.Accent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+#endif
         }
 
         int PaintUpdateBanner(Graphics g, DesktopStyle.Palette p)
