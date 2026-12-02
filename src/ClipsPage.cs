@@ -32,7 +32,11 @@ namespace NightShift
         readonly Dictionary<string, string> selectedVariants = new(StringComparer.OrdinalIgnoreCase);
         readonly List<CheckBox> picks = new();
         readonly List<DesktopButton> deleteButtons = new();
-        readonly DesktopButton combineButton, clearButton, cancelCombine;
+        // Every pickable card in screen order, for Shift+click and Shift+arrow ranges.
+        readonly List<(CheckBox check, ClipRun run, LibraryClip clip, Control card)> cells = new();
+        readonly HashSet<int> shiftRange = new();               // cards the current Shift range checked
+        int anchor = -1;                                        // where a Shift range starts
+        readonly DesktopButton combineButton, deletePicked, clearButton, cancelCombine;
         readonly Label combineStatus;
         CancellationTokenSource refresh;
         CancellationTokenSource combining;
@@ -57,6 +61,7 @@ namespace NightShift
             AddButton(toolbar, "Refresh", 82, refreshRuns);
             AddButton(toolbar, "Open clips folder", 138, openFolder);
             combineButton = AddButton(toolbar, "Combine (0)", 112, StartCombine);
+            deletePicked = AddButton(toolbar, "Delete (0)", 96, DeletePicked);
             clearButton = AddButton(toolbar, "Clear", 62, ClearPicks);
             combineStatus = TextLabel("", "muted");
             combineStatus.Margin = new Padding(S(5), S(8), S(5), 0);
@@ -128,6 +133,9 @@ namespace NightShift
             foreach (string key in selectedVariants.Keys.Where(key => !paired.Contains(key)).ToArray())
                 selectedVariants.Remove(key);
             picks.Clear();
+            cells.Clear();
+            shiftRange.Clear();
+            anchor = -1;
             deleteButtons.Clear();
             while (runsPanel.Controls.Count > 0) runsPanel.Controls[0].Dispose();
             if (combined.Count > 0) ShowCombined(combined);
@@ -297,6 +305,15 @@ namespace NightShift
 
         async Task RecycleClip(ClipRun run, LibraryClip clip)
         {
+            try { RecycleClipFiles(run, clip); }
+            finally
+            {
+                await RunClipper(new[] { "--rebuild-review", run.Folder }, CancellationToken.None);
+            }
+        }
+
+        static void RecycleClipFiles(ClipRun run, LibraryClip clip)
+        {
             if (!clip.Variants.Any(variant => File.Exists(variant.FilePath))) throw new IOException("This clip is no longer on disk.");
             ClipLibrary.SetDeleted(run.Folder, clip.Number, true);
             try { ClipLibrary.RecycleClipFiles(run.Folder, clip, RecycleFile); }
@@ -305,9 +322,157 @@ namespace NightShift
                 if (clip.Variants.Any(variant => File.Exists(variant.FilePath))) ClipLibrary.SetDeleted(run.Folder, clip.Number, false);
                 throw;
             }
+        }
+
+        // Delete every ticked clip at once: one question, then each run's review page is rebuilt once.
+        async void DeletePicked()
+        {
+            if (deleting || combining != null) return;
+            var chosen = cells.Where(cell => cell.check.Checked).Select(cell => (cell.run, cell.clip)).ToList();
+            if (chosen.Count == 0) return;
+            if (chosen.Count == 1)
+            {
+                DeleteRequested(chosen[0].run, chosen[0].clip, chosen[0].clip.FilePath);
+                return;
+            }
+            if (chosen.Any(item => !CanDelete(item.run))) { ClipDialogs.Error(this, S, "Stop the job first"); return; }
+            if (!ClipDialogs.Confirm(this, S, $"Move these {chosen.Count} clips to the Recycle Bin?")) return;
+
+            deleting = true;
+            UpdateActions();
+            var failed = new List<string>();
+            try
+            {
+                refresh?.Cancel();
+                try { await thumbnailWork; } catch (OperationCanceledException) { }
+                if (IsDisposed) return;
+                if (chosen.Any(item => !CanDelete(item.run))) throw new IOException("Stop the job first");
+                if (!Environment.UserInteractive || new DriveInfo(Path.GetPathRoot(chosen[0].clip.FilePath)).DriveType != DriveType.Fixed)
+                    throw new IOException("Moving clips to the Recycle Bin requires a local fixed drive in an interactive Windows session.");
+                bool stopped = false;
+                foreach (var group in chosen.GroupBy(item => item.run))
+                {
+                    try
+                    {
+                        foreach (var (run, clip) in group)
+                        {
+                            if (stopped) break;
+                            try { RecycleClipFiles(run, clip); }
+                            catch (OperationCanceledException) { stopped = true; }   // Windows canceled: leave the rest
+                            catch (Exception ex) when (IsActionError(ex)) { failed.Add(clip.Title + ": " + ex.Message); }
+                        }
+                    }
+                    finally
+                    {
+                        try { await RunClipper(new[] { "--rebuild-review", group.Key.Folder }, CancellationToken.None); }
+                        catch (Exception ex) when (IsActionError(ex)) { failed.Add(ex.Message); }
+                    }
+                    if (stopped) break;
+                }
+                if (failed.Count > 0 && !IsDisposed)
+                    ClipDialogs.Error(this, S, (failed.Count == 1 ? "1 clip" : failed.Count + " clips") + " could not be deleted.\n" +
+                        string.Join("\n", failed.Take(6)));
+            }
+            catch (Exception ex) when (IsActionError(ex))
+            {
+                if (!IsDisposed) ClipDialogs.Error(this, S, ex.Message);
+            }
             finally
             {
-                await RunClipper(new[] { "--rebuild-review", run.Folder }, CancellationToken.None);
+                deleting = false;
+                if (!IsDisposed)
+                {
+                    UpdateActions();
+                    refreshRuns();
+                }
+            }
+        }
+
+        // Click ticks one card; Shift+click ticks every card from the last one clicked.
+        void PickClicked(int index)
+        {
+            if (deleting || combining != null || index >= cells.Count) return;
+            if ((ModifierKeys & Keys.Shift) != 0 && anchor >= 0 && anchor < cells.Count) SelectRange(index);
+            else
+            {
+                cells[index].check.Checked = !cells[index].check.Checked;
+                anchor = index;
+                shiftRange.Clear();
+            }
+            cells[index].check.Focus();
+        }
+
+        void SelectRange(int to)
+        {
+            int low = Math.Min(anchor, to), high = Math.Max(anchor, to);
+            foreach (int i in shiftRange.Where(i => i < low || i > high).ToArray())
+            {
+                cells[i].check.Checked = false;                         // the range shrank: untick what it had ticked
+                shiftRange.Remove(i);
+            }
+            for (int i = low; i <= high; i++)
+                if (!cells[i].check.Checked)
+                {
+                    cells[i].check.Checked = true;
+                    shiftRange.Add(i);
+                }
+        }
+
+        // Arrows move between cards, Shift+arrows tick a range, Delete deletes what is ticked.
+        void PickKey(int index, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Delete)
+            {
+                e.Handled = true;
+                DeletePicked();
+                return;
+            }
+            if (deleting || combining != null) return;
+            int next = Neighbor(index, e.KeyCode);
+            if (next < 0) return;
+            e.Handled = true;
+            if (e.Shift)
+            {
+                if (anchor < 0 || anchor >= cells.Count) anchor = index;
+                SelectRange(next);
+            }
+            else
+            {
+                anchor = next;
+                shiftRange.Clear();
+            }
+            cells[next].check.Focus();
+            viewport.ScrollControlIntoView(cells[next].card);
+        }
+
+        int Neighbor(int index, Keys key)
+        {
+            switch (key)
+            {
+                case Keys.Right: return index + 1 < cells.Count ? index + 1 : -1;
+                case Keys.Left: return index > 0 ? index - 1 : -1;
+                case Keys.Down:
+                case Keys.Up:
+                    // The card in the next row (cards wrap), nearest to this one's column; the end if there is no row.
+                    bool down = key == Keys.Down;
+                    var here = cells[index].card.RectangleToScreen(cells[index].card.ClientRectangle);
+                    int best = -1, bestRow = 0, bestGap = int.MaxValue;
+                    for (int i = 0; i < cells.Count; i++)
+                    {
+                        var there = cells[i].card.RectangleToScreen(cells[i].card.ClientRectangle);
+                        bool beyond = down ? there.Top > here.Top + here.Height / 2 : there.Top < here.Top - here.Height / 2;
+                        if (!beyond) continue;
+                        int row = Math.Abs(there.Top - here.Top), gap = Math.Abs(there.Left - here.Left);
+                        if (best < 0 || row < bestRow - S(4) || (Math.Abs(row - bestRow) <= S(4) && gap < bestGap))
+                        {
+                            best = i;
+                            bestRow = row;
+                            bestGap = gap;
+                        }
+                    }
+                    if (best >= 0) return best;
+                    return down ? (index + 1 < cells.Count ? cells.Count - 1 : -1) : (index > 0 ? 0 : -1);
+                default: return -1;
             }
         }
 
@@ -332,6 +497,8 @@ namespace NightShift
             bool idle = !deleting && combining == null;
             combineButton.Text = $"Combine ({picked.Count})";
             combineButton.Enabled = idle && picked.Count >= 2;
+            deletePicked.Text = $"Delete ({picked.Count})";
+            deletePicked.Enabled = idle && picked.Count > 0;
             clearButton.Enabled = idle && picked.Count > 0;
             cancelCombine.Visible = combining != null;
             foreach (var check in picks) check.Enabled = idle;
@@ -537,7 +704,9 @@ namespace NightShift
                 AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown,
                 WrapContents = false, Margin = new Padding(0, 0, S(12), S(12)), Padding = new Padding(S(12)), Tag = "card"
             };
-            card.Paint += (s, e) => DesktopStyle.PaintCard(e.Graphics, new RectangleF(0.5f, 0.5f, card.Width - 2, card.Height - 2), S(14));  // a rounded card
+            CheckBox check = null;
+            card.Paint += (s, e) => DesktopStyle.PaintCard(e.Graphics, new RectangleF(0.5f, 0.5f, card.Width - 2, card.Height - 2), S(14),
+                glow: check != null && (check.Checked || check.Focused));  // a rounded card, glowing when ticked or focused
             int width = S(190);
             var thumbnail = new PictureBox
             {
@@ -580,18 +749,31 @@ namespace NightShift
             card.Controls.Add(thumbnail);
             if (run.Status is ClipRunStatus.Done or ClipRunStatus.Stopped)
             {
-                var check = new CheckBox
+                check = new CheckBox
                 {
                     Size = new Size(S(21), S(21)), Location = new Point(S(5), S(5)), FlatStyle = FlatStyle.Flat,
-                    UseVisualStyleBackColor = false, AccessibleName = "Pick " + clip.Title + " to combine",
+                    UseVisualStyleBackColor = false, AccessibleName = "Select " + clip.Title, AutoCheck = false,  // PickClicked ticks it
                     Checked = clip.Variants.Any(variant => picked.Contains(variant.FilePath, StringComparer.OrdinalIgnoreCase))
                 };
                 check.CheckedChanged += (s, e) =>
                 {
                     if (check.Checked) picked.Add(selected.FilePath);
                     else picked.RemoveAll(path => clip.Variants.Any(variant => string.Equals(path, variant.FilePath, StringComparison.OrdinalIgnoreCase)));
+                    card.Invalidate();
                     UpdateActions();
                 };
+                int index = cells.Count;
+                cells.Add((check, run, clip, card));
+                check.Click += (s, e) => PickClicked(index);
+                thumbnail.Click += (s, e) => PickClicked(index);        // the whole picture is a bigger target for Shift+click
+                thumbnail.Cursor = Cursors.Hand;
+                check.PreviewKeyDown += (s, e) =>
+                {
+                    if (e.KeyCode is Keys.Up or Keys.Down or Keys.Left or Keys.Right) e.IsInputKey = true;
+                };
+                check.KeyDown += (s, e) => PickKey(index, e);
+                check.GotFocus += (s, e) => card.Invalidate();
+                check.LostFocus += (s, e) => card.Invalidate();
                 thumbnail.Controls.Add(check);
                 picks.Add(check);
             }

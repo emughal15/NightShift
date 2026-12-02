@@ -1,5 +1,6 @@
 // MainForm.cs - the main window: buttons, the job list, the progress bar and the log view.
 using System;                       // basic .NET types
+using System.Collections.Generic;   // List
 using System.Diagnostics;           // opening folders
 using System.Drawing;               // colours, fonts, sizes
 using System.IO;                    // files
@@ -309,7 +310,12 @@ namespace NightShift
             list.View = View.Details;
             list.FullRowSelect = true;
             list.HideSelection = false;
-            list.MultiSelect = false;
+            list.MultiSelect = true;                                // Shift/Ctrl pick several jobs to remove or reset
+            list.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Delete) { e.Handled = true; RemoveJob(); }
+                else if (e.KeyCode == Keys.A && e.Control) { e.Handled = true; foreach (ListViewItem item in list.Items) item.Selected = true; }
+            };
             list.AccessibleName = "Queued jobs";
             list.Columns.Add("Job", S(185));
             list.Columns.Add("Status", S(76));
@@ -350,6 +356,14 @@ namespace NightShift
             var removeItem = jobMenu.Items.Add("Remove", null, (s, e) => RemoveJob());
             jobMenu.Opening += (s, e) =>                                    // set up the menu for the job under the mouse
             {
+                var many = SelectedJobs;
+                if (many.Count > 1)                                         // several jobs: only Reset and Remove make sense
+                {
+                    foreach (ToolStripItem item in jobMenu.Items) item.Enabled = item == resetItem || item == removeItem;
+                    resetItem.Enabled = removeItem.Enabled = many.Any(job => job != runner.Current);
+                    return;
+                }
+                foreach (ToolStripItem item in jobMenu.Items) item.Enabled = true;
                 var sel = Selected;
                 if (sel == null) { e.Cancel = true; return; }               // clicked on empty space
                 pauseAfterItem.Checked = sel.PauseAfter;
@@ -368,7 +382,7 @@ namespace NightShift
             {
                 if (e.Button != MouseButtons.Right) return;
                 var hit = list.HitTest(e.Location).Item;
-                if (hit != null) SelectRow(hit.Index);
+                if (hit != null && !hit.Selected) SelectRow(hit.Index);    // keep a multi-selection the click is inside
             };
             list.ContextMenuStrip = jobMenu;
             list.SelectedIndexChanged += (s, e) => { if (Selected != null) ShowLogFor(Selected); RefreshButtons(); };
@@ -762,6 +776,9 @@ namespace NightShift
 
         Job Selected { get { return list.SelectedIndices.Count == 1 && list.SelectedIndices[0] < cfg.Jobs.Count ? cfg.Jobs[list.SelectedIndices[0]] : null; } }  // the selected job
 
+        List<Job> SelectedJobs => list.SelectedIndices.Cast<int>().Where(i => i < cfg.Jobs.Count).OrderBy(i => i)
+            .Select(i => cfg.Jobs[i]).ToList();                                // every selected job, in queue order
+
         void SelectRow(int i)
         {
             if (i < 0 || i >= list.Items.Count) return;
@@ -931,8 +948,9 @@ namespace NightShift
             pauseBtn.Enabled = runner.State != QueueState.Idle && runner.State != QueueState.Paused;  // working, or waiting to work
             resumeBtn.Enabled = runner.State == QueueState.Paused;
             editBtn.Enabled = sel != null && !busy;
-            removeBtn.Enabled = sel != null && !busy;
-            resetBtn.Enabled = sel != null && !busy;
+            bool anyIdle = SelectedJobs.Any(job => job != runner.Current);   // one or more jobs that aren't running
+            removeBtn.Enabled = anyIdle;
+            resetBtn.Enabled = anyIdle;
             upBtn.Enabled = sel != null && cfg.Jobs.IndexOf(sel) > 0;
             downBtn.Enabled = sel != null && cfg.Jobs.IndexOf(sel) < cfg.Jobs.Count - 1;
             string awake = KeepAwake.IsOn ? "PC kept awake" : "";      // show when we're keeping the PC awake
@@ -1228,11 +1246,12 @@ namespace NightShift
 
         void RemoveJob()
         {
-            var j = Selected;
-            if (j == null || j == runner.Current) return;
-            if (DesktopMessage.Show(this, "Remove \"" + j.Name + "\" from the queue?\n(Its files are not touched.)", "NightShift", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
-            int i = cfg.Jobs.IndexOf(j);
-            cfg.Jobs.Remove(j);
+            var jobs = SelectedJobs.Where(job => job != runner.Current).ToList();   // the running job stays
+            if (jobs.Count == 0) return;
+            string what = jobs.Count == 1 ? "\"" + jobs[0].Name + "\"" : jobs.Count + " jobs";
+            if (DesktopMessage.Show(this, "Remove " + what + " from the queue?\n(Their files are not touched.)", "NightShift", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            int i = cfg.Jobs.IndexOf(jobs[0]);
+            foreach (var job in jobs) cfg.Jobs.Remove(job);
             Save();
             RefreshAll();
             SelectRow(Math.Min(i, cfg.Jobs.Count - 1));
@@ -1253,12 +1272,15 @@ namespace NightShift
 
         void ResetJob()
         {
-            var j = Selected;
-            if (j == null || j == runner.Current) return;
-            j.Status = JobStatus.Waiting;                              // runs again next time
-            j.ElapsedSeconds = 0;
-            j.Failures = 0;
-            j.Note = "";
+            var jobs = SelectedJobs.Where(job => job != runner.Current).ToList();
+            if (jobs.Count == 0) return;
+            foreach (var j in jobs)
+            {
+                j.Status = JobStatus.Waiting;                          // runs again next time
+                j.ElapsedSeconds = 0;
+                j.Failures = 0;
+                j.Note = "";
+            }
             Save();
             RefreshAll();
         }
