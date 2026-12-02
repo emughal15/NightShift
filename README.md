@@ -19,11 +19,13 @@ NightShift also has a general job queue for long GPU work such as overnight rend
 
 NightShift is open core. This repository is the free edition (MIT): the job queue, the Tonight dashboard, Clipper for YouTube videos and Twitch VODs, the Clips page, alerts, the morning report and everything else below.
 
-**NightShift Pro** adds **Live watch** (live Twitch, Kick and YouTube clipping, with live chat beside each run), **Top clips** (viewers' most-viewed Twitch and Kick clips, re-made vertical) and **Auto-post Reels**. It is $19.99 a year with a 7-day free trial; enter the Gumroad license key under **Settings → NightShift Pro**. One key works on up to three PCs, and a checked key keeps working offline for 14 days. Sections that need Pro say so.
+**Try everything free for 14 days.** The NightShift Pro download (`NightShift-Portable-Pro-<version>.zip`) unlocks every feature from the first run, with no key, account or card. After 14 days the free edition keeps working as before, and the Pro features need a key.
+
+**NightShift Pro** adds **Live watch** (live Twitch, Kick and YouTube clipping, with live chat beside each run), **Top clips** (viewers' most-viewed Twitch and Kick clips, re-made vertical) and **auto-post** (Reels, YouTube Shorts and TikTok drafts). After the trial it is $19.99 a year; enter the Gumroad license key under **Settings → NightShift Pro**. One key works on up to three PCs, and a checked key keeps working offline for 14 days. Sections marked Pro are part of the trial.
 
 ## Live clipping: quick start
 
-*Live watch is part of NightShift Pro.*
+*Live watch is part of NightShift Pro, free for your first 14 days.*
 
 1. Set up Clipper's Python environment and FFmpeg ([Clipper setup](tools/clipper/README.md#windows-setup)), install Streamlink with the command below, and run [Ollama](https://ollama.com) with a chat model such as `gemma4:12b`.
 
