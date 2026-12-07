@@ -21,6 +21,7 @@ namespace NightShift
         readonly DesktopSwitch keepFootage = new DesktopSwitch { AccessibleName = "Keep live footage for edits" };
         readonly DesktopSwitch zoomOnYells = new DesktopSwitch { AccessibleName = "Zoom in when the streamer yells" };
         readonly DesktopSwitch followAction = new DesktopSwitch { AccessibleName = "Follow the action" };
+        readonly DesktopSwitch twoPov = new DesktopSwitch { AccessibleName = "Make two-POV clips" };
         readonly DesktopSwitch postShorts = new DesktopSwitch { AccessibleName = "Post to YouTube Shorts" };
         readonly DesktopSwitch postTikTok = new DesktopSwitch { AccessibleName = "Send to TikTok drafts" };
         readonly DesktopButton connectYouTube = new DesktopButton { Text = "Connect", AccessibleName = "Connect YouTube" };
@@ -50,6 +51,13 @@ namespace NightShift
         readonly TextBox discord = new TextBox { AccessibleName = "Discord webhook URL" };
         readonly TextBox ntfyTopic = new TextBox { AccessibleName = "ntfy topic" };
         readonly TextBox ntfyServer = new TextBox { AccessibleName = "ntfy server" };
+        readonly DesktopSwitch clipAlerts = new DesktopSwitch { AccessibleName = "Alert when a good clip is made" };
+        readonly NumericUpDown clipAlertMin = new DesktopNumber
+        {
+            AccessibleName = "Lowest clip score for an alert", Minimum = 2, Maximum = 5, DecimalPlaces = 1, Increment = 0.5m, Value = 3
+        };
+        bool clipAlertsChosen;                                  // set by hand (else it follows whether Discord or ntfy is set)
+        bool loading;                                           // LoadFrom is filling the boxes
         // The graphics card
         readonly DesktopSwitch warnGpu = new DesktopSwitch { AccessibleName = "Warn about other GPU users" };
         readonly NumericUpDown gpuMinMB = new DesktopNumber { AccessibleName = "Minimum GPU memory in MB", Minimum = 0, Maximum = 100000, Increment = 100 };
@@ -67,6 +75,9 @@ namespace NightShift
         // Auto-update
         readonly DesktopSwitch checkUpdates = new DesktopSwitch { AccessibleName = "Check for updates" };
         readonly DesktopButton checkNowBtn = new DesktopButton { Text = "Check now", AccessibleName = "Check for updates now" };
+        // Get help
+        readonly DesktopButton helpFile = new DesktopButton { Text = "Make file", AccessibleName = "Make a help file" };
+        readonly DesktopButton emailSupport = new DesktopButton { Text = "Email", AccessibleName = "Email support" };
         // FFmpeg
         readonly TextBox ffmpegPath = new TextBox { AccessibleName = "FFmpeg path" };
         readonly TextBox pythonPath = new TextBox { AccessibleName = "Python path" };
@@ -76,6 +87,17 @@ namespace NightShift
         readonly ComboBox translateTo = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Also make a copy in" };
         readonly TextBox captionKeywords = new TextBox { AccessibleName = "Caption highlight words" };
         readonly DesktopSwitch hookBanner = new DesktopSwitch { AccessibleName = "Hook banner" };
+        readonly DesktopSwitch makeCovers = new DesktopSwitch { AccessibleName = "Make covers" };
+        // Clip hotkey (Live watch): a box that records the keys pressed in it
+        readonly TextBox clipHotkey = new TextBox { AccessibleName = "Clip hotkey", ReadOnly = true, ShortcutsEnabled = false };
+        readonly DesktopButton clearHotkey = new DesktopButton { Text = "Clear", AccessibleName = "Turn the clip hotkey off" };
+        readonly Label hotkeyNote = new Label { AutoSize = true, Text = "" };
+        string hotkey = LiveHotkey.Default;                     // what Save keeps ("" = off)
+        // Storage
+        readonly Label storageUse = new Label { AutoSize = true, Text = "" };
+        readonly DesktopSwitch cleanFootage = new DesktopSwitch { AccessibleName = "Delete old re-cut footage" };
+        readonly NumericUpDown cleanDays = new DesktopNumber { AccessibleName = "Delete re-cut footage older than this many days", Minimum = 3, Maximum = 90, Value = 14 };
+        readonly DesktopButton cleanNow = new DesktopButton { Text = "Clean up now", AccessibleName = "Clean up re-cut footage now" };
         readonly TextBox brandChannel = new TextBox { AccessibleName = "Branding channel" };
         readonly TextBox brandLogo = new TextBox { AccessibleName = "Logo image" };
         readonly ComboBox brandCorner = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Logo corner" };
@@ -107,6 +129,10 @@ namespace NightShift
         public event EventHandler CancelRequested;
         public event EventHandler TestAlertRequested;           // the "Test alerts" button (the main window shows the preview)
         public event EventHandler SetupAgainRequested;          // "Run setup again" button
+        public event EventHandler CleanupRequested;             // Storage > "Clean up now" (the main window knows what is running)
+
+        /// The days in the Storage box, saved or not ("Clean up now" uses what is typed).
+        public int CleanupDays => (int)cleanDays.Value;
 
         public SettingsPage(Func<int, int> scale)
         {
@@ -164,6 +190,9 @@ namespace NightShift
             AddSetting("\uE8FD", "When the queue is done or paused", "The queue finished, or paused after a job you marked.", onQueue);
             AddSetting("\uE823", "Morning report", "Send a summary when the night run ends (at the time below, or when the queue finishes, run hours end, or you pause with nothing left).", morningReport,
                 field: Pair("At (24-hour)", Input(morningReportAt, 32), "", new Label { AutoSize = true }));
+            clipAlerts.CheckedChanged += (s, e) => { if (!loading) clipAlertsChosen = true; };
+            AddSetting("\uE714", "When a good clip is made", "Live watch, Top clips or a clip job made a clip scoring at least this. Three or more in a minute come as one message, and Discord gets the clip's cover picture (never the video). Clicking the pop-up opens the clip. On once Discord or ntfy is set.", clipAlerts,
+                field: Pair("Score at least", Input(clipAlertMin, 32), "", new Label { AutoSize = true }));
             AddSetting("\uE8BD", "Discord webhook", "Paste a webhook URL to post alerts to a Discord channel. Leave empty for off. Keep it private: anyone with it can post.",
                 field: Input(discord, 34));
             AddSetting("\uE8EA", "ntfy topic", "Sends alerts to the ntfy phone app. Pick a long, hard-to-guess topic name (anyone who knows it can read them). Empty = off.",
@@ -196,6 +225,7 @@ namespace NightShift
                 Section("Auto-update");
                 AddSetting("\uE8A5", "Check for updates", "Automatically check for new NightShift versions once a day.", checkUpdates,
                     field: checkNowBtn);
+                checkNowBtn.Click += (s, e) => CheckForUpdatesClicked();   // once: LoadFrom runs each time Settings opens
             }
 
             Section("FFmpeg");                                                        // feature: trim & export
@@ -211,6 +241,9 @@ namespace NightShift
             AddSetting("\uE7F8", "Keep live footage for edits", "Keep each live clip's raw footage so you can trim it or change its layout on the Clips page. Uses roughly 50\u2013150 MB per clip. Deleting a clip deletes its footage too.", keepFootage);
             AddSetting("\uE8A3", "Zoom in when the streamer yells", "Live clips punch in on the streamer for a moment each time they yell, scream or laugh loudly. On by default. Applies to new clips.", zoomOnYells);
             AddSetting("\uE7C5", "Follow the action", "In the split layout, the gameplay half slides toward where the action is instead of always showing the middle. It stays centred when it can't tell. On by default. Applies to new clips.", followAction);
+            AddSetting("\uE8B8", "Make two-POV clips", "When two or three channels in one Live watch react to the same moment, also make one stacked clip. Off by default. One-channel jobs are unchanged.", twoPov);
+            AddSetting("\uE765", "Clip hotkey", "While Live watch runs, press this anywhere (even in a game) to clip the last moments, whatever the chat is doing. Click the box and press the keys; Clear turns it off. Two presses within 10 seconds make one clip.", clearHotkey,
+                field: HotkeyRow());
 #endif
             AddSetting("\uE756", "Python path", "Leave empty to use bundled Python when available, or enter the path to a Python with the Clipper packages installed.",
                 field: Input(pythonPath, 34));
@@ -223,6 +256,7 @@ namespace NightShift
             AddSetting("\uE8D2", "Highlight words", "Comma-separated words coloured when they're said, such as the streamer's catchphrases. Words in CAPS and big reactions like insane or clutch get coloured too, except in the plain bold style with this box empty.",
                 field: Input(captionKeywords, 34));
             AddSetting("\uE8D2", "Hook banner", "A short line across the top of each clip for the first 2.5 seconds. On by default. Re-cut can change or clear it.", hookBanner);
+            AddSetting("\uE91B", "Make covers", "A 1080x1920 cover picture next to each new clip: its sharpest, most expressive frame with the hook big across the top. Auto-post uses it as the YouTube Shorts thumbnail. The Cover button on a clip picks another frame. On by default.", makeCovers);
             translateTo.Items.AddRange(Config.TranslateLanguages);
             AddSetting("\uE8C1", "Also make a copy in", "Makes a second copy of each new clip with its captions, hook and post text in this language, saved in the clips folder under the language's name. Needs Use AI on the job. Off by default.", translateTo);
 
@@ -238,6 +272,14 @@ namespace NightShift
             brandPreviewBtn.Click += async (s, e) => await PreviewBranding();
             AddSetting("\uE8B9", "Channel branding", "A PNG logo or an @handle on new clips for one channel, and an optional 1.5 second end card on a blurred last frame. Off until you set it. The logo is drawn after the captions and stays out of the TikTok and Reels buttons.",
                 field: BrandingFields());
+
+            Section("Storage");
+            AddSetting("\uEDA2", "Clips folder", "What the clips folder holds. Footage is kept so a clip can be trimmed or re-laid-out later.",
+                field: storageUse);
+            AddSetting("\uE74D", "Delete old re-cut footage", "Moves footage kept for re-cuts (a video's source.mp4 and live moments) to the Recycle Bin once it's older than this. Finished clips, covers and post text are never touched, nor a run that is running or has a clip waiting in to-upload, to-reels, to-shorts or to-tiktok. Checked at startup and once a day. Off by default.", cleanFootage,
+                field: Pair("Older than (days)", Input(cleanDays, 32), "", new Label { AutoSize = true }));
+            cleanNow.Click += (s, e) => CleanupRequested?.Invoke(this, EventArgs.Empty);
+            AddSetting("\uE74D", "Clean up now", "Shows what would go, using the days above, and asks first. Old clips' trim and re-layout buttons stop working once their footage is gone.", cleanNow);
 
             Section(Edition.Name);                                                              // open core: Live watch and auto-post
 #if PRO_OWNER
@@ -256,6 +298,12 @@ namespace NightShift
             var setupAgainBtn = new DesktopButton { Text = "Run setup again", AccessibleName = "Run the first-time setup wizard again" };
             setupAgainBtn.Click += (s, e) => SetupAgainRequested?.Invoke(this, EventArgs.Empty);
             AddSetting("", "First-run setup", "Re-run the setup wizard to check components and install missing tools.", setupAgainBtn);
+
+            Section("Get help");
+            helpFile.Click += async (s, e) => await MakeHelpFile();
+            emailSupport.Click += (s, e) => EmailSupport();
+            AddSetting("", "Make a help file", "Saves one zip on your Desktop to send to support: the NightShift version and setup checks, your settings with every key, token and webhook hidden, and the newest logs. Sign-ins, your license key and clip videos are never included.", helpFile);
+            AddSetting("", "Email support", "Opens a new email to NightShift support. Attach the help file so we can see what went wrong.", emailSupport);
 
             Section("Appearance");                                                        // feature: theme
             theme.Items.AddRange(new object[] { "System", "Light", "Dark" });
@@ -433,6 +481,7 @@ namespace NightShift
         public void LoadFrom(Config cfg)
         {
             this.cfg = cfg;
+            loading = true;
             if (!string.IsNullOrWhiteSpace(cfg.FilePath)) configFolder = Path.GetDirectoryName(cfg.FilePath);
             awake.Checked = cfg.KeepAwake;
             retry.Checked = cfg.RetryOnce;
@@ -441,6 +490,7 @@ namespace NightShift
             keepFootage.Checked = cfg.KeepLiveFootage;
             zoomOnYells.Checked = cfg.ZoomOnYells;
             followAction.Checked = cfg.FollowAction;
+            twoPov.Checked = cfg.TwoPov;
             postShorts.Checked = cfg.AutoPostShorts;
             postTikTok.Checked = cfg.AutoPostTikTok;
             connectYouTube.Text = PostConnect.IsConnected(cfg, PostTarget.Shorts) ? "Reconnect" : "Connect";
@@ -479,7 +529,6 @@ namespace NightShift
             startup.Checked = cfg.StartWithWindows;                               // starting with Windows
             resumeStartup.Checked = cfg.ResumeOnStartup;
             checkUpdates.Checked = cfg.CheckForUpdates;                         // auto-update
-            checkNowBtn.Click += (s, e) => CheckForUpdatesClicked();
             ffmpegPath.Text = cfg.FfmpegPath;                                     // FFmpeg
             pythonPath.Text = cfg.PythonPath;
             ollamaModel.Text = cfg.OllamaModel;
@@ -488,11 +537,20 @@ namespace NightShift
             translateTo.SelectedIndex = Math.Max(0, Array.IndexOf(Config.TranslateLanguages, cfg.TranslateTo));
             captionKeywords.Text = cfg.CaptionKeywords;
             hookBanner.Checked = cfg.HookBanner;
+            makeCovers.Checked = cfg.MakeCovers;
+            ShowHotkey(cfg.ClipHotkey ?? "", "");
+            clipAlerts.Checked = cfg.ClipAlertsOn;
+            clipAlertMin.Value = (decimal)Math.Clamp(cfg.ClipAlertMinScore, 2.0, 5.0);
+            clipAlertsChosen = cfg.AlertOnClips.HasValue;
+            cleanFootage.Checked = cfg.CleanFootage;
+            cleanDays.Value = Math.Clamp(cfg.CleanFootageDays, 3, 90);
+            MeasureStorage();
             LoadBranding(cfg);
             theme.SelectedIndex = (int)cfg.Theme;                                 // theme
 #if PRO && !PRO_OWNER
             if (descriptions.Count > 0 && proHelp != null) proHelp.Text = ProHelp();
 #endif
+            loading = false;
         }
 
         /// Checks the boxes before saving. Returns a problem to show, or null if all is fine.
@@ -523,6 +581,7 @@ namespace NightShift
             cfg.KeepLiveFootage = keepFootage.Checked;
             cfg.ZoomOnYells = zoomOnYells.Checked;
             cfg.FollowAction = followAction.Checked;
+            cfg.TwoPov = twoPov.Checked;
             cfg.AutoPostShorts = postShorts.Checked;
             cfg.AutoPostTikTok = postTikTok.Checked;
 #endif
@@ -559,6 +618,12 @@ namespace NightShift
             cfg.TranslateTo = Config.TranslateLanguages[Math.Max(0, translateTo.SelectedIndex)];
             cfg.CaptionKeywords = captionKeywords.Text.Trim();
             cfg.HookBanner = hookBanner.Checked;
+            cfg.MakeCovers = makeCovers.Checked;
+#if PRO
+            cfg.ClipHotkey = LiveHotkey.Normalize(hotkey) ?? cfg.ClipHotkey;
+#endif
+            cfg.CleanFootage = cleanFootage.Checked;
+            cfg.CleanFootageDays = (int)cleanDays.Value;
             SaveBranding(cfg);
             cfg.Theme = (ThemeMode)theme.SelectedIndex;                           // theme
         }
@@ -597,6 +662,66 @@ namespace NightShift
         }
 #endif
 
+        /// The hotkey box: click it and press the combo. Backspace or Clear turns it off; a combo another app owns is refused.
+        Control HotkeyRow()
+        {
+            var frame = Input(clipHotkey, 32);
+            frame.Width = S(190);
+            frame.Margin = new Padding(0, 0, S(12), 0);
+            clipHotkey.Cursor = Cursors.Hand;
+            clipHotkey.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Tab && (e.Modifiers == Keys.None || e.Modifiers == Keys.Shift)) return;   // let focus move on
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                if ((e.KeyCode == Keys.Back || e.KeyCode == Keys.Delete) && e.Modifiers == Keys.None)
+                {
+                    ShowHotkey("", "");
+                    return;
+                }
+                string combo = LiveHotkey.Format(e.KeyData);
+                if (combo == null) return;                                // only modifiers so far, or not a usable combo
+                bool ours = string.Equals(combo, cfg?.ClipHotkey, StringComparison.OrdinalIgnoreCase);   // NightShift holds it while Live watch runs
+                if (!ours && IsHandleCreated && !LiveHotkey.Free(Handle, combo))
+                {
+                    ShowHotkey(hotkey, "That key is taken");               // keep the old one
+                    hotkeyNote.ForeColor = DesktopStyle.Current.StatusFailed;
+                    return;
+                }
+                ShowHotkey(combo, "");
+            };
+            clearHotkey.Click += (s, e) => ShowHotkey("", "");
+            hotkeyNote.Margin = new Padding(0, S(8), 0, 0);
+            var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Height = S(34) };
+            row.Controls.Add(frame);
+            row.Controls.Add(hotkeyNote);
+            return row;
+        }
+
+        void ShowHotkey(string combo, string note)
+        {
+            hotkey = combo ?? "";
+            clipHotkey.Text = hotkey.Length == 0 ? "Off" : hotkey;
+            hotkeyNote.Text = note;
+            hotkeyNote.ForeColor = DesktopStyle.Current.Muted;
+        }
+
+        /// Fills in Storage > Clips folder in the background (a big folder takes a moment to add up).
+        public async void MeasureStorage()
+        {
+            string folder = cfg?.ClipsFolder;
+            if (string.IsNullOrWhiteSpace(folder)) return;
+            storageUse.ForeColor = DesktopStyle.Current.Muted;
+            storageUse.Text = "Adding up…";
+            StorageUse use;
+            try { use = await Task.Run(() => FootageCleanup.Measure(folder)); }
+            catch (Exception) { use = null; }                          // never let a background sum crash the app
+            if (IsDisposed) return;
+            storageUse.ForeColor = DesktopStyle.Current.Ink;
+            storageUse.Text = use == null ? "Could not read the clips folder." :
+                "Finished clips: " + FootageCleanup.Size(use.ClipBytes) + "     Footage kept for re-cuts: " + FootageCleanup.Size(use.FootageBytes);
+        }
+
         async void CheckForUpdatesClicked()
         {
             checkNowBtn.Enabled = false;
@@ -622,6 +747,47 @@ namespace NightShift
             }
         }
 
+        /// Get help > Make a help file: says what goes in, then writes the zip to the Desktop and shows it in Explorer.
+        async Task MakeHelpFile()
+        {
+            if (cfg == null) return;
+            if (DesktopMessage.Show(FindForm(), "The help file will hold " + HelpPack.Describe(cfg) + "\n\nSave it to your Desktop?",
+                "Get help", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            helpFile.Enabled = false;
+            helpFile.Text = "Making…";
+            string path = HelpPack.DefaultPath(DateTime.Now), error = null;
+            try
+            {
+                string about = await Task.Run(() => HelpPack.About(cfg, System.Threading.CancellationToken.None));
+                await Task.Run(() => HelpPack.Make(cfg, path, about));
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException) { error = ex.Message; }
+            if (IsDisposed) return;
+            helpFile.Enabled = true;
+            helpFile.Text = "Make file";
+            if (error != null)
+            {
+                DesktopMessage.Show(FindForm(), "Could not make the help file: " + error, "Get help");
+                return;
+            }
+            try { Process.Start("explorer.exe", "/select,\"" + path + "\"")?.Dispose(); }
+            catch (System.ComponentModel.Win32Exception) { DesktopMessage.Show(FindForm(), "The help file is ready:\n" + path, "Get help"); }
+        }
+
+        void EmailSupport()
+        {
+            string version = typeof(SettingsPage).Assembly.GetName().Version?.ToString(3) ?? "";
+            string url = "mailto:" + Edition.SupportEmail + "?subject=" + Uri.EscapeDataString("NightShift help") +
+                "&body=" + Uri.EscapeDataString("What happened:\n\n\n" + Edition.Name + " " + version +
+                ". The help file from Settings > Get help is attached.");
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true })?.Dispose(); }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                DesktopMessage.Show(FindForm(), "No email app is set up on this PC." + (Edition.SupportEmail.Length > 0
+                    ? " Write to " + Edition.SupportEmail + " and attach the help file." : ""), "Email support");
+            }
+        }
+
         /// Copies just the alert boxes (the "Test alerts" button uses this on a throwaway copy of the settings).
         public void ApplyAlertsTo(Config cfg)
         {
@@ -634,6 +800,8 @@ namespace NightShift
             cfg.DiscordWebhook = discord.Text.Trim();
             cfg.NtfyTopic = ntfyTopic.Text.Trim();
             cfg.NtfyServer = string.IsNullOrWhiteSpace(ntfyServer.Text) ? "https://ntfy.sh" : ntfyServer.Text.Trim();
+            cfg.AlertOnClips = clipAlertsChosen ? clipAlerts.Checked : null;      // untouched: on once Discord or ntfy is set
+            cfg.ClipAlertMinScore = (double)clipAlertMin.Value;
         }
 
         static List<string> ParseLines(TextBox field) => field.Lines.Select(line => line.Trim()).Where(line => line.Length > 0).ToList();
@@ -671,14 +839,15 @@ namespace NightShift
                 grid.Controls.Add(field, 0, grid.RowCount++);
             }
             Row("Channel", Input(brandChannel, 34));
-            var logoLine = new TableLayoutPanel { ColumnCount = 2, Dock = DockStyle.Fill, AutoSize = true, Margin = Padding.Empty };
-            logoLine.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            logoLine.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(118)));
-            logoLine.Controls.Add(Input(brandLogo, 34), 0, 0);
+            var logoLine = new Panel { Height = S(36), Margin = Padding.Empty };
+            var logoBox = Input(brandLogo, 34);
+            logoBox.Dock = DockStyle.Fill;                          // the path fills the row up to Browse
+            logoBox.Margin = new Padding(0, 0, S(8), 0);
             brandBrowse.Size = new Size(S(110), S(32));
-            brandBrowse.Anchor = AnchorStyles.Right;
+            brandBrowse.Dock = DockStyle.Right;
             brandBrowse.Margin = new Padding(S(8), S(2), 0, 0);
-            logoLine.Controls.Add(brandBrowse, 1, 0);
+            logoLine.Controls.Add(logoBox);                         // fill is docked after the right edge is taken
+            logoLine.Controls.Add(brandBrowse);
             Row("Logo (PNG)", logoLine);
             Row("Corner", brandCorner);
             var sizeLine = Pair("Size % of width", Input(brandSize, 34), "Opacity %", Input(brandOpacity, 34));
@@ -781,23 +950,36 @@ namespace NightShift
                     cfg.Branding[pair.Key] = pair.Value;
         }
 
-        static string NewestClip(string folder)
+        static string PreviewSource(string folder)
         {
             if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return null;
-            string best = null;
-            DateTime when = DateTime.MinValue;
+            var clips = new List<(string Path, DateTime When)>();
             try
             {
                 foreach (string path in Directory.EnumerateFiles(folder, "*.mp4", SearchOption.AllDirectories))
                 {
                     if (Path.GetFileName(path).StartsWith(".", StringComparison.Ordinal)) continue;
                     if (!string.Equals(Path.GetFileName(Path.GetDirectoryName(path)), "clips", StringComparison.OrdinalIgnoreCase)) continue;
-                    DateTime time = File.GetLastWriteTimeUtc(path);
-                    if (time >= when) { when = time; best = path; }
+                    clips.Add((path, File.GetLastWriteTimeUtc(path)));
                 }
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
-            return best;
+            foreach (var clip in clips.OrderByDescending(item => item.When))
+            {
+                string run = Path.GetDirectoryName(Path.GetDirectoryName(clip.Path));
+                if (string.IsNullOrEmpty(run)) continue;
+                string source = Path.Combine(run, "source.mp4");
+                if (File.Exists(source)) return source;              // the raw frame, so branding is drawn once
+                string name = Path.GetFileName(clip.Path);
+                int dash = name.IndexOf(" - ", StringComparison.Ordinal);
+                if (dash == 2)
+                {
+                    string moment = Path.Combine(run, "moments", name.Substring(0, 2) + ".mp4");
+                    if (File.Exists(moment)) return moment;
+                }
+                if (!File.Exists(Path.Combine(run, "brand.json"))) return clip.Path;  // this render was never branded
+            }
+            return null;
         }
 
         async Task PreviewBranding()
@@ -814,7 +996,7 @@ namespace NightShift
                 brandStatus.Text = "Enter the channel this branding is for.";
                 return;
             }
-            string clip = NewestClip(cfg.ClipsFolder);
+            string clip = PreviewSource(cfg.ClipsFolder);
             if (clip == null)
             {
                 brandStatus.Text = "No clip to preview yet.";

@@ -97,6 +97,7 @@ namespace NightShift
             string keywords = Regex.Replace(cfg.CaptionKeywords ?? "", @"[^\p{L}\p{N}'\- ,]", "").Trim(' ', ',');
             if (keywords.Length > 0) args.AddRange(new[] { "--caption-keywords", quote ? Quote(keywords) : keywords });
             if (!cfg.HookBanner) args.Add("--no-hook");
+            if (!cfg.MakeCovers) args.Add("--no-covers");
             int language = Array.IndexOf(Config.TranslateLanguages, cfg.TranslateTo);
             if (language > 0) args.AddRange(new[] { "--translate", Config.TranslateLanguages[language] });   // 0 is "off"
         }

@@ -135,8 +135,12 @@ def download(url, folder, ffmpeg):
         "--fragment-retries", "3", "--newline", "--output", "video.%(ext)s"
     ]
     node = Path(__file__).resolve().parents[2] / "node" / "node.exe"
+    data = os.environ.get("NIGHTSHIFT_DATA")
+    packaged = Path(data) / "tools" / "node" / "node.exe" if data else None
     if node.is_file():
         common += ["--js-runtimes", f"node:{node}"]
+    elif packaged is not None and packaged.is_file():
+        common += ["--js-runtimes", f"node:{packaged}"]
     elif shutil.which("node"):
         common += ["--js-runtimes", "node"]
     code, detail = logged_command(common + [
@@ -674,6 +678,8 @@ def add_layout_options(parser):
     parser.add_argument("--watermark-text", default="", help="text watermark, such as @myhandle")
     parser.add_argument("--end-card-text", default="", help="short line on a 1.5 second end card; empty leaves it off")
     parser.add_argument("--brand-map", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--no-covers", dest="covers", action="store_false",
+                        help="don't make cover-NN.jpg thumbnails beside the clips")
 
 
 def facecam_box(value):
@@ -1426,6 +1432,218 @@ def layout_filter(layout, box, ass_name, zooms=None, follow=None, brand=None, du
     return graph + ",ass=" + ass_name + brand_suffix(brand, layout, duration, log)
 
 
+def pov_box(value):
+    """A facecam box as four percentages, or None when this half should show the whole frame."""
+    if value is None or value == "" or value == "auto":
+        return None
+    parts = value.split(",") if isinstance(value, str) else list(value)
+    if len(parts) != 4:
+        return None
+    try:
+        box = [float(part) for part in parts]
+    except (TypeError, ValueError):
+        return None
+    return box if all(math.isfinite(part) and part >= 0 for part in box) else None
+
+
+def switch_runs(top_levels, bottom_levels):
+    """Stretches (start, end) in seconds when the bottom channel is clearly the one talking (6 dB louder than the top)."""
+    louder = []
+    bottom = {round(at, 1): level for at, level in bottom_levels}
+    for at, level in top_levels:
+        other = bottom.get(round(at, 1))
+        if other is not None and other > level + 6 and other > -50:
+            louder.append(at)
+    runs, start, last = [], None, None
+    for at in louder:
+        if last is None or at - last > 0.75:
+            if start is not None:
+                runs.append((start, last + 0.4))
+            start = at
+        last = at
+    if start is not None:
+        runs.append((start, last + 0.4))
+    return runs[:24]
+
+
+def audio_switch(top_levels, bottom_levels):
+    """Volume expressions so the top channel is heard, and the bottom only while it is clearly louder.
+    The two are never both at full volume. Times are seconds, levels are dB."""
+    runs = switch_runs(top_levels, bottom_levels)
+    if not runs:
+        return "[0:a]anull[a0]", ""
+    bottom_on = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in runs)
+    # 0.15 on the quiet side: a short crossfade, never both at 1.
+    return (f"[0:a]volume='1-0.85*min(1,{bottom_on})'[a0]",
+            f"[1:a]volume='0.15+0.85*min(1,{bottom_on})'[a1]")
+
+
+def pov_words(words_top, words_bottom, runs):
+    """Captions for whoever the mix is hearing: the bottom's words inside its runs, the top's everywhere else."""
+    def inside(word):
+        middle = (float(word["start"]) + float(word["end"])) / 2
+        return any(a <= middle <= b for a, b in runs)
+
+    picked = [word for word in words_top or [] if not inside(word)] + [word for word in words_bottom or [] if inside(word)]
+    return sorted(picked, key=lambda word: float(word["start"]))
+
+
+def shift_words(words, seconds, length=None):
+    """Words moved `seconds` earlier, keeping those still inside 0..length."""
+    moved = []
+    for word in words or []:
+        start, end = float(word["start"]) - seconds, float(word["end"]) - seconds
+        if end > 0 and (length is None or start < length):
+            moved.append({**word, "start": round(max(0.0, start), 3), "end": round(end if length is None else min(end, length), 3)})
+    return moved
+
+
+def pov_inputs(top, bottom, start, shift, length):
+    """FFmpeg inputs: the top from `start`, the bottom from `start + shift` (its own file time), both `length` long."""
+    span = ["-t", f"{length:.3f}"] if length else []
+    inputs = ["-ss", f"{max(0.0, start):.3f}", *span, "-i", str(top)]
+    other = start + shift
+    if other < 0:
+        inputs += ["-itsoffset", f"{-other:.3f}"]  # the bottom's footage begins after the clip does
+    inputs += ["-ss", f"{max(0.0, other):.3f}", *span, "-i", str(bottom)]
+    return inputs
+
+
+def pov_levels(top, bottom, ffmpeg, start, shift, length):
+    """Per-moment loudness of both halves in clip time (0 = the clip's first frame)."""
+    try:
+        levels_top = live_levels(ffmpeg, top, start, length)
+        levels_bottom = live_levels(ffmpeg, bottom, start + shift, length)
+    except (OSError, subprocess.SubprocessError):
+        return [], []
+    if start + shift < 0:
+        levels_bottom = [(at - (start + shift), level) for at, level in levels_bottom]
+    return levels_top, levels_bottom
+
+
+def pov_caption_words(top, bottom, ffmpeg, start=0.0, shift=0.0, length=None, words_top=None, words_bottom=None):
+    """The captions a two-POV clip shows: each half's words (in clip time), switched with the audio."""
+    levels_top, levels_bottom = pov_levels(top, bottom, ffmpeg, start, shift, length)
+    return pov_words(words_top, words_bottom, switch_runs(levels_top, levels_bottom))
+
+
+def render_two_pov(top, bottom, target, ffmpeg, offset=0.0, nudge=0.0, swap=False, top_name="", bottom_name="",
+                   top_box=None, bottom_box=None, words=None, log=None, encoders=None, zooms_top=None, zooms_bottom=None,
+                   follow_top=None, follow_bottom=None, trim_start=0.0, trim_length=None, words_top=None, words_bottom=None):
+    """One 1080x1920 clip: two 1080x960 halves, the top channel's audio unless the other is clearly talking.
+    `offset` (plus `nudge`) is the bottom file's time minus the top file's time for the same moment; `trim_start`
+    and `trim_length` pick the clip out of the top file. Captions are `words` when given (a translated copy), else each
+    half's own words (clip time), shown for whoever is heard."""
+    log = log or say
+    shift = float(offset) + float(nudge)
+    start = float(trim_start)
+    if swap:
+        top, bottom = bottom, top
+        top_name, bottom_name = bottom_name, top_name
+        top_box, bottom_box = bottom_box, top_box
+        zooms_top, zooms_bottom = zooms_bottom, zooms_top
+        follow_top, follow_bottom = follow_bottom, follow_top
+        words_top, words_bottom = words_bottom, words_top
+        start, shift = start + shift, -shift
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    captions = target.parent / "captions"
+    captions.mkdir(exist_ok=True)
+    levels_top, levels_bottom = pov_levels(top, bottom, ffmpeg, start, shift, trim_length)
+    runs = switch_runs(levels_top, levels_bottom)
+    if words is None:
+        words = pov_words(words_top, words_bottom, runs)
+    ass_name = "pov-" + target.stem.replace(" ", "")[:40] + ".ass"
+    atomic_text(captions / ass_name, pov_script(top_name, bottom_name, words or []))
+    graph, _audio = pov_graph(ass_name, pov_box(top_box), pov_box(bottom_box), zooms_top, zooms_bottom,
+                              follow_top, follow_bottom)
+    top_audio, bottom_audio = audio_switch(levels_top, levels_bottom)
+    if bottom_audio:
+        graph += ";" + top_audio + ";" + bottom_audio + ";[a0][a1]amix=inputs=2:normalize=0:duration=first[a]"
+    else:
+        graph += ";" + top_audio.replace("[a0]", "[a]")
+    temporary = target.with_suffix(".partial.mp4")
+    render = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+              *pov_inputs(top, bottom, start, shift, trim_length),
+              "-filter_complex_threads", "2", "-filter_complex", graph,
+              "-map", "[v]", "-map", "[a]", "-r", "30", "-pix_fmt", "yuv420p",
+              "-c:a", "aac", "-ar", "48000", "-b:a", "160k", "-shortest", "-movflags", "+faststart"]
+    encoders = list(encoders or VIDEO_ENCODERS)
+    while encoders:
+        temporary.unlink(missing_ok=True)
+        name, options = encoders.pop(0)
+        result = command(render + ["-c:v", name] + options + [str(temporary)], cwd=captions)
+        if result.returncode == 0 and ready(temporary):
+            temporary.replace(target)
+            return target
+        log(f"{name} could not render the two-POV clip. " + one_line(result.stderr)[:180])
+    temporary.unlink(missing_ok=True)
+    raise ClipperError("Could not render the two-POV clip.")
+
+
+def pov_script(top_name, bottom_name, words):
+    """Channel names on each half, and captions for whoever the mix is hearing."""
+    lines = [ASS_HEADER.rstrip(),
+             "Dialogue: 0,0:00:00.00,9:00:00.00,Caption,,0,0,0,,{\\an8\\fs36\\pos(540,36)}" + ass_escape(top_name),
+             "Dialogue: 0,0:00:00.00,9:00:00.00,Caption,,0,0,0,,{\\an8\\fs36\\pos(540,996)}" + ass_escape(bottom_name)]
+    for word in words:
+        start, end = float(word.get("start", 0)), float(word.get("end", 0))
+        if end <= start:
+            continue
+        lines.append(f"Dialogue: 1,{ass_time(start)},{ass_time(end)},Caption,,0,0,0,,{{\\an2\\fs64\\pos(540,900)}}"
+                     + ass_escape(word.get("text", "")))
+    return "\n".join(lines) + "\n"
+
+
+def ass_time(seconds):
+    seconds = max(0.0, seconds)
+    whole = int(seconds)
+    return f"{whole // 3600}:{whole // 60 % 60:02d}:{whole % 60:02d}.{int(round((seconds - whole) * 100)):02d}"
+
+
+def pov_half(index, box, zooms, follow):
+    """One 1080x960 half: facecam over gameplay when a box is known, otherwise the whole frame."""
+    zooms = [window for window in zooms or [] if window[1] > window[0]]
+    if not box:
+        body = f"[{index}:v]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1"
+        if zooms:
+            body += zoom_filter(zooms, 1080, 960)
+        return body + f"[h{index}]"
+    x, y, width, height = (format(n / 100, ".15f") for n in box)
+    game = cover_frame(1080, 640)
+    if follow:
+        game = game.replace("crop=1080:640", "crop=1080:640:" + follow_crop(follow))
+    face = (f"crop=w='max(2,iw*{width})':h='max(2,ih*{height})':x='iw*{x}':y='ih*{y}'," + cover_frame(1080, 320)
+            + (zoom_filter(zooms, 1080, 320) if zooms else ""))
+    return (f"[{index}:v]scale=w='max(2,trunc(iw*sar/2)*2)':h=ih,setsar=1,split=2[a{index}][b{index}];"
+            f"[a{index}]{face}[f{index}];[b{index}]{game}[g{index}];[f{index}][g{index}]vstack[h{index}]")
+
+
+def pov_graph(ass_name, top_box, bottom_box, zooms_top, zooms_bottom, follow_top, follow_bottom):
+    graph = (pov_half(0, top_box, zooms_top, follow_top) + ";" + pov_half(1, bottom_box, zooms_bottom, follow_bottom)
+             + f";[h0][h1]vstack,drawbox=x=0:y=958:w=1080:h=4:color=white:t=fill,ass={ass_name}[v]")
+    return graph, True
+
+
+def live_levels(ffmpeg, path, start=0.0, length=None):
+    """Loudness through a finished moment (from `start`, for `length` seconds), for the audio switch. Times count from
+    `start`. Empty when the file has no audio."""
+    span = ["-ss", f"{max(0.0, start):.3f}"] + (["-t", f"{length:.3f}"] if length else [])
+    result = command([ffmpeg, "-hide_banner", "-loglevel", "info", "-nostdin", *span, "-i", str(path), "-vn",
+                      "-af", "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level",
+                      "-f", "null", "-"])
+    levels, at = [], None
+    for row in result.stderr.splitlines():
+        if "pts_time:" in row:
+            match = re.search(r"pts_time:([\d.]+)", row)
+            at = float(match[1]) if match else None
+        elif "RMS_level=" in row and at is not None:
+            value = row.partition("=")[2].strip()
+            levels.append((at, float(value) if value not in ("-inf", "inf", "nan") else -math.inf))
+            at = None
+    return levels
+
+
 def action_path(source, ffmpeg, start, end, box=None):
     """Where the action is across the gameplay, once a second: [(seconds into the clip, centre 0..1)], or None when
     it stays in the middle. Motion inside the facecam box (x,y,w,h in %) is ignored. Smoothed so the picture glides."""
@@ -1624,6 +1842,29 @@ def caption_groups(words):
         yield group
 
 
+def load_caption_fix(path):
+    """The clip's corrected words from captions-fix-NN.json ({"words": [...]}), written by the Edit captions dialog.
+    Every re-cut of that clip uses them, so a fix stays put when a trim moves the start. The original words are never changed."""
+    if not path:
+        return None
+    path = Path(path)
+    if not ready(path):
+        raise ClipperError("Caption fixes were not found: " + path.name)
+    data = read_json(path)
+    words = data.get("words") if isinstance(data, dict) else None
+    if not isinstance(words, list):
+        raise ClipperError("Caption fixes must be a JSON object with a list of words.")
+    fixed = []
+    for word in words:
+        if not isinstance(word, dict) or not isinstance(word.get("text"), str):
+            raise ClipperError("Each fixed caption word needs its text.")
+        try:
+            fixed.append({**word, "start": float(word["start"]), "end": float(word["end"])})
+        except (KeyError, TypeError, ValueError):
+            raise ClipperError("Each fixed caption word needs a start and an end time.")
+    return fixed
+
+
 def write_ass(path, words, start, end, layout="crop", caption_style=None, hook=None):
     def safe_text(text):
         return ass_escape(text)
@@ -1787,6 +2028,7 @@ def remove_translation(folder, index, clip):
         path = translated_path(folder, index, saved["language"], saved.get("title") or "")
         path.unlink(missing_ok=True)
         path.with_suffix(".txt").unlink(missing_ok=True)
+        cover_path(folder, index, saved["language"]).unlink(missing_ok=True)
         return saved["language"]
     return None
 
@@ -1843,6 +2085,251 @@ def source_credit(folder, url):
     if name and link:
         return f"🎥 Credit: {name} — {link}"
     return f"🎥 Credit: {name or 'original creator'}" + (f" — {link}" if link else "")
+
+
+# ---------- covers: cover-NN.jpg beside each clip, the thumbnail for uploads ----------
+
+COVER_SAMPLES = 12      # frames looked at per clip
+COVER_CHOICES = 6       # frames offered in the Cover picker
+COVER_GAP = 1.5         # seconds between two offered frames
+
+
+def cover_path(folder, index, language=None):
+    """clips/cover-NN.jpg beside the clip; a translated copy's is in clips/<Language>/."""
+    return folder / "clips" / (language or "") / f"cover-{index:02d}.jpg"
+
+
+def finished_clip(folder, index, clip):
+    """The clip's main file (the split one of a pair), or its fit file, or None."""
+    for path in (clip_path(folder, index, clip["title"]), clip_path(folder, index, clip["title"], fit_variant=True)):
+        if ready(path):
+            return path
+    return None
+
+
+def cover_span(duration):
+    """The middle 80% of a clip, after the hook banner (2.5 s) and before an end card."""
+    start = min(max(duration * 0.1, 3.0), duration * 0.4)
+    end = duration * 0.9
+    if duration > 8:
+        end = min(end, duration - END_CARD_SECONDS - 0.3)
+    return start, max(start, end)
+
+
+def caption_spans(words, start, end):
+    """(from, to) seconds into the clip while a caption line is on screen."""
+    selected = [word for word in words or [] if word["end"] > start and word["start"] < end]
+    return [(group[0]["start"] - start, group[-1]["end"] - start + 0.18) for group in caption_groups(selected)]
+
+
+def grab_frames(video, ffmpeg, times, width=360):
+    """(time, BGR frame) for each readable time, scaled to `width`."""
+    import numpy as np
+
+    source_width, source_height = video_size(video, ffmpeg)
+    height = max(2, round(source_height * width / source_width / 2) * 2)
+    grabbed = []
+    for at in times:
+        result = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", f"{max(0, at):.3f}",
+                                 "-i", str(video), "-frames:v", "1", "-vf", f"scale={width}:{height}", "-f", "rawvideo",
+                                 "-pix_fmt", "bgr24", "-"], stdin=subprocess.DEVNULL, capture_output=True)
+        if result.returncode == 0 and len(result.stdout) == width * height * 3:
+            grabbed.append((at, np.frombuffer(result.stdout, np.uint8).reshape(height, width, 3)))
+    return grabbed
+
+
+def rate_frames(frames, spans=()):
+    """A score per frame, higher is better: a big, sharp face that is grinning or shouting, and no caption on screen.
+    `frames` is [(time, image)]. Without OpenCV every frame scores the same, apart from the captions."""
+    try:
+        import cv2
+    except ImportError:
+        cv2 = None
+    sharp, faces = [], []
+    for _, frame in frames:
+        if cv2 is None:
+            sharp.append(1.0)
+            faces.append(None)
+            continue
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        sharp.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
+        faces.append(None)
+    if cv2 is not None and frames and FACE_MODEL.exists():
+        height, width = frames[0][1].shape[:2]
+        try:
+            cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+        except AttributeError:
+            pass
+        detector = cv2.FaceDetectorYN.create(str(FACE_MODEL), "", (width, height), 0.7, 0.3, 50)
+        for i, (_, frame) in enumerate(frames):
+            _, found = detector.detect(frame)
+            if found is not None and len(found):
+                face = max(found, key=lambda row: row[2] * row[3])
+                eyes = math.dist(face[4:6], face[6:8])
+                mouth = math.dist(face[10:12], face[12:14])
+                faces[i] = (face[2] * face[3] / (width * height), mouth / eyes if eyes > 0 else 0.0)
+    top_sharp = max(sharp, default=0) or 1.0
+    areas = [face[0] for face in faces if face]
+    wide = [face[1] for face in faces if face]
+    top_area = max(areas, default=0) or 1.0
+    low, high = min(wide, default=0), max(wide, default=0)
+    scores = []
+    for (at, _), crisp, face in zip(frames, sharp, faces):
+        score = 0.35 * crisp / top_sharp
+        if face:
+            score += 0.45 * face[0] / top_area + 0.2 * ((face[1] - low) / (high - low) if high > low else 0.5)
+        if any(a <= at <= b for a, b in spans):
+            score -= 0.5                                   # a caption line would clash with the big hook text
+        scores.append(round(score, 4))
+    return scores
+
+
+def cover_choices(video, ffmpeg, spans=(), count=COVER_CHOICES):
+    """[(time, score)] for the best frames, best first, at least COVER_GAP seconds apart."""
+    duration = media_info(video, ffmpeg)[0]
+    start, end = cover_span(duration)
+    times = [start + (end - start) * (i + 0.5) / COVER_SAMPLES for i in range(COVER_SAMPLES)] if end > start else [duration / 2]
+    frames = grab_frames(video, ffmpeg, times)
+    if not frames:
+        raise ClipperError("Could not read frames from " + video.name)
+    ranked = sorted(zip((at for at, _ in frames), rate_frames(frames, spans)), key=lambda item: -item[1])
+    picked = []
+    for at, score in ranked:
+        if all(abs(at - other) >= COVER_GAP for other, _ in picked):
+            picked.append((round(at, 2), score))
+        if len(picked) == count:
+            break
+    return picked
+
+
+def cover_ass(hook, width=1080, height=1920):
+    """The hook big across the top, in the hook banner's font and outline."""
+    size = 112 if height > width else 96
+    margin = round(height * 0.07)
+    script = (f"[Script Info]\nScriptType: v4.00+\nPlayResX: {width}\nPlayResY: {height}\nWrapStyle: 0\n"
+              "ScaledBorderAndShadow: yes\n\n[V4+ Styles]\n" + ASS_HEADER.splitlines()[8] + "\n"
+              f"Style: Hook,Arial Black,{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,"
+              f"1,9,3,8,60,60,{margin},1\n\n[Events]\n" + ASS_HEADER.splitlines()[12] + "\n")
+    text = ass_escape(clean_hook(hook))
+    if text:
+        script += f"Dialogue: 0,0:00:00.00,0:00:10.00,Hook,,0,0,0,,{text}\n"
+    return script
+
+
+def write_cover(video, ffmpeg, at, hook, target):
+    """The frame `at` seconds into the finished clip, at the clip's own size (1080x1920 for vertical clips), with the hook."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    width, height = video_size(video, ffmpeg)
+    size = (1920, 1080) if width > height else (1080, 1920)
+    with tempfile.TemporaryDirectory(prefix="cover-", dir=target.parent) as work:
+        work = Path(work)
+        atomic_text(work / "cover.ass", cover_ass(hook, *size))
+        out = work / "cover.jpg"
+        fit = (f"scale={size[0]}:{size[1]}:force_original_aspect_ratio=decrease,"
+               f"pad={size[0]}:{size[1]}:(ow-iw)/2:(oh-ih)/2,setsar=1,ass=cover.ass")
+        result = command([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-ss", f"{max(0, at):.3f}",
+                          "-i", str(video), "-frames:v", "1", "-vf", fit, "-q:v", "2", str(out)], cwd=work)
+        if result.returncode or not ready(out):
+            raise ClipperError("Could not write the cover. " + one_line(result.stderr))
+        out.replace(target)
+    return target
+
+
+def cover_hook(clip):
+    """The text on the cover: what was typed in the Cover picker, else the clip's hook."""
+    return clean_hook(clip["cover_hook"]) if isinstance(clip.get("cover_hook"), str) else clip_hook(clip)
+
+
+def make_cover(folder, index, clip, ffmpeg, spans=(), at=None, log=None):
+    """cover-NN.jpg for one finished clip (and for its translated copy). Saves the frame time as clip["cover"]."""
+    video = finished_clip(folder, index, clip)
+    if video is None:
+        return None
+    if at is None:
+        saved = clip.get("cover")
+        at = saved if isinstance(saved, (int, float)) and 0 <= saved < media_info(video, ffmpeg)[0] else None
+    if at is None:
+        at = cover_choices(video, ffmpeg, spans, count=1)[0][0]
+    target = write_cover(video, ffmpeg, at, cover_hook(clip), cover_path(folder, index))
+    clip["cover"] = round(float(at), 2)
+    saved = clip.get("translation")
+    if isinstance(saved, dict) and saved.get("language") in LANGUAGES:
+        copy = translated_path(folder, index, saved["language"], saved.get("title") or "")
+        if ready(copy):
+            try:
+                write_cover(copy, ffmpeg, at, saved.get("hook") or "", cover_path(folder, index, saved["language"]))
+            except (ClipperError, OSError, subprocess.SubprocessError) as exc:
+                (log or say)(f"No {saved['language']} cover for clip {index}. " + one_line(exc)[:200])
+    return target
+
+
+def clip_words(folder, number, clip):
+    """(words, start, end) a clip's captions were made from, for keeping captions off the cover; ([], 0, 0) if unknown."""
+    try:
+        _source, words, start, end, _offset = edit_source(folder, number, clip)
+    except (ClipperError, OSError, ValueError, KeyError):
+        return [], 0.0, 0.0
+    fix = folder / f"captions-fix-{number:02d}.json"
+    if ready(fix):
+        try:
+            words = load_caption_fix(fix)
+        except ClipperError:
+            pass
+    return words, start, end
+
+
+def cover_candidates(folder, number, ffmpeg, out):
+    """The Cover picker's frames: cand-1.jpg ... (360 wide) and candidates.json with their times, best first."""
+    clips = read_json(folder / "clips.json") if ready(folder / "clips.json") else []
+    if not 1 <= number <= len(clips) or clips[number - 1].get("deleted"):
+        raise ClipperError(f"Clip {number} isn't in this run.")
+    clip = clips[number - 1]
+    video = finished_clip(folder, number, clip)
+    if video is None:
+        raise ClipperError("This clip's video is missing.")
+    words, start, end = clip_words(folder, number, clip)
+    choices = cover_choices(video, ffmpeg, caption_spans(words, start, end))
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    listed = []
+    for i, (at, score) in enumerate(sorted(choices), 1):          # in clip order, so the picker reads left to right
+        name = f"cand-{i}.jpg"
+        result = command([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-ss", f"{at:.3f}", "-i", str(video),
+                          "-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "3", str(out / name)])
+        if result.returncode == 0 and ready(out / name):
+            listed.append({"at": at, "file": name, "score": score})
+    if not listed:
+        raise ClipperError("Could not read frames from " + video.name)
+    saved = clip.get("cover")
+    save_json(out / "candidates.json", {"frames": listed, "hook": cover_hook(clip),
+                                         "at": saved if isinstance(saved, (int, float)) else max(choices, key=lambda c: c[1])[0]})
+    return out
+
+
+def set_cover(folder, number, ffmpeg, at, hook_text=None):
+    """The Cover picker's choice: remake cover-NN.jpg from that frame, with the hook typed there."""
+    with lock_output(folder):
+        details = folder / "clips.json"
+        clips = read_json(details) if ready(details) else []
+        if not 1 <= number <= len(clips) or clips[number - 1].get("deleted"):
+            raise ClipperError(f"Clip {number} isn't in this run.")
+        clip = clips[number - 1]
+        if hook_text is not None:
+            clip["cover_hook"] = clean_hook(hook_text)
+        target = make_cover(folder, number, clip, ffmpeg, at=at)
+        if target is None:
+            raise ClipperError("This clip's video is missing.")
+        save_json(details, clips)
+    return target
+
+
+def refresh_cover(folder, index, clip, ffmpeg, words, start, end, log=None):
+    """Best effort after a clip is made or re-cut: a cover failure never fails the clip."""
+    try:
+        make_cover(folder, index, clip, ffmpeg, caption_spans(words, start, end), log=log)
+    except Exception as exc:  # noqa: BLE001 - OpenCV, FFmpeg or the disk: the clip itself is fine
+        (log or say)(f"No cover for clip {index}. " + one_line(exc)[:200])
 
 
 VIDEO_ENCODERS = [  # NVIDIA and AMD first, then software H.264 encoders
@@ -1902,9 +2389,11 @@ def render_variant(source, ffmpeg, clip, words, captions, ass_name, target, temp
 
 
 def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=None, temporary=None, layout="fit", facecam=None, log=None,
-                 caption_style=None, banners=True, translate=None, brand=None):
-    """translate: (language, Ollama model) to also make a translated copy of each clip, or None."""
+                 caption_style=None, banners=True, translate=None, brand=None, covers=True):
+    """translate: (language, Ollama model) to also make a translated copy of each clip, or None.
+    covers: also write cover-NN.jpg beside each clip (a failure there never fails the clip)."""
     log = log or say
+    captioned = words if (caption_style or caption_settings())["style"] != "off" else []
     captions = folder / "captions"
     captions.mkdir(exist_ok=True)
     (folder / "clips").mkdir(exist_ok=True)
@@ -1970,6 +2459,8 @@ def render_clips(source, folder, ffmpeg, clips, words, first_index=1, encoders=N
                 except OSError:
                     pass
                 log(f"Skipped the {translate[0]} copy of clip {index}. " + one_line(exc)[:240])
+        if covers and not (ready(cover_path(folder, index)) and "cover" in clip):   # a resumed run keeps its covers
+            refresh_cover(folder, index, clip, ffmpeg, captioned, clip["start"], clip["end"], log)
         log(f"Clip {index}/{first_index + len(clips) - 1}")  # only advance after the MP4 is in place
     return outputs
 
@@ -1993,10 +2484,112 @@ def edit_source(folder, number, clip):
                        "Live clips keep it when Settings > Keep live footage for edits is on.")
 
 
+def pov_saved(folder, number):
+    """Both moment files and the sync offset kept beside a two-POV clip."""
+    info_path = folder / "moments" / f"{number:02d}.json"
+    if not ready(info_path):
+        raise ClipperError("This two-POV clip's footage wasn't kept, so it can't be re-cut.")
+    info = read_json(info_path)
+    top, bottom = folder / "moments" / info["top"], folder / "moments" / info["bottom"]
+    if not ready(top) or not ready(bottom):
+        raise ClipperError("This two-POV clip's footage wasn't kept, so it can't be re-cut.")
+    if "words_top" not in info:  # saved before each half kept its own words
+        info["words_top"], info["words_bottom"] = info.get("words") or [], []
+    return top, bottom, info
+
+
+def shift_windows(windows, seconds, length):
+    """Zoom windows moved `seconds` earlier, keeping the parts still inside 0..length."""
+    moved = []
+    for a, b in windows or []:
+        a, b = max(0.0, a - seconds), min(length, b - seconds)
+        if b > a:
+            moved.append([round(a, 3), round(b, 3)])
+    return moved
+
+
+def preview_two_pov(folder, number, clip, ffmpeg, target, shift_start, shift_end, swap, sync_nudge, log):
+    """One still from both sources, with the saved offset plus the nudge. Does not write clips.json."""
+    top, bottom, info = pov_saved(folder, number)
+    start, end = float(info.get("start", 0)), float(info.get("end", 0))
+    at = min(max(0.0, start + shift_start), max(0.0, end + shift_end - 0.1))
+    shift = float(info.get("offset", 0)) + float(sync_nudge)
+    if swap:
+        top, bottom = bottom, top
+        at, shift = at + shift, -shift
+    target = Path(target or folder / "pov-preview.jpg")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    result = command([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *pov_inputs(top, bottom, at, shift, None),
+                      "-filter_complex", "[0:v]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960[a];"
+                      "[1:v]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960[b];[a][b]vstack,format=yuv420p[v]",
+                      "-map", "[v]", "-frames:v", "1", str(target)])
+    if result.returncode or not ready(target):
+        raise ClipperError("Could not preview the two-POV clip. " + one_line(result.stderr)[:180])
+    log(f"Preview of two-POV clip {number}.")
+    return target
+
+
+def reedit_two_pov(folder, number, ffmpeg, shift_start, shift_end, swap, sync_nudge, log, encoders=None):
+    """Re-render a two-POV clip in place: new start and end, swapped halves, or a 0.1s sync nudge.
+    Captions, punch-ins and follow-the-action move with the new start; a translated copy no longer matches and goes."""
+    with lock_output(folder):
+        top, bottom, info = pov_saved(folder, number)
+        details = folder / "clips.json"
+        clips = read_json(details)
+        clip = clips[number - 1]
+        start, end = float(info.get("start", 0)), float(info.get("end", 0))
+        new_start = max(0.0, start + shift_start)
+        length = (end + shift_end if end else new_start + 20) - new_start
+        if length < 1:
+            raise ClipperError("The clip would be shorter than a second. Move the start and end further apart.")
+        nudge = float(sync_nudge)
+        shift = float(info.get("offset", 0)) + nudge
+        moved = new_start - start
+        words_top = shift_words(info["words_top"], moved, length)
+        words_bottom = shift_words(info.get("words_bottom"), moved + nudge, length)
+        zooms_top = shift_windows(info.get("zooms_top"), moved, length)
+        zooms_bottom = shift_windows(info.get("zooms_bottom"), moved + nudge, length)
+        follow_top = (action_path(top, ffmpeg, new_start, new_start + length, pov_box(info.get("top_box")))
+                      if info.get("follow_top") else None)
+        follow_bottom = (action_path(bottom, ffmpeg, max(0.0, new_start + shift), max(0.0, new_start + shift) + length,
+                                     pov_box(info.get("bottom_box"))) if info.get("follow_bottom") else None)
+        remove_translation(folder, number, clip)
+        old = clip_path(folder, number, clip["title"])
+        target = render_two_pov(top, bottom, old, ffmpeg, offset=info.get("offset", 0), nudge=nudge, swap=swap,
+                                top_name=info.get("top_name", ""), bottom_name=info.get("bottom_name", ""),
+                                top_box=info.get("top_box"), bottom_box=info.get("bottom_box"), log=log, encoders=encoders,
+                                trim_start=new_start, trim_length=length, words_top=words_top, words_bottom=words_bottom,
+                                zooms_top=zooms_top, zooms_bottom=zooms_bottom, follow_top=follow_top, follow_bottom=follow_bottom)
+        info.update(start=new_start, end=new_start + length, offset=shift, words_top=words_top, words_bottom=words_bottom,
+                    zooms_top=zooms_top, zooms_bottom=zooms_bottom)
+        info.pop("words", None)
+        if swap:
+            for a, b in (("top", "bottom"), ("top_name", "bottom_name"), ("top_box", "bottom_box"),
+                         ("words_top", "words_bottom"), ("zooms_top", "zooms_bottom"), ("follow_top", "follow_bottom")):
+                info[a], info[b] = info.get(b), info.get(a)
+            # The new top is the old bottom, so the clip's place is counted in its file now.
+            info.update(start=new_start + shift, end=new_start + shift + length, offset=-shift)
+        save_json(folder / "moments" / f"{number:02d}.json", info)
+        clip["start"] = round(clip.get("start", 0) + moved, 3)
+        clip["end"] = round(clip["start"] + length, 3)
+        if ready(cover_path(folder, number)):  # the old cover shows the old cut
+            try:
+                make_cover(folder, number, clip, ffmpeg, log=log)
+            except (ClipperError, OSError, subprocess.SubprocessError) as exc:
+                log(f"Kept the old cover of clip {number}. " + one_line(exc)[:180])
+        save_json(details, clips)
+        log(f"Re-cut two-POV clip {number}.")
+        return target
+
+
 def preview_reedit(folder, number, ffmpeg, layout="fit", facecam=None, target=None,
-                   shift_start=0.0, shift_end=0.0, log=None):
+                   shift_start=0.0, shift_end=0.0, log=None, swap=False, sync_nudge=0.0):
     """One still of a re-cut, using the same footage and time base as reedit. Does not write clips.json."""
     log = log or say
+    folder = Path(folder)
+    clips = read_json(folder / "clips.json") if ready(folder / "clips.json") else []
+    if 1 <= number <= len(clips) and clips[number - 1].get("pov"):
+        return preview_two_pov(folder, number, clips[number - 1], ffmpeg, target, shift_start, shift_end, swap, sync_nudge, log)
     if layout not in EDIT_LAYOUTS:
         raise ClipperError("Re-cut layout must be " + ", ".join(EDIT_LAYOUTS) + ".")
     folder = Path(folder)
@@ -2016,9 +2609,14 @@ def preview_reedit(folder, number, ffmpeg, layout="fit", facecam=None, target=No
 
 
 def reedit(folder, number, ffmpeg, shift_start=0.0, shift_end=0.0, layout="fit", facecam=None, caption_style=None, log=None,
-           hook_text=None, banners=True, brand=None):
+           hook_text=None, banners=True, brand=None, caption_fix=None, covers=True, swap=False, sync_nudge=0.0):
     """Re-render one finished clip with a new start, end or layout, in place of the old file."""
     log = log or say
+    folder = Path(folder)
+    details = folder / "clips.json"
+    clips = read_json(details) if ready(details) else []
+    if 1 <= number <= len(clips) and clips[number - 1].get("pov"):
+        return reedit_two_pov(folder, number, ffmpeg, shift_start, shift_end, swap, sync_nudge, log)
     if layout not in EDIT_LAYOUTS:
         raise ClipperError("Re-cut layout must be " + ", ".join(EDIT_LAYOUTS) + ".")
     with lock_output(folder):
@@ -2053,16 +2651,30 @@ def reedit(folder, number, ffmpeg, shift_start=0.0, shift_end=0.0, layout="fit",
         rendered.unlink(missing_ok=True)
         captions = folder / "captions"
         captions.mkdir(exist_ok=True)
-        log(f"Re-cutting clip {number} as {layout}: {time_label(new_start + offset)}–{time_label(new_end + offset)}")
+        saved_fix = folder / f"captions-fix-{number:02d}.json"
+        fixed = load_caption_fix(caption_fix or (saved_fix if ready(saved_fix) else None))  # a trim keeps the fixed words
+        if fixed is not None:
+            words = fixed
+        captions_only = caption_fix is not None and shift_start == 0 and shift_end == 0
+        if captions_only and layout == "fit" and ready(clip_path(folder, number, clip["title"], fit_variant=True)):
+            target = clip_path(folder, number, clip["title"], fit_variant=True)  # the fit half, not the split file
+        log("Updating captions for clip " + str(number) if captions_only else
+            f"Re-cutting clip {number} as {layout}: {time_label(new_start + offset)}–{time_label(new_end + offset)}")
         if brand is None or not brand.on():
             brand = load_brand(folder)  # the same logo and end card the clip was made with
         try:
             render_variant(source, ffmpeg, recut, words, captions, f"{number:02d}.ass", rendered, work / ".in-progress.mp4",
                            layout, box if layout == "split" else None, list(VIDEO_ENCODERS), log=log,
                            caption_style=caption_style, hook=clip_hook(recut) if banners else "", brand=brand)
-            rendered.replace(target)
+            rendered.replace(target)  # the old file stays if the render fails
         finally:
             shutil.rmtree(work, ignore_errors=True)
+        captioned = words if (caption_style or caption_settings())["style"] != "off" else []
+        if captions_only:
+            if covers:
+                refresh_cover(folder, number, clip, ffmpeg, captioned, new_start, new_end, log)
+                save_json(details, clips)
+            return target  # the translated copy and the other layout stay as they are
         clip_path(folder, number, clip["title"], fit_variant=True).unlink(missing_ok=True)  # the old pair's other half
         dropped = remove_translation(folder, number, clip)
         if dropped:
@@ -2070,6 +2682,9 @@ def reedit(folder, number, ffmpeg, shift_start=0.0, shift_end=0.0, layout="fit",
         clip.update(start=round(new_start + offset, 3), end=round(new_end + offset, 3), variants=[layout], edited=True)
         if zooms or "zooms" in clip:
             clip["zooms"] = zooms
+        clip.pop("cover", None)  # the old frame time belongs to the old cut
+        if covers:
+            refresh_cover(folder, number, clip, ffmpeg, captioned, new_start, new_end, log)
         save_json(details, clips)
         write_review(folder / "review.html", clips, [clip_path(folder, i, c["title"]) for i, c in enumerate(clips, 1)])
     return target
@@ -2268,7 +2883,7 @@ def pipeline(args, folder, ffmpeg, self_test=False):
         try:
             outputs = render_clips(source, folder, ffmpeg, clips, words, **layout, caption_style=caption_settings(args),
                                    banners=args.hook_banner, translate=None if self_test else translation_for(args),
-                                   brand=brand)
+                                   brand=brand, covers=getattr(args, "covers", True))
         finally:
             if layout["layout"] == "both":
                 save_json(picks_file, clips)
@@ -2297,6 +2912,7 @@ def pipeline(args, folder, ffmpeg, self_test=False):
             check_facecam(folder)
             check_both_layout(source, ffmpeg, clips[0], words, folder)
             check_reedit(folder, ffmpeg)
+            check_two_pov(folder, ffmpeg)
         result = f"RESULT: OK {len(outputs)} clips"
         atomic_text(folder / "result.txt", result + "\n")
         return result
@@ -2529,6 +3145,76 @@ def check_reedit(folder, ffmpeg):
     say("Re-cut self-tests passed.")
 
 
+def check_two_pov(folder, ffmpeg):
+    """A stacked clip is 1080x1920, both halves are present, and re-cut can swap them and nudge sync."""
+    with tempfile.TemporaryDirectory(prefix="pov-", dir=folder) as work:
+        root = Path(work)
+        top, bottom = root / "top.mp4", root / "bottom.mp4"
+        for path, color, tone in ((top, "red", "440"), (bottom, "blue", "880")):
+            made = command([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                            "-f", "lavfi", "-i", f"color=c={color}:s=1280x720:d=12:r=30",
+                            "-f", "lavfi", "-i", f"sine=frequency={tone}:duration=12",
+                            "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path)])
+            if made.returncode or not ready(path):
+                raise ClipperError("Could not make a two-POV fixture. " + one_line(made.stderr)[:180])
+        run = root / "run"
+        (run / "moments").mkdir(parents=True)
+        (run / "clips").mkdir()
+        shutil.copyfile(top, run / "moments" / "01-a.mp4")
+        shutil.copyfile(bottom, run / "moments" / "01-b.mp4")
+        save_json(run / "moments" / "01.json", {"top": "01-a.mp4", "bottom": "01-b.mp4", "offset": 0.0,
+                                                "start": 0.0, "end": 12.0, "top_name": "Red", "bottom_name": "Blue",
+                                                "words": []})
+        save_json(run / "clips.json", [{"start": 0, "end": 12, "score": 3, "title": "Both", "reason": "", "pov": True}])
+        out = run / "clips" / "01 - Both.mp4"
+        render_two_pov(top, bottom, out, ffmpeg, top_name="Red", bottom_name="Blue", encoders=[("libx264", ["-preset", "ultrafast", "-crf", "28"])])
+        width, height = video_size(out, ffmpeg)
+        length, _audio = media_info(out, ffmpeg)
+        if (width, height) != (1080, 1920) or not 8 <= length <= 40:
+            raise ClipperError(f"Two-POV clip was {width}x{height} and {length:.2f}s.")
+        frame = root / "frame.raw"
+        grabbed = command([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", "1", "-i", str(out),
+                           "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", str(frame)])
+        if grabbed.returncode or frame.stat().st_size < 1080 * 1920 * 3:
+            raise ClipperError("Could not read a frame of the two-POV clip.")
+        raw = frame.read_bytes()
+        top_red = sum(raw[i] for i in range(0, 1080 * 400 * 3, 3))
+        bottom_red = sum(raw[i] for i in range(1080 * 1200 * 3, 1080 * 1600 * 3, 3))
+        if top_red <= bottom_red:
+            raise ClipperError("The two halves of the two-POV clip are not both present.")
+        # Sync: the bottom turns green 4 s into its file. With the bottom 2 s behind (offset 2) and the clip cut from
+        # 1 s into the top, it must turn green 1 s into the clip, not 3 s (no offset) or 5 s (offset applied twice).
+        late = root / "late.mp4"
+        made = command([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                        "-f", "lavfi", "-i", "color=c=blue:s=1280x720:d=12:r=30,drawbox=c=green:t=fill:enable='gte(t,4)'",
+                        "-f", "lavfi", "-i", "sine=frequency=660:duration=12", "-shortest",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(late)])
+        if made.returncode or not ready(late):
+            raise ClipperError("Could not make the two-POV sync fixture. " + one_line(made.stderr)[:180])
+        synced = root / "synced.mp4"
+        render_two_pov(top, late, synced, ffmpeg, offset=2.0, trim_start=1.0, trim_length=6.0,
+                       encoders=[("libx264", ["-preset", "ultrafast", "-crf", "28"])])
+
+        def bottom_green(at):
+            grab = command([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-ss", f"{at}", "-i", str(synced),
+                            "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", str(frame)])
+            pixels = frame.read_bytes() if not grab.returncode and ready(frame) else b""
+            row = 1080 * 3 * 1500                                    # well inside the bottom half
+            return len(pixels) > row + 3 and pixels[row + 1] > 100 and pixels[row + 2] < 100
+
+        if bottom_green(0.5) or not bottom_green(1.6):
+            raise ClipperError("The two-POV halves are out of sync: the bottom's offset was not applied once.")
+        still = root / "still.jpg"
+        preview_reedit(run, 1, ffmpeg, target=still, swap=True, sync_nudge=0.1)
+        if video_size(still, ffmpeg) != (1080, 1920):
+            raise ClipperError("Two-POV preview was not 1080x1920.")
+        reedit_two_pov(run, 1, ffmpeg, 0, 0, True, 0.1, say)
+        saved = read_json(run / "moments" / "01.json")
+        if saved.get("top") != "01-b.mp4" or abs(saved.get("offset", 0) + 0.1) > 0.02:
+            raise ClipperError("Swap and nudge did not stick: " + json.dumps(saved))
+    say("Two-POV render, re-cut and preview self-test passed.")
+
+
 def check_chat_quality():
     recent = {}
     if chat_weight("let's go") < 1.5 or chat_weight("pogchamp") < 1.5 or chat_weight("!!!!!!") > 0.2 or chat_weight("") != 0:
@@ -2746,7 +3432,10 @@ def main():
     parser.add_argument("--number", type=int, help="with --reedit: the clip number")
     parser.add_argument("--shift-start", type=float, default=0.0, help="with --reedit: seconds to move the start (negative = earlier)")
     parser.add_argument("--shift-end", type=float, default=0.0, help="with --reedit: seconds to move the end (negative = earlier)")
+    parser.add_argument("--swap", action="store_true", help="with a two-POV re-cut: swap the top and bottom halves")
+    parser.add_argument("--sync-nudge", type=float, default=0.0, help="with a two-POV re-cut: seconds to add to the sync offset")
     parser.add_argument("--hook-text", default=None, help="with --reedit: banner text; empty removes the banner")
+    parser.add_argument("--caption-fix", type=Path, help="with --reedit: JSON of caption line numbers to replacement text")
     parser.add_argument("--preview-brand", action="store_true",
                         help="write one still of --source with the logo and watermark")
     parser.add_argument("--preview-layout", type=Path, metavar="JPG",
@@ -2754,8 +3443,24 @@ def main():
     parser.add_argument("--preview-reedit", type=Path, metavar="FOLDER",
                         help="with --preview-layout and --number: still of that clip, no MP4 write")
     parser.add_argument("--source", type=Path, help="with --preview-layout: the source video")
-    parser.add_argument("--at", type=float, default=0.0, help="with --preview-layout: source time in seconds")
+    parser.add_argument("--at", type=float, default=0.0, help="with --preview-layout: source time in seconds; with --cover: seconds into the clip")
+    parser.add_argument("--cover-candidates", type=Path, metavar="FOLDER",
+                        help="write the Cover picker's frames of clip --number into the --out folder")
+    parser.add_argument("--cover", type=Path, metavar="FOLDER",
+                        help="remake cover-NN.jpg of clip --number from the frame --at seconds in, with --hook-text")
     args = parser.parse_args()
+    if args.cover_candidates is not None:
+        if args.number is None or args.out is None:
+            raise ClipperError("Cover frames need --number and --out.")
+        cover_candidates(args.cover_candidates.resolve(), args.number, find_ffmpeg(args.ffmpeg), args.out.resolve())
+        say("RESULT: OK cover frames")
+        return 0
+    if args.cover is not None:
+        if args.number is None or not math.isfinite(args.at) or args.at < 0:
+            raise ClipperError("A cover needs --number and a time --at of at least 0.")
+        target = set_cover(args.cover.resolve(), args.number, find_ffmpeg(args.ffmpeg), args.at, args.hook_text)
+        say(f"RESULT: OK cover {target.name}")
+        return 0
     if args.preview_brand:
         if args.source is None or not ready(args.source.resolve()):
             raise ClipperError("Branding preview needs --source pointing at a readable video.")
@@ -2772,7 +3477,7 @@ def main():
             raise ClipperError("Re-cut preview shifts must be at most 600 seconds.")
         target = preview_reedit(args.preview_reedit.resolve(), args.number, find_ffmpeg(args.ffmpeg),
                                 args.layout or "fit", args.facecam, args.preview_layout.resolve(),
-                                args.shift_start, args.shift_end)
+                                args.shift_start, args.shift_end, swap=args.swap, sync_nudge=args.sync_nudge)
         say(f"RESULT: OK preview {target.name}")
         return 0
     if args.preview_layout is not None:
@@ -2789,7 +3494,9 @@ def main():
             raise ClipperError("Re-cut needs --number and shifts of at most 600 seconds.")
         target = reedit(args.reedit.resolve(), args.number, find_ffmpeg(args.ffmpeg), args.shift_start, args.shift_end,
                         args.layout or "fit", args.facecam, caption_settings(args), hook_text=args.hook_text,
-                        banners=args.hook_banner, brand=brand_from_args(args))
+                        banners=args.hook_banner, brand=brand_from_args(args),
+                        caption_fix=args.caption_fix.resolve() if args.caption_fix else None, covers=args.covers,
+                        swap=args.swap, sync_nudge=args.sync_nudge)
         say(f"RESULT: OK re-cut {target.name}")
         return 0
     if args.rebuild_review is not None:
