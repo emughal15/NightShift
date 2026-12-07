@@ -11,6 +11,8 @@ namespace NightShift
         public const string ProUrl = "https://mughaleb.gumroad.com/l/nightshift-pro";
         public const string ProPrice = "$19.99 a year";
         public const int TrialDays = 14;                 // everything in Pro is free for this long, no key or card
+        /// Where Settings > Get help > Email support writes to. Empty opens a new email with only the subject filled in.
+        public const string SupportEmail = "";
 
 #if PRO
         public static readonly bool IsPro = true;

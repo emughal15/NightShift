@@ -172,7 +172,7 @@ namespace NightShift
                     {
                         var result = JobTester.Run(f, testJob, S, line =>
                         {
-                            if (f.InvokeRequired) f.BeginInvoke(new Action(() => line()));
+                            if (f.InvokeRequired) Ui.Post(f, new Action(() => line()));
                             else line();
                         });
 
@@ -873,7 +873,7 @@ namespace NightShift
                     {
                         string dur = ProbeDuration(cfg, path);
                         string previewPath = ExtractPreviewFrame(cfg, path, dur);
-                        f.BeginInvoke(new Action(() =>
+                        Ui.Post(f, new Action(() =>
                         {
                             durLabel.Text = "Duration: " + (dur ?? "unknown");
                             if (!string.IsNullOrEmpty(dur) && endBox.Text == "")
@@ -1203,12 +1203,12 @@ namespace NightShift
                         StandardOutputEncoding = Encoding.UTF8,
                         StandardErrorEncoding = Encoding.UTF8,
                     };
-                    logForm.BeginInvoke(new Action(() => AppendLog(logBox, "Running: " + ffmpeg + " " + args)));
-                    logForm.BeginInvoke(new Action(() => AppendLog(logBox, "---")));
+                    Ui.Post(logForm, new Action(() => AppendLog(logBox, "Running: " + ffmpeg + " " + args)));
+                    Ui.Post(logForm, new Action(() => AppendLog(logBox, "---")));
 
                     var proc = new Process { StartInfo = psi };
-                    proc.OutputDataReceived += (s, e) => { if (e.Data != null) logForm.BeginInvoke(new Action(() => AppendLog(logBox, e.Data))); };
-                    proc.ErrorDataReceived += (s, e) => { if (e.Data != null) logForm.BeginInvoke(new Action(() => AppendLog(logBox, e.Data))); };
+                    proc.OutputDataReceived += (s, e) => { if (e.Data != null) Ui.Post(logForm, new Action(() => AppendLog(logBox, e.Data))); };
+                    proc.ErrorDataReceived += (s, e) => { if (e.Data != null) Ui.Post(logForm, new Action(() => AppendLog(logBox, e.Data))); };
 
                     proc.Start();
                     proc.BeginOutputReadLine();
@@ -1216,20 +1216,20 @@ namespace NightShift
                     proc.WaitForExit();
 
                     int code = proc.ExitCode;
-                    logForm.BeginInvoke(new Action(() => AppendLog(logBox, "---")));
+                    Ui.Post(logForm, new Action(() => AppendLog(logBox, "---")));
                     if (code == 0)
-                        logForm.BeginInvoke(new Action(() => AppendLog(logBox, "Export completed successfully.")));
+                        Ui.Post(logForm, new Action(() => AppendLog(logBox, "Export completed successfully.")));
                     else
-                        logForm.BeginInvoke(new Action(() => AppendLog(logBox, "FFmpeg exited with code " + code + ".")));
+                        Ui.Post(logForm, new Action(() => AppendLog(logBox, "FFmpeg exited with code " + code + ".")));
                 }
                 catch (Exception ex)
                 {
-                    logForm.BeginInvoke(new Action(() => AppendLog(logBox, "Error: " + ex.Message)));
+                    Ui.Post(logForm, new Action(() => AppendLog(logBox, "Error: " + ex.Message)));
                 }
                 finally
                 {
                     done.Set();
-                    logForm.BeginInvoke(new Action(() => { closeBtn.Text = "Close"; closeBtn.Enabled = true; }));
+                    Ui.Post(logForm, new Action(() => { closeBtn.Text = "Close"; closeBtn.Enabled = true; }));
                 }
             }) { IsBackground = true, Name = "TrimExport" };
             thread.Start();
