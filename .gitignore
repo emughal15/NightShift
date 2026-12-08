@@ -19,6 +19,8 @@ tiktok.json
 *.pfx
 *.cer
 tools/clipper/__pycache__/
+tools/portable/__pycache__/
+.claude/
 tools/clipper/leonida-*.png
 dist/
 

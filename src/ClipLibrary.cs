@@ -14,25 +14,44 @@ namespace NightShift
 
     public sealed record ClipVariant(string Layout, string FilePath);
 
-    public sealed record LibraryClip(int Number, string Title, double Duration, double? Score, string Reason,
-        IReadOnlyList<ClipVariant> Variants, string Hook = null)
+    /// Trigger: what set a live clip off (chat, loud, command for !clip, hotkey). Streamer: whose clip it is, when known.
+    /// Made: when the clip file was written (the Clips page date filter).
+        public sealed record LibraryClip(int Number, string Title, double Duration, double? Score, string Reason,
+        IReadOnlyList<ClipVariant> Variants, string Hook = null, string Trigger = null, string Streamer = null, DateTime Made = default,
+        bool TwoPov = false)
     {
         public string FilePath => Variants[0].FilePath;
+
+        /// The card label for a stacked two-POV clip.
+        public string PovLabel => TwoPov ? "2 POV" : "";
+
+        /// The trigger as the clip card shows it.
+        public string TriggerLabel => Trigger switch
+        {
+            "command" => "!clip",
+            "chat" or "loud" or "hotkey" => Trigger,
+            _ => null
+        };
     }
 
     public sealed record ClipRun(string Folder, string Title, string Source, DateTime Date, ClipRunStatus Status, bool Live,
-        IReadOnlyList<LibraryClip> Clips)
+        IReadOnlyList<LibraryClip> Clips, string Streamer = "")
     {
         public bool CanDelete => Status != ClipRunStatus.Running;
+
+        /// Whose clip this is: the clip's own channel (Top clips mixes channels), else the run's.
+        public string StreamerOf(LibraryClip clip) => !string.IsNullOrWhiteSpace(clip.Streamer) ? clip.Streamer : Streamer ?? "";
     }
 
     public static class ClipLibrary
     {
         static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
-        sealed record Manifest(string Source, bool Live, string Layout);
-        sealed record LiveGroup(string[] Folders);
-        sealed record ClipDetails(double Start, double End, double? Score, string Title, string Reason, bool Deleted, string[] Variants, string Hook = null);
+        sealed record Manifest(string Source, bool Live, string Layout, string Channel = null);
+        sealed record SourceInfo(string Channel, string Uploader);
+        sealed record LiveGroup(string[] Folders, string Pov = null);
+        sealed record ClipDetails(double Start, double End, double? Score, string Title, string Reason, bool Deleted, string[] Variants,
+            string Hook = null, string Trigger = null, string Channel = null, bool Pov = false);
         const string FitSuffix = " (fit)";
 
         public static string CombinedFolder(string clipsFolder) => Path.Combine(clipsFolder, "combined");
@@ -69,7 +88,10 @@ namespace NightShift
                 return active;
             }
             string root = Path.GetDirectoryName(parent);
-            foreach (string folder in ReadJson<LiveGroup>(Path.Combine(group, "group.json"))?.Folders ?? Array.Empty<string>())
+            var manifest = ReadJson<LiveGroup>(Path.Combine(group, "group.json"));
+            var listed = new List<string>(manifest?.Folders ?? Array.Empty<string>());
+            if (!string.IsNullOrWhiteSpace(manifest?.Pov)) listed.Add(manifest.Pov);
+            foreach (string folder in listed)
             {
                 if (string.IsNullOrWhiteSpace(folder)) continue;
                 try
@@ -127,7 +149,13 @@ namespace NightShift
                     foreach (string path in paths)
                         clips.Add(MakeClip(number, detail, new[] { new ClipVariant("", path) }));
             }
-            return new ClipRun(folder, title, source, date, status, live, clips);
+            string streamer = job?.Channel;                                  // a live run's channel
+            if (string.IsNullOrWhiteSpace(streamer) && File.Exists(Path.Combine(folder, "source.json")))
+            {
+                var info = ReadJson<SourceInfo>(Path.Combine(folder, "source.json"));    // a video link: who uploaded it
+                streamer = !string.IsNullOrWhiteSpace(info?.Channel) ? info.Channel : info?.Uploader;
+            }
+            return new ClipRun(folder, title, source, date, status, live, clips, (streamer ?? "").Trim());
         }
 
         static LibraryClip MakeClip(int number, ClipDetails detail, IReadOnlyList<ClipVariant> variants)
@@ -137,9 +165,12 @@ namespace NightShift
             title = title[(title.IndexOf(" - ", StringComparison.Ordinal) + 3)..];
             if (first.Layout == "fit") title = title[..^FitSuffix.Length];
             double duration = detail == null ? 0 : detail.End - detail.Start;
+            DateTime made = default;
+            try { made = File.GetLastWriteTime(first.FilePath); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException) { }
             return new LibraryClip(number, string.IsNullOrWhiteSpace(detail?.Title) ? title : detail.Title,
                 double.IsFinite(duration) && duration > 0 ? duration : 0, detail?.Score, detail?.Reason ?? "", variants,
-                detail?.Hook);
+                detail?.Hook, detail?.Trigger, detail?.Channel, made, detail?.Pov == true);
         }
 
         static IReadOnlyList<ClipVariant> PairedVariants(int number, List<string> paths, string title)
@@ -217,10 +248,16 @@ namespace NightShift
         public static bool CanRecut(string folder, int number) =>
             MomentFiles(folder, number).All(File.Exists) || File.Exists(Path.Combine(folder, "source.mp4"));
 
+        /// The 1080x1920 cover clipper.py makes next to a clip; a translated copy's is in that language's folder.
+        public static string CoverPath(string folder, int number, string language = null) =>
+            Path.Combine(folder, "clips", language ?? "", "cover-" + number.ToString("D2", CultureInfo.InvariantCulture) + ".jpg");
+
         public static void RecycleClipFiles(string folder, LibraryClip clip, Action<string> recycle)
         {
             string description = DescriptionPath(clip);
             if (File.Exists(description)) recycle(description);
+            string cover = CoverPath(folder, clip.Number);
+            if (File.Exists(cover)) recycle(cover);
             foreach (string moment in MomentFiles(folder, clip.Number))
                 if (File.Exists(moment)) recycle(moment);
             foreach (var variant in clip.Variants)

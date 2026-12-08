@@ -278,10 +278,10 @@ namespace NightShift
                 detail.Text = "";
             }
 
-            public void SetStatus(string msg) => BeginInvoke(new Action(() => status.Text = msg));
+            public void SetStatus(string msg) => Ui.Post(this, new Action(() => status.Text = msg));
             public void SetProgress(int pct, string detailText)
             {
-                BeginInvoke(new Action(() =>
+                Ui.Post(this, new Action(() =>
                 {
                     bar.Value = Math.Clamp(pct, 0, 100);
                     detail.Text = detailText;
