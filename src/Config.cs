@@ -120,6 +120,9 @@ namespace NightShift
         public bool AlertOnQueueDone { get; set; } = true;           // alert when the whole queue is finished
         public bool AlertMorningReport { get; set; } = true;         // alert with a summary when the night run ends
         public string MorningReportAt { get; set; } = "";            // fixed time to send the report (e.g. "08:00", empty = off)
+        public bool? AlertOnClips { get; set; }                      // a good new clip (null = on once Discord or ntfy is set)
+        public double ClipAlertMinScore { get; set; } = 3.0;         // ...scoring at least this (2.0-5.0)
+        [JsonIgnore] public bool ClipAlertsOn => AlertOnClips ?? (!string.IsNullOrWhiteSpace(DiscordWebhook) || !string.IsNullOrWhiteSpace(NtfyTopic));
 
         // The graphics card
         public bool WarnGpuUsers { get; set; } = true;               // before each job, list other programs holding GPU memory
@@ -171,6 +174,13 @@ namespace NightShift
         public bool KeepLiveFootage { get; set; } = true;           // keep each live clip's raw moment so it can be re-cut
         public bool ZoomOnYells { get; set; } = true;               // live clips punch in when the streamer yells
         public bool FollowAction { get; set; } = true;              // the split layout's gameplay half pans to the action
+        public bool TwoPov { get; set; }                            // a stacked clip when channels in one Live watch react together
+        public string ClipHotkey { get; set; } = LiveHotkey.Default; // "Clip that" while Live watch runs ("" = off)
+        public bool MakeCovers { get; set; } = true;                // cover-NN.jpg beside each clip, used as the upload thumbnail
+        public ClipFilter ClipsFilter { get; set; } = new ClipFilter();   // the Clips page's last search, filters and sort
+        public bool CleanFootage { get; set; }                      // move re-cut footage older than CleanFootageDays to the Recycle Bin
+        public int CleanFootageDays { get; set; } = 14;             // 3-90
+        public DateTime LastFootageClean { get; set; }              // the last automatic cleanup (once a day)
         public Dictionary<string, string> FacecamBoxes { get; set; } = new Dictionary<string, string>();  // live channel -> its facecam box, filled into Live watch next time
         public Dictionary<string, ChannelBrand> Branding { get; set; } = new Dictionary<string, ChannelBrand>();  // channel -> logo, watermark and end card (off until set)
 
@@ -268,6 +278,11 @@ namespace NightShift
                 c.ThermalResumeC = 70;
             }
             c.ThermalHotSeconds = Math.Max(0, Math.Min(3600, c.ThermalHotSeconds));       // 0 s to 1 h
+            c.ClipsFilter ??= new ClipFilter();
+            c.ClipsFilter.Clamp();
+            c.CleanFootageDays = Math.Clamp(c.CleanFootageDays, 3, 90);
+            c.ClipAlertMinScore = double.IsFinite(c.ClipAlertMinScore) ? Math.Clamp(c.ClipAlertMinScore, 2.0, 5.0) : 3.0;
+            c.ClipHotkey = LiveHotkey.Normalize(c.ClipHotkey ?? "") ?? LiveHotkey.Default;   // hand-edited nonsense: the default
             c.Jobs.RemoveAll(j => j == null);                                            // ignore empty entries
             foreach (var j in c.Jobs)                                                    // tidy each job
             {

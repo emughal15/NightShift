@@ -106,6 +106,9 @@ Pausing a job stops its process and restarts it on resume. Each script or progra
 ### Pause after a job
 Right-click a job and choose **Pause the queue after this one** (also a checkbox in the job window). When that job ends, whether it finished, failed or was skipped, the queue pauses and the job shows `(then pause)` until then. The mark is used once: **Resume** carries on normally.
 
+### Select, remove and undo
+Shift+click or Ctrl+click jobs in the Queue to remove or reset several at once. A removal shows an **Undo** bar for 10 seconds; click it or press Ctrl+Z to put the jobs back where they were. Only the last removal can be undone.
+
 ### Run hours and GPU breaks
 In **Settings > Run hours and GPU breaks**:
 - **Only run during set hours**, e.g. `23:00` until `09:00` (24-hour times; a window that crosses midnight runs overnight). Outside the window a running job is paused, and the queue carries on by itself when the window opens again.
@@ -124,6 +127,7 @@ In **Settings > Run hours and GPU breaks**, **Thermal guard** (off by default) p
 In **Settings > Alerts**, choose which events alert you: a job finishes (with its check result, if it has a check), something fails (a job, its check, or an idle GPU), and the queue finishes or pauses after a marked job. Alerts can go to:
 - **Windows notifications**: a pop-up. Click it to bring NightShift to the front.
 - **Discord**: paste a channel webhook URL (Server settings > Integrations > Webhooks). Treat it like a password: anyone with it can post to the channel. It is hidden in previews and logs.
+- **When a good clip is made**: Live watch, Top clips or a clip job made a clip scoring at least the score you set (3.0 by default). Three or more within a minute arrive as one message. Discord also gets the clip's cover picture, never the video, and clicking the Windows pop-up opens the clip. It's on once Discord or ntfy is set up, and a clip is never announced twice, even after a restart or a re-cut.
 - **ntfy**: type a topic name and install the ntfy app on your phone, subscribed to that topic. Anyone who knows the topic can read the alerts, so pick a long, hard-to-guess name. The server defaults to `https://ntfy.sh`; change it if you run your own.
 
 Leave the Discord and ntfy boxes empty to turn them off. Nothing is hard-coded. **Test alerts** shows a test pop-up, then shows exactly what would be posted and asks before sending it.
@@ -195,13 +199,35 @@ Clipper resumes from its saved results after a pause or retry. Only clip content
 
 #### Clips page
 
-Open **Clips** on the sidebar to browse runs, newest first. Each finished video has a preview thumbnail, length, score, and selection reason. Use **Play**, **Show in folder**, or **Copy title** on any card. **Trim / re-layout** re-cuts a clip: move its start or end, switch between split and fit, fix the facecam box or change the hook banner. **New clip job** opens the Clipper template, **Live watch** and **Top clips** (Pro) open theirs, and **Open clips folder** opens the output directory. The page updates when you open it or when a Clipper job finishes. Use **Refresh** to pick up changes made outside NightShift.
+Open **Clips** on the sidebar to browse runs, newest first. Each finished video has a preview thumbnail, length, score, selection reason and, for a live clip, what set it off. Use **Play**, **Folder** or **Copy** (the title) on any card. Search by title, streamer or hook, and filter by streamer, date (today, last 7 or 30 days) and minimum score. Sort by score, date or length. The page opens the way you left it, and the **Clear** link next to the filters resets them.
+
+On each card:
+- **Trim / re-layout** re-cuts a clip: move its start or end, switch between split and fit, fix the facecam box or change the hook banner. A two-POV clip can also swap which channel is on top and nudge the sync.
+- **Edit captions** fixes words Whisper got wrong. The fix stays when you re-cut.
+- **Cover** picks another frame for the clip's cover picture.
+
+Shift+click, Ctrl+click or Shift+arrow keys select several clips. **Delete (N)** removes them, and **Combine (N)** joins them into one video. **New clip job** opens the Clipper template, **Live watch** and **Top clips** (Pro) open theirs, and **Open clips folder** opens the output directory. The page updates when you open it or when a Clipper job finishes. Use **Refresh** to pick up changes made outside NightShift.
+
+**Settings → Make covers** (on by default) saves a 1080×1920 cover next to each new clip: its sharpest, most expressive frame with the hook written big across the top. Auto-post uses it as the YouTube Shorts thumbnail.
 
 ### Live watch (Pro)
 
 See [Live clipping: quick start](#live-clipping-quick-start) for setup and every field. Twitch chat is read anonymously over TLS, Kick chat as a signed-out guest, and both are logged locally in each run's `chat.log`. Besides chat spikes, Live watch also clips when the streamer suddenly gets much louder than usual (yelling, screaming, a big laugh), and when someone types `!clip` in chat: one moderator or the streamer clips right away (even past the hourly limit), or three different viewers within 20 seconds. A `!clip` clip centres 15 seconds before the command, since people type it after the moment. Without Ollama, a chat spike gets a simple title and keeps its whole captured window. The defaults are 40 seconds before and 20 after a spike, clips of at least 30 seconds, and up to six clips per hour for six hours.
 
 When the streamer yells, the clip punches in on them for a moment (**Settings → Zoom in when the streamer yells**). In the split, crop and both layouts, the gameplay part pans to follow the action instead of staying centred (**Settings → Follow the action**). Both are on by default.
+
+**Clip hotkey** (Settings, `Ctrl+Alt+C` by default): while Live watch runs, press it anywhere, even inside a game, to clip the last moments whatever chat is doing. A hotkey clip is always made, even when the hourly limit is full or the AI would skip it. Two presses within 10 seconds make one clip. Click the box in Settings and press new keys to change it, or **Clear** to turn it off.
+
+**Settings → Make two-POV clips** is off by default. With it on, a Live watch of two or three channels can also make one stacked vertical clip when they react to the same moment, such as a duo, a raid or the same match:
+- **When:** both channels have a trigger within 20 seconds of each other, or a `!clip`, a moderator or the hotkey on one while the other spikes or gets loud.
+- **Lining up:** each platform's stream delay is different, so NightShift lines the two streams up by matching their audio (a shared game or voice chat), not by when the video arrived. This happens once per trigger, only after both channels have recorded past it. If the audio doesn't clearly match, there's no stacked clip, and each channel's log says why.
+- **Who goes on top:** the AI reads what both streamers said and puts the one who caused the moment on top. It can also decide it isn't the same moment and skip it. Without AI, the channel that triggered first goes on top.
+- **The clip:** two 1080×960 halves, each with its facecam, follow-the-action and yell zoom-in, plus a name label. You hear the top streamer, switching to the other while they're clearly the one talking, and the captions follow whoever you hear. The post text credits both streamers.
+- **Limits:** at most 3 stacked clips an hour, kept apart from each channel's own hourly limit. Each channel's own clips are still made as usual.
+- **Where it goes:** the clip is saved beside the channel folders as `clips\<job>_live_pov` and shows a **2 POV** label on the Clips page. With **Keep live footage for edits** on, re-cut can move the start and end, swap the halves or nudge the sync by 0.1 seconds. Captions and zoom-ins move with the clip.
+- **Translated copy:** with **Also make a copy in** set to a language, the stacked clip gets a translated copy too.
+
+One-channel jobs are unchanged.
 
 ### Top clips (Pro)
 
@@ -225,6 +251,12 @@ Both are off by default and work like Reels: every 15 minutes, beside the queue,
 - Google signs out apps left in "Testing" after 7 days. Publish your Google app (in its OAuth consent screen) to stay connected.
 - Step-by-step app setup is in `docs/autopost-setup.md` in the Pro download. `to-shorts`, `to-tiktok`, `youtube.json` and `tiktok.json` are git-ignored and kept through updates.
 
+### Storage
+**Settings → Storage** shows what the clips folder holds. The footage kept so a clip can be trimmed or re-laid-out later (a video's `source.mp4`, a live clip's `moments`) is most of it. **Delete old re-cut footage** (off by default) moves that footage to the Recycle Bin once it's older than the days you set (14 by default, 3–90). It runs at startup and once a day. **Clean up now** shows what would go and asks first. Finished clips, covers and post text are never touched. Neither is a running job, a clip waiting in `to-upload`, `to-reels`, `to-shorts` or `to-tiktok`, or one half of a two-POV clip without the other. Once a clip's footage is gone, its **Trim / re-layout** stops working.
+
+### Get help
+**Settings → Get help → Make a help file** saves one zip on your Desktop to send to support. It holds the NightShift version and setup checks, your settings with every key, token and webhook hidden, and the newest logs. Sign-in files, your license key and clip videos are never included. **Email support** opens a new email for you to attach it to.
+
 ### Crash-safe settings
 
 The queue and settings in `nightshift.json` survive a power cut or a PC crash:
@@ -245,6 +277,7 @@ The queue and settings in `nightshift.json` survive a power cut or a PC crash:
 | `MorningReportAt` | empty (off) | Also send the report at this time (24-hour, e.g. `08:00`) |
 | `DiscordWebhook` | empty (off) | Discord webhook URL |
 | `NtfyTopic`, `NtfyServer` | empty (off), `https://ntfy.sh` | ntfy topic and server |
+| `AlertOnClips`, `ClipAlertMinScore` | on once Discord or ntfy is set, `3.0` | Alert when a new clip scores at least this (2.0–5.0) |
 | `WarnGpuUsers`, `GpuUserMinMB` | on, `1000` | List other programs holding this much GPU memory before each job |
 | `CloseGpuUsers` | empty | Close GPU users matching these wildcards before each job |
 | `GpuIdleWarnMinutes`, `GpuIdlePercent` | `10`, `5` | Warn when a running job leaves the GPU under this % this long |
@@ -260,6 +293,11 @@ The queue and settings in `nightshift.json` survive a power cut or a PC crash:
 | `KeepLiveFootage` | on | Pro: keep each live clip's raw footage so the Clips page can trim or re-layout it |
 | `ZoomOnYells`, `FollowAction` | on, on | Pro: punch in on the streamer when they yell; pan the gameplay part of split, crop and both clips to the action |
 | `FacecamBoxes` | empty | Pro: each live channel's facecam box, filled in automatically and used next time |
+| `ClipHotkey` | `Ctrl+Alt+C` | Pro: the key that clips the last moments while Live watch runs (empty = off) |
+| `TwoPov` | off | Pro: also make a stacked two-POV clip when channels in one Live watch react to the same moment |
+| `MakeCovers` | on | A 1080×1920 cover picture beside each new clip, used as the Shorts thumbnail |
+| `CleanFootage`, `CleanFootageDays` | off, `14` | Move re-cut footage older than this many days to the Recycle Bin |
+| `ClipsFilter` | all clips, newest first | The Clips page's last search, filters and sort |
 | Per job: `PauseAfter` | off | Pause the queue when this job ends |
 | Per job: `CheckCommand`, `CheckPassPattern` | empty | Output check after success, and the regex its output must match |
 
@@ -282,7 +320,7 @@ Run this command in PowerShell from the project folder. It uses the demo script 
 dotnet run --project .\tests\EngineTest.csproj -- .\examples\demo-job.ps1
 ```
 
-With the NightShift Pro checkout in `.\pro`, the same command builds and tests Pro too. Its Python tests cover Live watch's AI clip picks, YouTube and Kick Live links and chat, the `!clip`, loud-streamer and moderator checks, Top clips, zoom on yells, follow the action, translated copies and the Reels poster. They need no network and use the Clipper's own Python (set `NIGHTSHIFT_FFMPEG` to ffmpeg.exe if FFmpeg isn't on `PATH`, so the render tests run too):
+With the NightShift Pro checkout in `.\pro`, the same command builds and tests Pro too. Its Python tests cover Live watch's AI clip picks, YouTube and Kick Live links and chat, the `!clip`, loud-streamer and moderator checks, Top clips, zoom on yells, follow the action, two-POV audio alignment, translated copies and the Reels poster. They need no network and use the Clipper's own Python (set `NIGHTSHIFT_FFMPEG` to ffmpeg.exe if FFmpeg isn't on `PATH`, so the render tests run too):
 
 ```powershell
 .\tools\clipper\.venv\Scripts\python.exe -m unittest discover -s .\pro\tests -p "test_*.py"

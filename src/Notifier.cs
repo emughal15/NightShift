@@ -2,6 +2,7 @@
 // Nothing is hard-coded: the webhook URL, ntfy server and topic all come from the settings, and empty means "off".
 using System;                                   // basic .NET types
 using System.Collections.Generic;               // lists
+using System.IO;                                // the clip picture for Discord
 using System.Net.Http;                          // sending web requests
 using System.Text;                              // UTF-8
 using System.Text.Json;                         // making the Discord message
@@ -10,7 +11,7 @@ using System.Threading.Tasks;                   // sending in the background
 namespace NightShift
 {
     /// The kinds of alert, so each can be switched on or off.
-    public enum AlertKind { JobDone, JobFailed, QueueDone, MorningReport, Test }
+    public enum AlertKind { JobDone, JobFailed, QueueDone, MorningReport, Test, ClipMade }
 
     /// One web message, ready to send (or to show, for testing).
     public class WebAlert
@@ -20,6 +21,7 @@ namespace NightShift
         public string ContentType;                                      // the body's type
         public string Body;                                             // what is sent
         public Dictionary<string, string> Headers = new Dictionary<string, string>();  // extra request headers (ntfy uses these for the title)
+        public string Attachment;                                       // Discord only: a picture sent with the message (never a video)
 
         /// The URL with the secret part hidden, for logs and previews (Discord webhook URLs work like passwords).
         public string SafeUrl
@@ -46,12 +48,13 @@ namespace NightShift
                 case AlertKind.JobFailed: return cfg.AlertOnJobFailed;
                 case AlertKind.QueueDone: return cfg.AlertOnQueueDone;
                 case AlertKind.MorningReport: return cfg.AlertMorningReport;  // its own switch, not "queue finished"
+                case AlertKind.ClipMade: return cfg.ClipAlertsOn;              // a good new clip
                 default: return true;                                    // test alerts always go
             }
         }
 
         /// The web messages for one alert, from the settings. Empty if no web alerts are set up.
-        public static List<WebAlert> Build(Config cfg, string title, string message)
+        public static List<WebAlert> Build(Config cfg, string title, string message, string picture = null)
         {
             var list = new List<WebAlert>();
             string hook = (cfg.DiscordWebhook ?? "").Trim();             // the Discord webhook URL
@@ -62,7 +65,7 @@ namespace NightShift
                     ["username"] = "NightShift",
                     ["content"] = "**" + title + "**\n" + message,
                 });
-                list.Add(new WebAlert { Service = "Discord", Url = hook, ContentType = "application/json", Body = json });
+                list.Add(new WebAlert { Service = "Discord", Url = hook, ContentType = "application/json", Body = json, Attachment = Picture(picture) });
             }
             string topic = (cfg.NtfyTopic ?? "").Trim().Trim('/');       // the ntfy topic
             if (topic != "")
@@ -76,28 +79,69 @@ namespace NightShift
             return list;
         }
 
-        /// Sends the web messages in the background. log gets one line per message (with secrets hidden).
-        public static void Send(IEnumerable<WebAlert> alerts, Action<string> log)
+        /// A picture small enough for Discord (under 8 MB), or null. Videos are never attached.
+        static string Picture(string path)
         {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            string type = Path.GetExtension(path).ToLowerInvariant();
+            if (type != ".jpg" && type != ".jpeg" && type != ".png") return null;
+            try
+            {
+                var info = new FileInfo(path);
+                return info.Exists && info.Length > 0 && info.Length < ClipAlerts.MaxAttachmentBytes ? info.FullName : null;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException) { return null; }
+        }
+
+        static HttpContent Content(WebAlert alert)
+        {
+            if (alert.Attachment != null && File.Exists(alert.Attachment))
+            {
+                var form = new MultipartFormDataContent();             // Discord: the message as payload_json, then the file
+                var payload = new StringContent(alert.Body, Encoding.UTF8);
+                payload.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse("application/json");
+                form.Add(payload, "payload_json");
+                var file = new ByteArrayContent(File.ReadAllBytes(alert.Attachment));
+                file.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(
+                    Path.GetExtension(alert.Attachment).ToLowerInvariant() == ".png" ? "image/png" : "image/jpeg");
+                form.Add(file, "files[0]", Path.GetFileName(alert.Attachment));
+                return form;
+            }
+            var text = new StringContent(alert.Body, Encoding.UTF8);
+            text.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(alert.ContentType);
+            return text;
+        }
+
+        /// Sends the web messages in the background. log gets one line per message (with secrets hidden). The task
+        /// finishes true only if every message was accepted, so a caller that must not lose an alert can retry.
+        public static async Task<bool> Send(IEnumerable<WebAlert> alerts, Action<string> log)
+        {
+            var sends = new List<Task<bool>>();
             foreach (var a in alerts)
             {
                 var alert = a;                                           // this one (for the background task)
-                Task.Run(async () =>
+                sends.Add(Task.Run(async () =>
                 {
                     try
                     {
                         using (var req = new HttpRequestMessage(HttpMethod.Post, alert.Url))
                         {
-                            req.Content = new StringContent(alert.Body, Encoding.UTF8);                     // the body
-                            req.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(alert.ContentType);
+                            req.Content = Content(alert);                                                   // the body (and picture)
                             foreach (var h in alert.Headers) req.Headers.TryAddWithoutValidation(h.Key, h.Value);  // ntfy's title etc.
                             using (var res = await http.SendAsync(req))                                       // send it
+                            {
                                 log?.Invoke(alert.Service + " alert " + (res.IsSuccessStatusCode ? "sent." : "failed: " + (int)res.StatusCode + " " + res.ReasonPhrase));
+                                return res.IsSuccessStatusCode;
+                            }
                         }
                     }
-                    catch (Exception ex) { log?.Invoke(alert.Service + " alert failed: " + ex.Message); }   // no internet, bad URL...
-                });
+                    catch (Exception ex) { log?.Invoke(alert.Service + " alert failed: " + ex.Message); return false; }  // no internet, bad URL...
+                }));
             }
+            if (sends.Count == 0) return true;
+            var results = await Task.WhenAll(sends);
+            foreach (bool ok in results) if (!ok) return false;
+            return true;
         }
 
         /// A readable copy of the messages, for the "Test alerts" preview. Secrets are hidden.
@@ -109,6 +153,7 @@ namespace NightShift
                 sb.AppendLine(a.Service + ":  POST " + a.SafeUrl);       // where it goes
                 foreach (var h in a.Headers) sb.AppendLine("  " + h.Key + ": " + h.Value);  // any headers
                 sb.AppendLine("  " + a.Body.Replace("\n", "\n  "));    // what it says
+                if (a.Attachment != null) sb.AppendLine("  + picture " + Path.GetFileName(a.Attachment));
                 sb.AppendLine();
             }
             return sb.ToString().TrimEnd();

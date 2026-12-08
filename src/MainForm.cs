@@ -67,6 +67,10 @@ namespace NightShift
         readonly ToolStripStatusLabel awakeLabel = new ToolStripStatusLabel();  // "PC kept awake"
         readonly ToolStripStatusLabel reportLabel = new ToolStripStatusLabel();  // "Last report" link
         readonly Timer timer = new Timer();                           // ticks once a second
+        readonly Panel undoBar = new Panel { Dock = DockStyle.Bottom, Visible = false };
+        readonly LinkLabel undoLink = new LinkLabel { AutoSize = true };
+        readonly Timer undoTimer = new Timer();                       // hides the removal bar
+        JobRemoval pendingRemoval;                                    // the last removal, until the bar expires
         LogTail viewTail;                                             // follows the log being shown
         Job viewJob;                                                  // the job whose log is shown
         string viewPath;                                              // and that log's path
@@ -101,6 +105,8 @@ namespace NightShift
             MinimumSize = new Size(S(740), S(460));
             BuildLayout();                                            // make the controls
             LoadConfig();                                             // read nightshift.json
+            clipsPage.UseFilter(cfg.ClipsFilter);                     // the Clips page opens with its last search and filters
+            clipsPage.FilterChanged += () => Save();
             timer.Interval = 1000;                                    // once a second...
             timer.Tick += (s, e) => OnTimer();                        // ...run OnTimer
             timer.Start();
@@ -129,6 +135,11 @@ namespace NightShift
             {
                 ShowFromAlert();
                 if (popupReport != null) OpenReport(popupReport);      // a morning report pop-up opens the report
+                else if (popupClip is var (folder, number))            // a clip alert opens the Clips page on that clip
+                {
+                    clipsPage.Reveal(folder, number);
+                    ShowClips();
+                }
             };
             alertIconTimer.Tick += (s, e) => { alertIcon.Visible = false; alertIconTimer.Stop(); };  // tidy the icon away again
 
@@ -198,6 +209,8 @@ namespace NightShift
                 if (Save())
                 {
                     AddEvent("Settings saved.");
+                    hotkeyRefused = null;                                    // say again if the new combo is taken
+                    UpdateHotkey();
                     ShowQueue();
                 }
                 else DesktopMessage.Show(this, "NightShift could not save the settings. See NightShift events for details.", "NightShift");
@@ -205,6 +218,7 @@ namespace NightShift
             settingsPage.TestAlertRequested += (s, e) => TestAlerts();
             settingsPage.CancelRequested += (s, e) => ShowQueue();
             settingsPage.SetupAgainRequested += (s, e) => ShowSetupWizard();
+            settingsPage.CleanupRequested += (s, e) => CleanUpNow(settingsPage.CleanupDays);
             clipsPage = new ClipsPage(S, () => AddFromTemplate(typeof(ClipperTemplate)), AddLiveWatch,
                 RefreshClips, OpenClipsFolder, () => ClipperTemplate.PythonFor(cfg), () =>
                 {
@@ -315,6 +329,7 @@ namespace NightShift
             list.KeyDown += (s, e) =>
             {
                 if (e.KeyCode == Keys.Delete) { e.Handled = true; RemoveJob(); }
+                else if (e.KeyCode == Keys.Z && e.Control) { e.Handled = true; UndoRemove(); }
                 else if (e.KeyCode == Keys.A && e.Control) { e.Handled = true; foreach (ListViewItem item in list.Items) item.Selected = true; }
             };
             list.AccessibleName = "Queued jobs";
@@ -491,9 +506,52 @@ namespace NightShift
             reportLabel.Text = "Last report: never";
             strip.Items.Add(reportLabel);
 
+            undoBar.Height = S(36);
+            undoBar.Padding = new Padding(S(12), 0, S(12), 0);
+            undoLink.LinkBehavior = LinkBehavior.HoverUnderline;
+            undoLink.LinkClicked += (s, e) => UndoRemove();
+            undoTimer.Interval = JobRemoval.Seconds * 1000;
+            undoTimer.Tick += (s, e) => HideUndoBar();
+            undoBar.Controls.Add(undoLink);
+            PaintUndoBar();
+
             queuePage.Controls.Add(split);
             queuePage.Controls.Add(buttons);
+            queuePage.Controls.Add(undoBar);                          // just above the status line
             queuePage.Controls.Add(strip);
+        }
+
+        void PaintUndoBar()
+        {
+            var p = DesktopStyle.Current;
+            undoBar.BackColor = p.AccentTint;
+            undoLink.BackColor = p.AccentTint;
+            undoLink.ForeColor = p.Ink;
+            undoLink.LinkColor = p.Accent;
+            undoLink.ActiveLinkColor = p.Accent;
+            undoLink.VisitedLinkColor = p.Accent;
+            undoLink.DisabledLinkColor = p.Muted;
+        }
+
+        void ShowUndoBar()
+        {
+            if (pendingRemoval == null) return;
+            undoLink.Text = pendingRemoval.Text;
+            int at = undoLink.Text.LastIndexOf("Undo", StringComparison.Ordinal);
+            undoLink.LinkArea = at < 0 ? new LinkArea(0, 0) : new LinkArea(at, 4);
+            undoLink.Top = Math.Max(0, (undoBar.Height - undoLink.Height) / 2);
+            undoLink.Left = undoBar.Padding.Left;
+            PaintUndoBar();
+            undoBar.Visible = true;
+            undoTimer.Stop();
+            undoTimer.Start();
+        }
+
+        void HideUndoBar()
+        {
+            undoTimer.Stop();
+            pendingRemoval = null;                                    // only the last removal, and only while the bar shows
+            undoBar.Visible = false;
         }
 
         void AddButton(FlowLayoutPanel row, DesktopButton button, string text, string tip, EventHandler click)
@@ -713,7 +771,7 @@ namespace NightShift
             runner.Alerted += (kind, title, msg) =>                    // alerts: pop-up, Discord, ntfy
             {
                 popupReport = kind == AlertKind.MorningReport ? lastReportPath : null;  // what clicking this pop-up opens
-                SendAlert(cfg, title, msg);
+                _ = SendAlert(cfg, title, msg);
             };
             runner.MorningReportReady += (shortText, html) => ShowMorningReportInWindow(shortText, html);  // morning report
 #if PRO
@@ -727,7 +785,7 @@ namespace NightShift
                 {
                     if (!Notifier.Wanted(cfg, AlertKind.JobFailed)) return;
                     popupReport = null;
-                    SendAlert(cfg, title, reason);
+                    _ = SendAlert(cfg, title, reason);
                 };
             }
 #endif
@@ -770,6 +828,9 @@ namespace NightShift
                 if (gpuText.Text != words) gpuText.Text = words;
             }
             runner.Tick();                                             // let the engine work (includes morning report check)
+            UpdateHotkey();                                            // the clip hotkey is NightShift's only while Live watch runs
+            CheckClipAlerts();                                         // good new clips (every 20 s)
+            CheckFootageCleanup();                                     // old re-cut footage (at startup, then once a day)
             if (clipsPage.Visible && runningClipFolder != null && runner.Current?.KeepRunningDuringGames == true &&
                 Environment.TickCount64 - lastClipsRefresh >= 15000) RefreshClips();
             if (runner.JobRunning && (DateTime.Now - lastSave).TotalSeconds >= 60) Save();  // save the elapsed time every minute
@@ -1071,6 +1132,8 @@ namespace NightShift
                 }
             }
 
+            PaintUndoBar();
+
             // Status strip
             if (queuePage.Controls.Count > 0)
             {
@@ -1194,6 +1257,11 @@ namespace NightShift
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == LiveHotkey.WM_HOTKEY && m.WParam.ToInt32() == LiveHotkey.Id)
+            {
+                ClipHotkeyPressed();
+                return;
+            }
             base.WndProc(ref m);
             if ((m.Msg == WM_SETTINGCHANGE || m.Msg == WM_THEMECHANGED) && cfg?.Theme == ThemeMode.System)
             {
@@ -1278,10 +1346,32 @@ namespace NightShift
             string what = jobs.Count == 1 ? "\"" + jobs[0].Name + "\"" : jobs.Count + " jobs";
             if (DesktopMessage.Show(this, "Remove " + what + " from the queue?\n(Their files are not touched.)", "NightShift", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
             int i = cfg.Jobs.IndexOf(jobs[0]);
-            foreach (var job in jobs) cfg.Jobs.Remove(job);
+            pendingRemoval = JobRemoval.Take(cfg.Jobs, jobs, DateTime.UtcNow);      // replaces any removal still on the bar
             Save();
+            ShowUndoBar();
             RefreshAll();
             SelectRow(Math.Min(i, cfg.Jobs.Count - 1));
+        }
+
+        void UndoRemove()
+        {
+            if (pendingRemoval == null || !pendingRemoval.Active(DateTime.UtcNow)) return;
+            int i = pendingRemoval.Items[0].Index;
+            if (!pendingRemoval.Undo(cfg.Jobs, DateTime.UtcNow)) return;
+            HideUndoBar();
+            Save();
+            RefreshAll();
+            SelectRow(Math.Min(i, Math.Max(0, cfg.Jobs.Count - 1)));
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == (Keys.Control | Keys.Z) && queuePage.Visible && undoBar.Visible)
+            {
+                UndoRemove();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         void MoveJob(int by)
@@ -1421,12 +1511,14 @@ namespace NightShift
             catch (Exception ex) { AddEvent("Could not open clip review: " + ex.Message); }
         }
 
-        void SendAlert(Config settings, string title, string msg)     // one alert: a Windows pop-up and/or web messages
-        {
-            AddEvent("Alert: " + title + ": " + msg);
+        async Task<bool> SendAlert(Config settings, string title, string msg, (string Folder, int Number)? clip = null, string picture = null)
+        {                                                              // one alert: a Windows pop-up and/or web messages
+            AddEvent("Alert: " + title + ": " + msg.Replace("\n", "; "));
+            popupClip = clip;                                          // what clicking this pop-up opens (null = just the window)
             if (settings.AlertPopup) ShowPopup(title, msg);            // the pop-up
-            var web = Notifier.Build(settings, title, msg);            // Discord / ntfy, if set up
-            if (web.Count > 0) Notifier.Send(web, line => BeginInvoke(new Action(() => AddEvent(line))));  // results arrive on another thread
+            var web = Notifier.Build(settings, title, msg, picture);   // Discord / ntfy, if set up (Discord can take the clip's picture)
+            if (web.Count == 0) return true;                           // only the pop-up was wanted
+            return await Notifier.Send(web, line => BeginInvoke(new Action(() => AddEvent(line))));  // false if a web message failed
         }
 
         void ShowPopup(string title, string msg)                       // a Windows notification (a balloon from a hidden-until-needed icon)
@@ -1448,12 +1540,13 @@ namespace NightShift
             var trial = new Config();                                  // a throwaway copy, so unsaved boxes can be tried
             settingsPage.ApplyAlertsTo(trial);
             string title = "Test alert", msg = "This is a test from NightShift. Alerts work.";
+            popupClip = null;
             ShowPopup(title, msg);                                     // always show the pop-up for a test
             var web = Notifier.Build(trial, title, msg);
             if (web.Count == 0) { DesktopMessage.Show(this, "A test pop-up was shown.\n\nNo Discord webhook or ntfy topic is set, so nothing would be posted.", "NightShift"); return; }
             var answer = DesktopMessage.Show(this, "A test pop-up was shown. These would be posted:\n\n" + Notifier.Preview(web) + "\n\nSend them now?",
                 "NightShift", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (answer == DialogResult.Yes) Notifier.Send(web, line => BeginInvoke(new Action(() => AddEvent(line))));
+            if (answer == DialogResult.Yes) _ = Notifier.Send(web, line => BeginInvoke(new Action(() => AddEvent(line))));
         }
 
         static string GpuWords(GpuSample g)                            // "GPU 87%  |  memory 17.2 / 20.0 GB  |  62 °C"
@@ -1472,6 +1565,7 @@ namespace NightShift
 
         string lastReportPath;                                         // the newest morning report file
         string popupReport;                                            // the report the current pop-up opens (null = none)
+        (string Folder, int Number)? popupClip;                        // the clip the current pop-up opens (null = none)
 
         /// The "Last report" link: opens the newest saved report (it never rebuilds one).
         void ShowMorningReport()
@@ -1511,6 +1605,196 @@ namespace NightShift
             catch (Exception ex) { AddEvent("Could not save the morning report: " + ex.Message); }
         }
 
+        // ---- Clip hotkey (Live watch) -------------------------------------------------------------------------------
+        string hotkeyHeld;                                             // the combo NightShift holds now (null = none)
+        string hotkeyRefused;                                          // a combo Windows refused (said once in the events)
+
+        /// Holds the clip hotkey while a Live watch job runs, and lets go of it when it stops or the setting changes.
+        void UpdateHotkey()
+        {
+            if (cfg == null || !IsHandleCreated || closing) return;
+            bool live = runner?.Current?.KeepRunningDuringGames == true && runningClipFolder != null;
+            string want = live ? cfg.ClipHotkey ?? "" : "";
+            if (string.Equals(want, hotkeyHeld ?? "", StringComparison.OrdinalIgnoreCase)) return;
+            if (hotkeyHeld != null)
+            {
+                LiveHotkey.Unregister(Handle, LiveHotkey.Id);
+                hotkeyHeld = null;
+            }
+            if (want.Length == 0) return;
+            if (LiveHotkey.Register(Handle, LiveHotkey.Id, want))
+            {
+                hotkeyHeld = want;
+                hotkeyRefused = null;
+                AddEvent("Clip hotkey " + want + " is on while Live watch runs.");
+            }
+            else if (!string.Equals(hotkeyRefused, want, StringComparison.OrdinalIgnoreCase))
+            {
+                hotkeyRefused = want;
+                AddEvent("The clip hotkey " + want + " is taken by another app. Pick another in Settings > Clipper.");
+            }
+        }
+
+        void ClipHotkeyPressed()
+        {
+            var folders = ClipLibrary.RunningFolders(runningClipFolder);
+            var reached = LiveHotkey.Request(folders, DateTimeOffset.UtcNow);
+            if (reached.Count == 0)
+            {
+                AddEvent("Clip hotkey: no Live watch is running.");
+                return;
+            }
+            System.Media.SystemSounds.Asterisk.Play();
+            popupClip = null;
+            popupReport = null;
+            ShowPopup("Clip marked", reached.Count == 1 ? "The last moments will be clipped." : "The last moments will be clipped on " + reached.Count + " channels.");
+            AddEvent("Clip hotkey pressed: marked a clip in " + string.Join(", ", reached.Select(Path.GetFileName)) + ".");
+        }
+
+        // ---- Clip alerts -------------------------------------------------------------------------------------------
+        ClipAlerts clipAlerts;
+        DateTime nextClipScan, clipAlertsSince;
+        bool clipScanBusy;
+
+        async void CheckClipAlerts()
+        {
+            if (cfg == null || clipScanBusy || closing || DateTime.Now < nextClipScan) return;
+            nextClipScan = DateTime.Now.AddSeconds(20);
+            if (!Notifier.Wanted(cfg, AlertKind.ClipMade))
+            {
+                clipAlertsSince = default;                             // off: clips made meanwhile never alert later
+                return;
+            }
+            if (clipAlertsSince == default) clipAlertsSince = DateTime.Now.AddSeconds(-30);
+            clipAlerts ??= new ClipAlerts(cfg.Folder);
+            var alerts = clipAlerts;
+            string folder = ClipsFolder, running = runningClipFolder;
+            double minimum = cfg.ClipAlertMinScore;
+            var since = clipAlertsSince;
+            clipScanBusy = true;
+            try
+            {
+                List<ClipAlertMessage> due;
+                try
+                {
+                    due = await Task.Run(() =>
+                    {
+                        alerts.Scan(ClipLibrary.Load(folder, running), minimum, since, DateTime.Now);
+                        return alerts.Due(DateTime.Now);
+                    });
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { due = null; }
+                catch (Exception ex)                                   // never let a scan crash the window
+                {
+                    alerts.Failed(DateTime.Now);
+                    TryAddEvent("Clip alerts failed: " + ex.Message);
+                    return;
+                }
+                if (due == null || closing || IsDisposed) { alerts.Failed(DateTime.Now); return; }
+                if (due.Count == 0) return;
+                bool sent = true;
+                try
+                {
+                    foreach (var message in due)
+                    {
+                        popupReport = null;
+                        if (!await SendAlert(cfg, message.Title, message.Text, (message.Folder, message.Number), message.Thumbnail))
+                        {
+                            sent = false;
+                            break;
+                        }
+                    }
+                }
+                catch (Exception ex) { sent = false; TryAddEvent("Clip alerts failed: " + ex.Message); }
+                if (sent) alerts.Sent(); else alerts.Failed(DateTime.Now);
+            }
+            finally { clipScanBusy = false; }
+        }
+
+        /// AddEvent that cannot throw (it runs from async callbacks that may fire while the window is closing).
+        void TryAddEvent(string msg)
+        {
+            try { AddEvent(msg); } catch { }
+        }
+
+        // ---- Storage cleanup ---------------------------------------------------------------------------------------
+        bool cleaning;
+        DateTime nextCleanupCheck;
+
+        /// The automatic cleanup: a minute after startup, then once a day, only when it's switched on.
+        void CheckFootageCleanup()
+        {
+            if (cfg == null || cleaning || !cfg.CleanFootage || DateTime.Now < nextCleanupCheck) return;
+            if (nextCleanupCheck == default)
+            {
+                nextCleanupCheck = DateTime.Now.AddMinutes(1);         // let startup settle first
+                return;
+            }
+            nextCleanupCheck = DateTime.Now.AddHours(1);
+            if (DateTime.Now - cfg.LastFootageClean < TimeSpan.FromDays(1)) return;
+            cfg.LastFootageClean = DateTime.Now;
+            Save();
+            _ = CleanFootage(cfg.CleanFootageDays, ask: false);
+        }
+
+        void CleanUpNow(int days) => _ = CleanFootage(days, ask: true);
+
+        /// Moves re-cut footage older than `days` to the Recycle Bin. "Clean up now" shows the list and asks first; the
+        /// automatic one runs quietly at low priority and logs what it freed.
+        async Task CleanFootage(int days, bool ask)
+        {
+            if (cleaning) return;
+            cleaning = true;
+            try
+            {
+                string clips = ClipsFolder, config = cfg.Folder;
+                var running = ClipLibrary.RunningFolders(runningClipFolder);
+                var plan = await Task.Run(() => FootageCleanup.Plan(clips, days, DateTime.Now, running, FootageCleanup.StagedTitles(config)));
+                if (closing || IsDisposed) return;
+                long bytes = plan.Sum(file => file.Bytes);
+                if (plan.Count == 0)
+                {
+                    if (ask) DesktopMessage.Show(this, "No re-cut footage is older than " + days + " days.", "Clean up");
+                    return;
+                }
+                if (ask)
+                {
+                    var runs = plan.Select(file => Path.GetFileName(Path.GetDirectoryName(file.FilePath) is string dir &&
+                        string.Equals(Path.GetFileName(dir), "moments", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(dir) : Path.GetDirectoryName(file.FilePath)))
+                        .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    string list = string.Join("\n", runs.Take(8).Select(run => "  " + run)) + (runs.Count > 8 ? "\n  and " + (runs.Count - 8) + " more" : "");
+                    if (DesktopMessage.Show(this, "Move " + plan.Count + (plan.Count == 1 ? " footage file" : " footage files") + " (" + FootageCleanup.Size(bytes) +
+                        ") older than " + days + " days to the Recycle Bin?\n\nFrom:\n" + list +
+                        "\n\nThe finished clips stay. These clips can't be trimmed or re-laid-out afterwards.",
+                        "Clean up", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                }
+                var (freed, failed) = await Task.Run(() =>
+                {
+                    var thread = System.Threading.Thread.CurrentThread;
+                    var before = thread.Priority;
+                    thread.Priority = System.Threading.ThreadPriority.BelowNormal;   // the cleanup never slows a render down
+                    try { return FootageCleanup.Run(plan, FootageCleanup.RecycleQuietly); }
+                    finally { thread.Priority = before; }
+                });
+                if (closing || IsDisposed) return;
+                AddEvent("Cleanup: moved " + FootageCleanup.Size(freed) + " of re-cut footage older than " + days + " days to the Recycle Bin" +
+                    (failed.Count > 0 ? "; " + failed.Count + " could not be moved (" + failed[0] + ")." : "."));
+                if (ask)
+                {
+                    DesktopMessage.Show(this, "Moved " + FootageCleanup.Size(freed) + " to the Recycle Bin." +
+                        (failed.Count > 0 ? "\n\n" + failed.Count + " could not be moved:\n" + string.Join("\n", failed.Take(4)) : ""), "Clean up");
+                    settingsPage.MeasureStorage();
+                }
+                if (clipsPage.Visible) RefreshClips();
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                AddEvent("Cleanup failed: " + ex.Message);
+                if (ask && !IsDisposed) DesktopMessage.Show(this, "Could not clean up: " + ex.Message, "Clean up");
+            }
+            finally { cleaning = false; }
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             // During a crash-induced shutdown, suppress the "job running" prompt and proceed directly
@@ -1526,6 +1810,8 @@ namespace NightShift
             }
             timer.Stop();
             closing = true;                                           // stop reading the GPU
+            if (hotkeyHeld != null && IsHandleCreated) LiveHotkey.Unregister(Handle, LiveHotkey.Id);   // give the combo back
+            hotkeyHeld = null;
             alertIcon.Visible = false;                                // no icon left behind
             alertIcon.Dispose();
 #if PRO

@@ -45,6 +45,27 @@ namespace NightShift
         bool loadingRuns;
         bool deleting;
         string clipsFolder, runningFolder, ffmpegPath;
+        // Search, filters and sort. The filter is the one saved in nightshift.json (UseFilter), changed in place.
+        static readonly string[] DateLabels = { "All dates", "Today", "Last 7 days", "Last 30 days" };   // ClipFilter.Dates, in words
+        ClipFilter filter = new ClipFilter();
+        (IReadOnlyList<ClipRun> Runs, IReadOnlyList<string> Combined)? loaded;   // the last read of the disk, for re-filtering
+        readonly FlowLayoutPanel filterBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = true };
+        readonly TextBox search = new TextBox { AccessibleName = "Search clips", PlaceholderText = "Search title, streamer or hook", BorderStyle = BorderStyle.FixedSingle };
+        readonly DesktopCombo streamerBox = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Streamer" };
+        readonly DesktopCombo dateBox = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Date" };
+        readonly DesktopCombo sortBox = new DesktopCombo { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Sort" };
+        readonly DesktopNumber minScoreBox = new DesktopNumber
+        {
+            AccessibleName = "Minimum score", Minimum = 0, Maximum = 5, DecimalPlaces = 1, Increment = 0.5m, Value = (decimal)ClipFilter.DefaultMinScore
+        };
+        readonly System.Windows.Forms.Timer searchDelay = new System.Windows.Forms.Timer { Interval = 250 };
+        Label shownLabel;
+        LinkLabel clearFilter;
+        bool fillingFilter;                                     // the boxes are being set from the filter: not a change
+        (string Folder, int Number)? reveal;                    // a clip to scroll to once shown (an alert was clicked)
+
+        /// The search, filters or sort changed (the main window saves them).
+        public event Action FilterChanged;
 
         public ClipsPage(Func<int, int> scale, Action newJob, Action liveWatch, Action refreshRuns, Action openFolder,
             Func<string> clipperPython, Func<IEnumerable<string>> captionArgs = null, Action topClips = null)
@@ -70,8 +91,10 @@ namespace NightShift
             foreach (var button in toolbar.Controls.OfType<DesktopButton>())
                 button.Margin = new Padding(0, 0, S(5), S(4));
             UpdateActions();
+            BuildFilterBar();
             viewport.Controls.Add(runsPanel);
             Controls.Add(viewport);
+            Controls.Add(filterBar);                                // under the toolbar (the last added docks on top)
             Controls.Add(toolbar);
             viewport.ClientSizeChanged += (s, e) => ResizeRuns();
             VisibleChanged += (s, e) => UpdateChatTimer();
@@ -96,18 +119,8 @@ namespace NightShift
             {
                 var (runs, combined) = await Task.Run(() => (ClipLibrary.Load(folder, runningFolder), ClipLibrary.LoadCombined(folder)), token);
                 token.ThrowIfCancellationRequested();
-                var pictures = ShowRuns(runs, combined);
-                loadingRuns = false;
-                UpdateChatTimer();
-                foreach (var (show, run, clip, variant) in pictures)
-                {
-                    var work = Task.Run(() => LoadThumbnail(ffmpeg, run, clip, variant, token), token);
-                    thumbnailWork = work;
-                    var image = await work;
-                    if (token.IsCancellationRequested) image?.Dispose();
-                    else show(variant, image);
-                    token.ThrowIfCancellationRequested();
-                }
+                loaded = (runs, combined);
+                await ShowLoaded(token);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             finally
@@ -116,17 +129,226 @@ namespace NightShift
             }
         }
 
+        /// Shows the runs last read from disk through the filter, then fills in the thumbnails.
+        async Task ShowLoaded(CancellationToken token)
+        {
+            var (runs, combined) = loaded.Value;
+            var pictures = ShowRuns(runs, combined);
+            loadingRuns = false;
+            UpdateChatTimer();
+            string ffmpeg = ffmpegPath;
+            foreach (var (show, run, clip, variant) in pictures)
+            {
+                var work = Task.Run(() => LoadThumbnail(ffmpeg, run, clip, variant, token), token);
+                thumbnailWork = work;
+                var image = await work;
+                if (token.IsCancellationRequested) image?.Dispose();
+                else show(variant, image);
+                token.ThrowIfCancellationRequested();
+            }
+        }
+
+        /// The filter changed: show the same runs again without reading the disk. A load in progress uses the new filter itself.
+        async void Redraw()
+        {
+            if (loaded == null || deleting || loadingRuns) return;
+            refresh?.Cancel();
+            using var request = new CancellationTokenSource();
+            refresh = request;
+            try { await ShowLoaded(request.Token); }
+            catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+            finally
+            {
+                if (refresh == request) refresh = null;
+            }
+        }
+
+        /// Uses the saved filter (the same object, so changes land in the settings).
+        public void UseFilter(ClipFilter saved)
+        {
+            filter = saved ?? new ClipFilter();
+            filter.Clamp();
+            FillFilter();
+            Redraw();
+        }
+
+        /// Scrolls to a clip on the next refresh (the caller refreshes). A filter that hides it is widened just enough.
+        public void Reveal(string folder, int number) => reveal = (folder, number);
+
+        void BuildFilterBar()
+        {
+            filterBar.Padding = new Padding(0, 0, 0, S(10));
+            search.Width = S(240);
+            streamerBox.Width = S(150);
+            dateBox.Width = S(120);
+            sortBox.Width = S(134);
+            minScoreBox.Width = S(58);
+            dateBox.Items.AddRange(DateLabels);
+            sortBox.Items.AddRange(ClipFilter.Sorts);
+            streamerBox.Items.Add("All streamers");
+            search.TextChanged += (s, e) =>
+            {
+                if (fillingFilter) return;
+                searchDelay.Stop();                                     // wait for a pause in typing
+                searchDelay.Start();
+            };
+            searchDelay.Tick += (s, e) =>
+            {
+                searchDelay.Stop();
+                Changed(f => f.Search = search.Text);
+            };
+            search.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode != Keys.Escape || search.TextLength == 0) return;
+                e.SuppressKeyPress = true;
+                search.Clear();
+            };
+            streamerBox.SelectedIndexChanged += (s, e) =>
+            {
+                if (!fillingFilter) Changed(f => f.Streamer = streamerBox.SelectedIndex <= 0 ? "" : streamerBox.SelectedItem as string ?? "");
+            };
+            dateBox.SelectedIndexChanged += (s, e) =>
+            {
+                if (!fillingFilter) Changed(f => f.Date = ClipFilter.Dates[Math.Max(0, dateBox.SelectedIndex)]);
+            };
+            sortBox.SelectedIndexChanged += (s, e) =>
+            {
+                if (!fillingFilter) Changed(f => f.Sort = ClipFilter.Sorts[Math.Max(0, sortBox.SelectedIndex)]);
+            };
+            minScoreBox.ValueChanged += (s, e) =>
+            {
+                if (!fillingFilter) Changed(f => f.MinScore = (double)minScoreBox.Value);
+            };
+            Control Spaced(Control control, int right = 8)
+            {
+                control.Margin = new Padding(0, 0, S(right), S(4));
+                return control;
+            }
+            Label Caption(string text)
+            {
+                var label = TextLabel(text, "muted");
+                label.Margin = new Padding(0, S(5), S(5), S(4));
+                return label;
+            }
+            shownLabel = Caption("");
+            shownLabel.Margin = new Padding(S(4), S(5), S(6), S(4));
+            clearFilter = new LinkLabel { Text = "Clear", AutoSize = true, AccessibleName = "Clear search and filters", Margin = new Padding(0, S(5), 0, S(4)) };
+            clearFilter.LinkClicked += (s, e) =>
+            {
+                var reset = new ClipFilter();
+                filter.Search = reset.Search;
+                filter.Streamer = reset.Streamer;
+                filter.Date = reset.Date;
+                filter.MinScore = reset.MinScore;
+                filter.Sort = reset.Sort;
+                FillFilter();
+                Changed(null);
+            };
+            filterBar.Controls.Add(Spaced(search));
+            filterBar.Controls.Add(Spaced(streamerBox));
+            filterBar.Controls.Add(Spaced(dateBox));
+            filterBar.Controls.Add(Caption("Min score"));
+            filterBar.Controls.Add(Spaced(minScoreBox, 12));
+            filterBar.Controls.Add(Caption("Sort"));
+            filterBar.Controls.Add(Spaced(sortBox));
+            filterBar.Controls.Add(shownLabel);
+            filterBar.Controls.Add(clearFilter);
+            FillFilter();
+        }
+
+        void Changed(Action<ClipFilter> edit)
+        {
+            edit?.Invoke(filter);
+            filter.Clamp();
+            if (clearFilter != null) clearFilter.Visible = !filter.IsDefault;
+            FilterChanged?.Invoke();
+            Redraw();
+        }
+
+        /// Sets the boxes from the filter without counting it as a change.
+        void FillFilter()
+        {
+            fillingFilter = true;
+            try
+            {
+                searchDelay.Stop();
+                if (search.Text != filter.Search) search.Text = filter.Search;
+                dateBox.SelectedIndex = Math.Max(0, Array.IndexOf(ClipFilter.Dates, filter.Date));
+                sortBox.SelectedIndex = Math.Max(0, Array.IndexOf(ClipFilter.Sorts, filter.Sort));
+                minScoreBox.Value = Math.Clamp((decimal)filter.MinScore, minScoreBox.Minimum, minScoreBox.Maximum);
+                FillStreamers(null);
+                if (clearFilter != null) clearFilter.Visible = !filter.IsDefault;
+            }
+            finally { fillingFilter = false; }
+        }
+
+        /// The streamer list: everyone with a clip, plus the one chosen (so a saved choice stays shown).
+        void FillStreamers(IReadOnlyList<string> streamers)
+        {
+            bool was = fillingFilter;
+            fillingFilter = true;
+            try
+            {
+                var names = (streamers ?? streamerBox.Items.Cast<object>().Skip(1).Select(item => item.ToString()).ToList()).ToList();
+                if (filter.Streamer.Length > 0 && !names.Contains(filter.Streamer, StringComparer.OrdinalIgnoreCase)) names.Add(filter.Streamer);
+                var items = new List<object> { "All streamers" };
+                items.AddRange(names);
+                if (!items.Select(item => item.ToString()).SequenceEqual(streamerBox.Items.Cast<object>().Select(item => item.ToString())))
+                {
+                    streamerBox.BeginUpdate();
+                    streamerBox.Items.Clear();
+                    streamerBox.Items.AddRange(items.ToArray());
+                    streamerBox.EndUpdate();
+                }
+                int index = filter.Streamer.Length == 0 ? 0
+                    : names.FindIndex(name => string.Equals(name, filter.Streamer, StringComparison.OrdinalIgnoreCase)) + 1;
+                if (streamerBox.SelectedIndex != index) streamerBox.SelectedIndex = Math.Max(0, index);
+            }
+            finally { fillingFilter = was; }
+        }
+
+        static bool SameFolder(string a, string b)
+        {
+            try
+            {
+                return string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException) { return false; }
+        }
+
         List<(Action<ClipVariant, Image> show, ClipRun run, LibraryClip clip, ClipVariant variant)> ShowRuns(
             IReadOnlyList<ClipRun> runs, IReadOnlyList<string> combined)
         {
             var pictures = new List<(Action<ClipVariant, Image>, ClipRun, LibraryClip, ClipVariant)>();
+            var result = filter.Apply(runs, DateTime.Now);
+            if (reveal is var (revealFolder, revealNumber) &&
+                !result.Runs.Any(item => SameFolder(item.Run.Folder, revealFolder) && item.Clips.Any(clip => clip.Number == revealNumber)))
+            {
+                var wanted = runs.Where(run => SameFolder(run.Folder, revealFolder)).SelectMany(run => run.Clips)
+                    .FirstOrDefault(clip => clip.Number == revealNumber);
+                if (wanted != null)                                     // the alerted clip is hidden: widen the filter just enough
+                {
+                    filter.Search = "";
+                    filter.Streamer = "";
+                    filter.Date = "All";
+                    if (wanted.Score.HasValue && wanted.Score.Value < filter.MinScore) filter.MinScore = Math.Floor(wanted.Score.Value * 2) / 2;
+                    FillFilter();
+                    FilterChanged?.Invoke();
+                    result = filter.Apply(runs, DateTime.Now);
+                }
+            }
+            FillStreamers(result.Streamers);
+            shownLabel.Text = "Showing " + result.Shown + " of " + result.Total + (result.Total == 1 ? " clip" : " clips");
+            clearFilter.Visible = !filter.IsDefault;
+            Control revealCard = null;
             var scroll = viewport.AutoScrollPosition;
             runsPanel.SuspendLayout();
             // Keep the active panel's read position and scroll state across clip refreshes.
             foreach (var chat in liveChats.Values) chat.Parent?.Controls.Remove(chat);
             var attachedChats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var available = runs.Where(run => run.Status is ClipRunStatus.Done or ClipRunStatus.Stopped).SelectMany(run => run.Clips)
-                .SelectMany(clip => clip.Variants).Select(variant => variant.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            // Only clips on screen can stay ticked: Delete and Combine never reach a clip the filter hides.
+            var available = ClipFilter.Pickable(result);
             picked.RemoveAll(path => !available.Contains(path));
             var paired = runs.SelectMany(run => run.Clips).Where(clip => clip.Variants.Count > 1)
                 .Select(clip => clip.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -138,11 +360,14 @@ namespace NightShift
             anchor = -1;
             deleteButtons.Clear();
             while (runsPanel.Controls.Count > 0) runsPanel.Controls[0].Dispose();
-            if (combined.Count > 0) ShowCombined(combined);
+            if (combined.Count > 0 && filter.Wide) ShowCombined(combined);
             if (runs.Count == 0 && combined.Count == 0)
                 runsPanel.Controls.Add(TextLabel("No clips yet. Click New clip job, paste a video link, and start the queue.", "muted"));
-            foreach (var run in runs)
+            else if (result.Runs.Count == 0)
+                runsPanel.Controls.Add(TextLabel("No clips match. Click Clear to see all " + result.Total + ".", "muted"));
+            foreach (var item in result.Runs)
             {
+                var run = item.Run;
                 var section = new FlowLayoutPanel
                 {
                     AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown,
@@ -159,10 +384,11 @@ namespace NightShift
                     section.Controls.Add(link);
                 }
                 string status = run.Status == ClipRunStatus.NotStarted ? "Not started" : run.Status.ToString();
-                int count = run.Clips.Count;
+                int count = run.Clips.Count, shown = item.Clips.Count;
                 string date = run.Date.ToString("MMM d, yyyy", CultureInfo.CurrentCulture);
+                string clips = (shown == count ? "" : shown + " of ") + count + (count == 1 ? " clip" : " clips");
                 var info = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty };
-                info.Controls.Add(TextLabel(date + "  ·  " + count + (count == 1 ? " clip  ·  " : " clips  ·  ") + status, run.Status));
+                info.Controls.Add(TextLabel(date + "  ·  " + clips + "  ·  " + status, run.Status));
                 if (run.Live && run.Status == ClipRunStatus.Running)
                 {
                     var live = TextLabel("LIVE", "live", titleFont);
@@ -171,16 +397,19 @@ namespace NightShift
                 }
                 AddDeleteButton(info, "Delete run", 90, run, () => DeleteRequested(run, null, run.Folder));
                 section.Controls.Add(info);
-                if (count > 0)
+                if (shown > 0)
                 {
                     var grid = new FlowLayoutPanel
                     {
                         AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, S(6), 0, 0)
                     };
                     grid.SuspendLayout();
-                    foreach (var clip in run.Clips)
+                    foreach (var clip in item.Clips)
                     {
-                        grid.Controls.Add(BuildCard(run, clip, out var show));
+                        var card = BuildCard(run, clip, out var show);
+                        grid.Controls.Add(card);
+                        if (reveal is var (folderToShow, numberToShow) && clip.Number == numberToShow && SameFolder(run.Folder, folderToShow))
+                            revealCard = card;
                         foreach (var variant in clip.Variants) pictures.Add((show, run, clip, variant));
                     }
                     grid.ResumeLayout(false);
@@ -210,6 +439,17 @@ namespace NightShift
             ApplyTheme();
             runsPanel.ResumeLayout();
             viewport.AutoScrollPosition = new Point(-scroll.X, -scroll.Y);
+            reveal = null;                                              // shown now, or gone: either way don't jump later
+            if (revealCard != null)
+            {
+                var card = revealCard;
+                BeginInvoke(new Action(() =>
+                {
+                    if (card.IsDisposed) return;
+                    viewport.ScrollControlIntoView(card);
+                    cells.FirstOrDefault(cell => cell.card == card).check?.Focus();   // the card glows while focused
+                }));
+            }
             return pictures;
         }
 
@@ -575,7 +815,7 @@ namespace NightShift
             {
                 if (hadPreview) File.Copy(preview, backup, true);
                 choice = ClipDialogs.Recut(this, S, clip.Title, layout, hadPreview ? preview : null,
-                    async (box, shiftStart, shiftEnd, token) =>
+                    async (box, shiftStart, shiftEnd, swap, syncNudge, token) =>
                     {
                         var args = new List<string>
                         {
@@ -585,11 +825,14 @@ namespace NightShift
                             "--shift-start", shiftStart.ToString(CultureInfo.InvariantCulture),
                             "--shift-end", shiftEnd.ToString(CultureInfo.InvariantCulture)
                         };
+                        if (swap) args.Add("--swap");
+                        if (Math.Abs(syncNudge) >= 0.001)
+                            args.AddRange(new[] { "--sync-nudge", syncNudge.ToString("0.0", CultureInfo.InvariantCulture) });
                         await RunClipper(args, token);
                         token.ThrowIfCancellationRequested();
                         File.Copy(live, preview, true);                 // same file write_layout_preview uses for the run
                         return preview;
-                    }, HookText(clip));
+                    }, HookText(clip), clip.TwoPov);
             }
             catch (Exception ex) when (IsActionError(ex))
             {
@@ -628,6 +871,9 @@ namespace NightShift
                     "--shift-end", choice.ShiftEnd.ToString(CultureInfo.InvariantCulture), "--layout", choice.Layout
                 };
                 if (choice.Facecam.Length > 0) args.AddRange(new[] { "--facecam", choice.Facecam });
+                if (choice.Swap) args.Add("--swap");
+                if (Math.Abs(choice.SyncNudge) >= 0.001)
+                    args.AddRange(new[] { "--sync-nudge", choice.SyncNudge.ToString("0.0", CultureInfo.InvariantCulture) });
                 args.Add("--hook-text=" + (choice.Hook ?? ""));
                 args.AddRange(captionArgs());
                 await RunClipper(args, request.Token);
@@ -658,6 +904,120 @@ namespace NightShift
         }
 
         static string HookText(LibraryClip clip) => clip.Hook ?? "";
+
+        async void CaptionsRequested(ClipRun run, LibraryClip clip, ClipVariant shown)
+        {
+            if (deleting || combining != null || !CanDelete(run)) return;
+            List<ClipDialogs.CaptionLine> lines;
+            try { lines = ClipDialogs.LoadCaptionLines(run.Folder, clip.Number); }
+            catch (Exception ex) when (IsActionError(ex) || ex is System.Text.Json.JsonException || ex is KeyNotFoundException)
+            {
+                ClipDialogs.Error(this, S, ex.Message);
+                return;
+            }
+            if (lines == null)
+            {
+                ClipDialogs.Error(this, S, "This clip's caption words weren't kept, so they can't be edited.");
+                return;
+            }
+            string[] edited = ClipDialogs.EditCaptions(this, S, clip.Title, lines);
+            if (edited == null || !CanDelete(run)) return;
+            string fix = ClipDialogs.CaptionFixPath(run.Folder, clip.Number);
+            bool changed;
+            try { changed = ClipDialogs.SaveCaptionFix(run.Folder, clip.Number, lines, edited); }
+            catch (Exception ex) when (IsActionError(ex))
+            {
+                ClipDialogs.Error(this, S, ex.Message);
+                return;
+            }
+            if (!changed) return;
+            // A clip with a split and a fit version gets the fixed captions in both.
+            var layouts = ClipDialogs.CaptionEditLayouts(clip, shown, ClipLibrary.LayoutOf(run.Folder, clip.Number));
+            using var request = new CancellationTokenSource();
+            combining = request;
+            combineStatus.Text = "Updating captions for " + clip.Title + "...";
+            UpdateActions();
+            try
+            {
+                refresh?.Cancel();
+                try { await thumbnailWork; } catch (OperationCanceledException) { }
+                foreach (string layout in layouts)
+                {
+                    var args = ClipDialogs.CaptionEditArguments(ffmpegPath, run.Folder, clip.Number, layout, fix);
+                    args.AddRange(captionArgs());
+                    await RunClipper(args, request.Token);
+                }
+                if (!IsDisposed) combineStatus.Text = "Captions updated";
+            }
+            catch (OperationCanceledException)
+            {
+                if (!IsDisposed) combineStatus.Text = "Caption edit canceled";
+            }
+            catch (Exception ex) when (IsActionError(ex))
+            {
+                if (!IsDisposed)
+                {
+                    combineStatus.Text = "";
+                    string line = ex.Message.StartsWith("RESULT: FAIL", StringComparison.Ordinal) ? ex.Message : "RESULT: FAIL " + ex.Message;
+                    ClipDialogs.Error(this, S, line);
+                }
+            }
+            finally
+            {
+                combining = null;
+                if (!IsDisposed)
+                {
+                    UpdateActions();
+                    refreshRuns();
+                }
+            }
+        }
+
+        // Six candidate frames from the finished clip, then the picker; saving re-draws cover-NN.jpg (and a translated copy's).
+        async void CoverRequested(ClipRun run, LibraryClip clip)
+        {
+            if (deleting || combining != null || !CanDelete(run)) return;
+            string temp = Path.Combine(Path.GetTempPath(), "nightshift-cover-" + Guid.NewGuid().ToString("N"));
+            string number = clip.Number.ToString(CultureInfo.InvariantCulture);
+            using var request = new CancellationTokenSource();
+            combining = request;
+            combineStatus.Text = "Finding cover frames for " + clip.Title + "...";
+            UpdateActions();
+            try
+            {
+                Directory.CreateDirectory(temp);
+                await RunClipper(new[] { "--ffmpeg", ffmpegPath, "--cover-candidates", run.Folder, "--number", number, "--out", temp },
+                    request.Token);
+                if (IsDisposed) return;
+                var (frames, hook, at) = ClipDialogs.LoadCoverFrames(temp);
+                if (frames.Count == 0) throw new IOException("No frames could be read from this clip.");
+                combineStatus.Text = "";
+                var choice = ClipDialogs.PickCover(this, S, clip.Title, frames, hook, at);
+                if (choice == null || IsDisposed || !CanDelete(run)) return;
+                combineStatus.Text = "Making the cover...";
+                await RunClipper(ClipDialogs.CoverArguments(ffmpegPath, run.Folder, clip.Number, choice.At, choice.Hook), request.Token);
+                if (!IsDisposed) combineStatus.Text = "Cover ready";
+            }
+            catch (OperationCanceledException)
+            {
+                if (!IsDisposed) combineStatus.Text = "Cover canceled";
+            }
+            catch (Exception ex) when (IsActionError(ex) || ex is System.Text.Json.JsonException)
+            {
+                if (!IsDisposed)
+                {
+                    combineStatus.Text = "";
+                    ClipDialogs.Error(this, S, ex.Message);
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(temp, true); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+                combining = null;
+                if (!IsDisposed) UpdateActions();
+            }
+        }
 
         async Task RunClipper(IEnumerable<string> args, CancellationToken token, Action<string> progress = null)
         {
@@ -791,7 +1151,9 @@ namespace NightShift
                 duration = length.TotalHours >= 1 ? length.ToString(@"h\:mm\:ss") : length.ToString(@"m\:ss");
             }
             string score = clip.Score.HasValue ? "Score " + clip.Score.Value.ToString("0.###") : "Score unavailable";
-            var metadata = TextLabel(duration + "  ·  " + score, "muted");
+            string trigger = clip.TriggerLabel != null ? "  ·  " + clip.TriggerLabel : "";   // what set a live clip off
+            string pov = clip.PovLabel.Length > 0 ? "  ·  " + clip.PovLabel : "";
+            var metadata = TextLabel(duration + "  ·  " + score + trigger + pov, "muted");
             metadata.MaximumSize = new Size(width, 0);
             card.Controls.Add(metadata);
             var reason = TextLabel(clip.Reason ?? "", "muted");          // always there (maybe empty) to keep cards even
@@ -811,18 +1173,38 @@ namespace NightShift
             AddDeleteButton(actions, "Delete", 46, run, () => DeleteRequested(run, clip, clip.FilePath));
             card.Controls.Add(actions);
 
-            var edits = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, S(2), 0, 0) };
+            string stale = ClipDialogs.TranslationStaleNote(run.Folder, clip.Number);
+            if (stale != null)
+            {
+                var note = TextLabel(stale, "muted");
+                note.MaximumSize = new Size(width, 0);
+                card.Controls.Add(note);
+            }
+            var edits = new FlowLayoutPanel
+            {
+                AutoSize = true, WrapContents = true, MaximumSize = new Size(width, 0), Margin = new Padding(0, S(2), 0, 0)
+            };
             var recut = AddButton(edits, "Trim / re-layout", 112, () => RecutRequested(run, clip, selected));
+            var captions = AddButton(edits, "Edit captions", 108, () => CaptionsRequested(run, clip, selected));
+            var cover = AddButton(edits, "Cover", 62, () => CoverRequested(run, clip));
             string why = !CanDelete(run) ? "Stop the job first"
                 : !ClipLibrary.CanRecut(run.Folder, clip.Number) ? "This clip's original footage wasn't kept" : null;
             if (why != null)
             {
                 recut.Enabled = false;
+                captions.Enabled = false;
                 var tip = new ToolTip();
                 tip.SetToolTip(edits, why);                             // the disabled button cannot receive hover
                 edits.Disposed += (s, e) => tip.Dispose();
             }
-            else deleteButtons.Add(recut);                              // busy while deleting or combining, like Delete
+            else
+            {
+                deleteButtons.Add(recut);                               // busy while deleting or combining, like Delete
+                deleteButtons.Add(captions);
+            }
+            // A cover comes from the finished clip, so it only needs the run to be stopped, not the original footage.
+            if (CanDelete(run)) deleteButtons.Add(cover);
+            else cover.Enabled = false;
             card.Controls.Add(edits);
             return card;
         }
@@ -936,6 +1318,13 @@ namespace NightShift
                     chat.ApplyTheme();
                     return;
                 }
+                if (control is TextBox || control is ComboBox || control is NumericUpDown)   // the filter bar's boxes
+                {
+                    control.BackColor = control is ComboBox ? p.ComboBoxBack : p.TextBoxBack;
+                    control.ForeColor = control is ComboBox ? p.ComboBoxFore : p.TextBoxFore;
+                    control.Invalidate();
+                    return;
+                }
                 bool card = Equals(control.Tag, "card");
                 control.BackColor = control is PictureBox ? p.Line : background;   // a card keeps the page colour behind its rounded corners
                 if (card)
@@ -971,6 +1360,7 @@ namespace NightShift
             if (disposing)
             {
                 DesktopStyle.ThemeChanged -= ApplyTheme;
+                searchDelay.Dispose();
                 refresh?.Cancel();
                 combining?.Cancel();
                 foreach (var chat in liveChats.Values) chat.Dispose();

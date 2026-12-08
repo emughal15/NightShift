@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using WinKeys = System.Windows.Forms.Keys;
 
 namespace NightShift
 {
@@ -88,6 +89,8 @@ namespace NightShift
 #endif
                 SetupWizardChecks();                // first-run setup wizard
                 BrandingChecks();                   // channel logo, watermark and end card become clipper flags
+                CaptionFixChecks();                 // edited caption lines become a re-render of that clip
+                JobRemovalChecks();                 // removed jobs go back where they were, until the bar expires
                 // Auto-update tests
                 UpdateVersionComparison();
                 UpdateManifestParsing();
@@ -99,6 +102,13 @@ namespace NightShift
                 PostingQueue();
                 PackagedPaths();                    // Store package writes under LocalAppData; portable stays put
                 TrialReminderChecks();              // trial countdown and the two one-time reminders
+                HelpFileChecks();                   // Settings > Get help zip
+                HotkeyChecks();                     // the Live watch clip hotkey
+                ClipAlertChecks();                  // alerts for good new clips
+                ClipFilterChecks();                 // Clips page search, filters and sort
+                FootageCleanupChecks();             // Settings > Storage cleanup
+                TwoPovChecks();                     // two-POV card, re-cut nudge, footage kept as a pair
+                CoverChecks();                      // covers, and captions on both versions
                 ThemedWindows();                    // no white Windows parts in dark mode
                 Console.WriteLine("Settings compatibility, the four engine checks and all new feature checks passed.");
                 return 0;
@@ -1758,14 +1768,104 @@ namespace NightShift
         }
 #endif
 
+        static List<Job> SixJobs()
+        {
+            string[] status = { JobStatus.Paused, JobStatus.Waiting, JobStatus.Done, JobStatus.Waiting, JobStatus.Failed, JobStatus.Done };
+            var jobs = new List<Job>();
+            for (int n = 1; n <= 6; n++)
+                jobs.Add(new Job { Name = "Job " + n, Status = status[n - 1], Note = "note " + n });
+            return jobs;
+        }
+
+        static string JobNames(List<Job> jobs) => string.Join(",", jobs.ConvertAll(job => job.Name));
+
+        static void JobRemovalChecks()
+        {
+            var now = new DateTime(2026, 12, 2, 12, 0, 0, DateTimeKind.Utc);
+            var jobs = SixJobs();
+            var removal = JobRemoval.Take(jobs, new[] { jobs[0], jobs[2], jobs[4] }, now);
+            Check(JobNames(jobs) == "Job 2,Job 4,Job 6", "Removing jobs 1, 3 and 5 of 6 leaves the others.");
+            Check(removal.Text == "Removed 3 jobs. Undo", "Several jobs share one bar: " + removal.Text);
+            Check(removal.Undo(jobs, now.AddSeconds(9)), "Undo while the bar is showing.");
+            Check(JobNames(jobs) == "Job 1,Job 2,Job 3,Job 4,Job 5,Job 6", "Positions are restored.");
+            Check(jobs[0].Status == JobStatus.Paused && jobs[0].Note == "note 1"
+                && jobs[2].Status == JobStatus.Done && jobs[2].Note == "note 3"
+                && jobs[4].Status == JobStatus.Failed && jobs[4].Note == "note 5",
+                "Status and note come back with each job.");
+
+            jobs = SixJobs();
+            removal = JobRemoval.Take(jobs, new[] { jobs[0] }, now);
+            Check(removal.Text == "Removed Job 1. Undo", "One job names itself: " + removal.Text);
+            Check(!removal.Undo(jobs, now.AddSeconds(JobRemoval.Seconds)), "Undo after the bar has expired does nothing.");
+            Check(JobNames(jobs) == "Job 2,Job 3,Job 4,Job 5,Job 6", "An expired undo leaves the job removed.");
+
+            jobs = SixJobs();
+            var first = jobs[0];
+            var second = jobs[1];
+            var third = jobs[2];
+            var fifth = jobs[4];
+            JobRemoval pending = JobRemoval.Take(jobs, new[] { first, third, fifth }, now);
+            pending = JobRemoval.Take(jobs, new[] { second }, now);          // a second remove replaces the first
+            Check(pending.Text == "Removed Job 2. Undo", "The bar shows only the latest removal: " + pending.Text);
+            Check(pending.Undo(jobs, now), "Only the last removal can be undone.");
+            Check(JobNames(jobs) == "Job 2,Job 4,Job 6", "The first removal stays removed.");
+            Check(!pending.Undo(jobs, now), "That undo can be used once.");
+        }
+
+        static void CaptionFixChecks()
+        {
+            string folder = Path.Combine(root, "caption-fix");
+            if (Directory.Exists(folder)) Directory.Delete(folder, true);
+            Directory.CreateDirectory(folder);
+            // Two caption lines: "the first big moment" and (after a pause) "we did it against".
+            File.WriteAllText(Path.Combine(folder, "transcript.json"), "{\"words\":[" +
+                "{\"start\":1.0,\"end\":1.2,\"text\":\"the\"},{\"start\":1.2,\"end\":1.5,\"text\":\"first\"}," +
+                "{\"start\":1.5,\"end\":1.8,\"text\":\"big\"},{\"start\":1.8,\"end\":2.2,\"text\":\"moment\"}," +
+                "{\"start\":3.3,\"end\":3.5,\"text\":\"we\"},{\"start\":3.5,\"end\":3.7,\"text\":\"did\"}," +
+                "{\"start\":3.7,\"end\":3.9,\"text\":\"it\"},{\"start\":3.9,\"end\":4.4,\"text\":\"against\"}]}");
+            File.WriteAllText(Path.Combine(folder, "clips.json"), "[{\"start\":0.9,\"end\":5.0,\"title\":\"t\"}]");
+            var lines = ClipDialogs.LoadCaptionLines(folder, 1);
+            Check(lines.Count == 2 && lines[1].Text == "we did it against" && Math.Abs(lines[1].Start - 2.4) < 0.001,
+                "The editor should show the clip's two caption lines.");
+            Check(!ClipDialogs.SaveCaptionFix(folder, 1, lines, new[] { lines[0].Text, lines[1].Text }),
+                "Unchanged captions should not write a fix file.");
+            Check(!File.Exists(ClipDialogs.CaptionFixPath(folder, 1)), "No fix file when the words did not change.");
+            Check(ClipDialogs.SaveCaptionFix(folder, 1, lines, new[] { lines[0].Text, "WE ACTUALLY DID IT" }),
+                "A changed caption line should be saved.");
+            string transcript = File.ReadAllText(Path.Combine(folder, "transcript.json"));
+            Check(transcript.Contains("against") && !transcript.Contains("ACTUALLY"), "Whisper's words file is never changed.");
+            lines = ClipDialogs.LoadCaptionLines(folder, 1);
+            Check(lines[1].Text == "WE ACTUALLY DID IT" && lines[0].Text == "the first big moment",
+                "Reopening the editor shows the fixed line and leaves the other alone.");
+            string json = File.ReadAllText(ClipDialogs.CaptionFixPath(folder, 1));
+            Check(json.Contains("\"start\":3.3") && json.Contains("\"start\":3.5") && json.Contains("\"end\":4.4"),
+                "Four new words for four old ones keep each word's time: " + json);
+            Check(ClipDialogs.SaveCaptionFix(folder, 1, lines, new[] { "", lines[1].Text }), "Emptying a line should be saved.");
+            lines = ClipDialogs.LoadCaptionLines(folder, 1);
+            Check(lines.Count == 1 && lines[0].Text == "WE ACTUALLY DID IT", "An empty line removes its words.");
+
+            // A trim that moves the start past the first line keeps the fix on the right words.
+            File.WriteAllText(Path.Combine(folder, "clips.json"), "[{\"start\":3.0,\"end\":5.0,\"title\":\"t\"}]");
+            lines = ClipDialogs.LoadCaptionLines(folder, 1);
+            Check(lines.Count == 1 && lines[0].Text == "WE ACTUALLY DID IT", "A trimmed clip keeps its fixed words.");
+
+            string fix = ClipDialogs.CaptionFixPath(folder, 1);
+            string joined = string.Join("\n", ClipDialogs.CaptionEditArguments("ffmpeg", folder, 1, "fit", fix));
+            Check(joined.Contains("--reedit\n" + folder) && joined.Contains("--number\n1") && joined.Contains("--shift-start\n0")
+                && joined.Contains("--shift-end\n0") && joined.Contains("--layout\nfit") && joined.Contains("--caption-fix\n" + fix),
+                "Saving captions should re-render that clip: " + joined.Replace("\n", " "));
+        }
+
         static void BrandingChecks()
         {
             var cfg = new Config();
+#if PRO                                                     // Live watch is Pro; the video-link half below runs in every edition
             var live = new LiveWatchTemplate(cfg);
             var values = new Dictionary<string, string> { ["Channel"] = "ninja" };
             string plain = live.Make(values)[0].Arguments;
             Check(!plain.Contains("--logo") && !plain.Contains("--watermark-text") && !plain.Contains("--end-card-text") && !plain.Contains("--brand-map"),
                 "A channel with no branding adds no brand arguments.");
+#endif
 
             cfg.Branding["ninja"] = new ChannelBrand
             {
@@ -1776,6 +1876,7 @@ namespace NightShift
                 Watermark = "@ninja",
                 EndCard = "Follow for more"
             };
+#if PRO
             string branded = live.Make(values)[0].Arguments;
             Check(branded.Contains("--logo") && branded.Contains("logo.png") && branded.Contains("--logo-corner bottom-right")
                 && branded.Contains("--logo-size 10") && branded.Contains("--logo-opacity 60")
@@ -1787,6 +1888,7 @@ namespace NightShift
             string other = live.Make(values)[0].Arguments;
             Check(!other.Contains("--logo") && !other.Contains("--watermark-text") && other.Contains("--brand-map") && other.Contains("logo.png"),
                 "Another channel does not get this logo, and the saved brand stays on the map.");
+#endif
 
             var vod = new ClipperTemplate(cfg).Make(new Dictionary<string, string>
             {
@@ -2041,6 +2143,467 @@ namespace NightShift
             }
             Check(string.Equals(Config.FindPath(), unpacked, StringComparison.OrdinalIgnoreCase),
                 "Turning packaged mode off restores the portable settings path.");
+        }
+
+        static string FreshFolder(string name)
+        {
+            string folder = Path.Combine(root, name);
+            if (Directory.Exists(folder)) Directory.Delete(folder, true);
+            Directory.CreateDirectory(folder);
+            return folder;
+        }
+
+        /// Settings > Get help: the zip hides secrets, never holds sign-ins, the license or videos, and cuts big logs.
+        static void HelpFileChecks()
+        {
+            string folder = FreshFolder("help-file");
+            string hook = "https://discord.com/api/webhooks/123456/SECRETTOKENabcdef";
+            string json = "{\"DiscordWebhook\":\"" + hook + "\",\"NtfyTopic\":\"my-private-topic-42\",\"ClipHotkey\":\"Ctrl+Alt+C\"," +
+                "\"PythonPath\":\"python.exe\",\"ApiKey\":\"\",\"Jobs\":[{\"Name\":\"Upload\",\"Run\":\"curl https://api.example.com/x?access_token=abcdef123456 -o out\"}]}";
+            string masked = HelpPack.Mask(json);
+            Check(!masked.Contains("SECRETTOKEN") && !masked.Contains("my-private-topic-42") && !masked.Contains("abcdef123456"),
+                "Webhooks, topics and tokens in URLs must be hidden: " + masked);
+            Check(masked.Contains("\"Ctrl+Alt+C\"") && masked.Contains("python.exe") && masked.Contains("curl ") && masked.Contains(" -o out"),
+                "Other settings stay readable (a hotkey is not a key): " + masked);
+            Check(masked.Contains("\"DiscordWebhook\": \"" + HelpPack.Hidden + "\""), "A hidden value shows as ***: " + masked);
+            Check(masked.Contains("\"ApiKey\": \"\""), "An empty secret stays empty, so support can see it isn't set.");
+
+            var cfg = new Config { FilePath = Path.Combine(folder, "nightshift.json") };
+            File.WriteAllText(cfg.FilePath, json);
+            foreach (string never in new[] { "youtube.json", "tiktok.json", "metapost.json", "pro-license.json" })
+                File.WriteAllText(Path.Combine(folder, never), "{\"refresh_token\":\"never-send-this\"}");
+            string logs = cfg.LogsFolder;
+            Directory.CreateDirectory(logs);
+            File.WriteAllText(Path.Combine(logs, "clip.mp4"), "not a log");
+            File.WriteAllText(Path.Combine(logs, "youtube.json"), "{\"refresh_token\":\"never-send-this\"}");
+            var big = new StringBuilder();
+            while (big.Length < 3 * 1024 * 1024) big.Append("posting to ").Append(hook).Append(" line ").Append(big.Length).Append('\n');
+            File.WriteAllText(Path.Combine(logs, "job-1.log"), big.ToString());
+            File.WriteAllText(Path.Combine(logs, "job-2.log"), "short log\n");
+            Check(HelpPack.Describe(cfg).Contains("2 log files"), "The line before saving counts the logs: " + HelpPack.Describe(cfg));
+
+            string zipPath = Path.Combine(folder, "NightShift-help.zip");
+            HelpPack.Make(cfg, zipPath, "NightShift test build");
+            Check(File.Exists(zipPath) && !File.Exists(zipPath + ".partial"), "The zip is written whole, with no partial file left.");
+            using (var zip = System.IO.Compression.ZipFile.OpenRead(zipPath))
+            {
+                var names = zip.Entries.Select(entry => entry.FullName).ToList();
+                Check(names.Contains("about.txt") && names.Contains("nightshift.json") && names.Contains("logs/job-1.log") && names.Contains("logs/job-2.log"),
+                    "The zip holds about.txt, the settings and the logs: " + string.Join(", ", names));
+                Check(!names.Any(name => name.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) || name.Contains("youtube") ||
+                    name.Contains("tiktok") || name.Contains("metapost") || name.Contains("license")),
+                    "No videos, sign-ins or license in the zip: " + string.Join(", ", names));
+                string Text(string name)
+                {
+                    using var reader = new StreamReader(zip.GetEntry(name).Open());
+                    return reader.ReadToEnd();
+                }
+                string log = Text("logs/job-1.log");
+                Check(Encoding.UTF8.GetByteCount(log) <= HelpPack.MaxLogBytes + 64 && log.StartsWith("(older lines cut)\n"),
+                    "A big log is cut to its last 2 MB: " + Encoding.UTF8.GetByteCount(log));
+                Check(!log.Contains("SECRETTOKEN") && log.Contains("line "), "A webhook repeated in a log is hidden too.");
+                Check(!Text("nightshift.json").Contains("SECRETTOKEN") && !Text("nightshift.json").Contains("never-send-this"),
+                    "The settings in the zip are the masked ones.");
+            }
+            Check(HelpPack.Never(@"C:\clips\clip.MP4") && HelpPack.Never("youtube.json") && HelpPack.Never("my-license-key.txt") && !HelpPack.Never("job.log"),
+                "Videos, sign-ins and license files are never packed.");
+            Console.WriteLine("PASS help file: secrets hidden, no sign-ins or videos, logs cut to 2 MB");
+        }
+
+        /// The Live watch clip hotkey: parsing, saving, and the request file livewatch.py reads.
+        static void HotkeyChecks()
+        {
+            Check(LiveHotkey.TryParse("Ctrl+Alt+C", out uint modifiers, out var key) && key == WinKeys.C && modifiers == 3,
+                "Ctrl+Alt+C should parse to Ctrl and Alt with C.");
+            Check(!LiveHotkey.TryParse("Shift+C", out _, out _), "Shift alone would steal typing, so it isn't a hotkey.");
+            Check(LiveHotkey.TryParse("F9", out _, out var function) && function == WinKeys.F9, "An F key alone is fine.");
+            Check(!LiveHotkey.TryParse("Ctrl+Alt", out _, out _) && !LiveHotkey.TryParse("Ctrl+C+D", out _, out _) &&
+                !LiveHotkey.TryParse("", out _, out _) && !LiveHotkey.TryParse("Ctrl+Banana", out _, out _), "A combo needs exactly one real key.");
+            Check(LiveHotkey.Normalize(" ctrl + alt + c ") == "Ctrl+Alt+C" && LiveHotkey.Normalize("win+shift+1") == "Shift+Win+1",
+                "Typed combos are saved in one form: " + LiveHotkey.Normalize("win+shift+1"));
+            Check(LiveHotkey.Normalize("") == "" && LiveHotkey.Normalize("Shift+Q") == null, "Empty is off; nonsense is refused.");
+            Check(LiveHotkey.Format(WinKeys.Control | WinKeys.Alt | WinKeys.C) == "Ctrl+Alt+C", "The recorder writes what was pressed.");
+            Check(LiveHotkey.Format(WinKeys.Control | WinKeys.ControlKey) == null, "Only a modifier held: nothing yet.");
+            Check(LiveHotkey.Format(WinKeys.C) == null && LiveHotkey.Format(WinKeys.Shift | WinKeys.C) == null, "A plain letter is refused.");
+            Check(LiveHotkey.Format(WinKeys.F8) == "F8" && LiveHotkey.Format(WinKeys.Control | WinKeys.Shift | WinKeys.D5) == "Ctrl+Shift+5",
+                "F keys and number keys record by name.");
+
+            string folder = FreshFolder("hotkey");
+            string path = Path.Combine(folder, "nightshift.json");
+            Check(new Config().ClipHotkey == LiveHotkey.Default, "The hotkey is on by default.");
+            var cfg = new Config { FilePath = path, ClipHotkey = "Ctrl+Shift+F10" };
+            cfg.Save();
+            Check(Config.Load(path).ClipHotkey == "Ctrl+Shift+F10", "A new hotkey is saved.");
+            File.WriteAllText(path, Regex.Replace(File.ReadAllText(path), "\"ClipHotkey\":\\s*\"[^\"]*\"", "\"ClipHotkey\": \"Banana\""));
+            Check(Config.Load(path).ClipHotkey == LiveHotkey.Default, "A hand-edited bad hotkey falls back to the default.");
+            cfg.ClipHotkey = "";
+            cfg.Save();
+            Check(Config.Load(path).ClipHotkey == "", "Clear turns it off and it stays off.");
+
+            string a = Path.Combine(folder, "kai"), b = Path.Combine(folder, "ninja");
+            Directory.CreateDirectory(a);
+            Directory.CreateDirectory(b);
+            var at = DateTimeOffset.FromUnixTimeMilliseconds(1767225600500);
+            var reached = LiveHotkey.Request(new[] { a, b, Path.Combine(folder, "gone") }, at);
+            Check(reached.Count == 2, "A press reaches every running channel's folder (not a missing one).");
+            LiveHotkey.Request(new[] { a }, at.AddSeconds(4));
+            string lines = File.ReadAllText(Path.Combine(a, LiveHotkey.RequestFile));
+            Check(lines == "{\"time\":1767225600.500,\"source\":\"hotkey\"}\n{\"time\":1767225604.500,\"source\":\"hotkey\"}\n",
+                "Each press is one whole line with its time: " + lines);
+            Console.WriteLine("PASS clip hotkey: parsing, saving and the request file");
+        }
+
+        /// "Tell me about clips scoring at least 3.0": the score bar, no repeats, a minute's hold, batches, Discord's picture.
+        static void ClipAlertChecks()
+        {
+            string folder = FreshFolder("clip-alerts");
+            var now = new DateTime(2026, 12, 2, 20, 0, 0);
+            var since = now.AddMinutes(-10);
+            ClipRun Run(string name, params LibraryClip[] clips) =>
+                new ClipRun(Path.Combine(folder, "clips", name), name, "", now, ClipRunStatus.Running, true, clips, "kai");
+            LibraryClip Clip(int number, double? score, string trigger = "chat", DateTime? made = null) =>
+                new LibraryClip(number, "Clip " + number, 25, score, "", new[] { new ClipVariant("", Path.Combine(folder, number + ".mp4")) },
+                    Trigger: trigger, Made: made ?? now.AddMinutes(-1));
+
+            var alerts = new ClipAlerts(folder);
+            var run = Run("2026-12-02_195000_000 kai", Clip(1, 2.4), Clip(2, 3.6, "hotkey"), Clip(3, null), Clip(4, 4.0, made: now.AddHours(-2)));
+            alerts.Scan(new[] { run }, 3.0, since, now);
+            Check(alerts.WaitingCount == 1, "Only clip 2 qualifies: 1 is under 3.0, 3 has no score yet, 4 was made before alerts were on.");
+            Check(alerts.Due(now.AddSeconds(30)).Count == 0, "A new clip waits up to a minute for others.");
+            var due = alerts.Due(now.AddSeconds(61));
+            Check(due.Count == 1 && due[0].Title == "Good clip: Clip 2" && due[0].Text.Contains("Score 3.6") && due[0].Text.Contains("kai") &&
+                due[0].Text.Contains("your hotkey") && due[0].Number == 2 && due[0].Folder == run.Folder,
+                "One clip: its title, score, streamer and trigger: " + (due.Count > 0 ? due[0].Title + " / " + due[0].Text : "none"));
+            alerts.Sent();                                             // the caller sent it, so now it is remembered
+            Check(File.Exists(Path.Combine(folder, ClipAlerts.FileName)), "Sent clips are remembered next to nightshift.json.");
+
+            alerts.Scan(new[] { run }, 3.0, since, now.AddMinutes(2));
+            Check(alerts.WaitingCount == 0, "The same clip never alerts twice.");
+            var restarted = new ClipAlerts(folder);
+            var recut = Run(run.Title, Clip(2, 3.9, made: now.AddMinutes(5)));
+            restarted.Scan(new[] { recut }, 3.0, since, now.AddMinutes(5));
+            Check(restarted.WaitingCount == 0 && restarted.Seen(ClipAlerts.IdOf(recut, recut.Clips[0])),
+                "After a restart, a re-cut clip (new file time) still doesn't alert again.");
+            restarted.Scan(new[] { run }, 2.0, since, now.AddMinutes(6));
+            Check(restarted.WaitingCount == 0, "Lowering the score later doesn't alert old clips.");
+            var scored = Run(run.Title, Clip(3, 3.2));
+            restarted.Scan(new[] { scored }, 3.0, since, now.AddMinutes(7));
+            Check(restarted.WaitingCount == 1, "A clip that gets its score later still alerts once.");
+            restarted.Due(now.AddMinutes(9));
+            restarted.Sent();
+
+            var burst = Run("2026-12-02_210000_000 kai", Clip(1, 3.1), Clip(2, 4.2), Clip(3, 3.5, "command"), Clip(4, 3.0, "loud"));
+            restarted.Scan(new[] { burst }, 3.0, since, now.AddMinutes(10));
+            var batch = restarted.Due(now.AddMinutes(11));
+            Check(batch.Count == 1 && batch[0].Count == 4 && batch[0].Title == "4 good clips" && batch[0].Number == 2,
+                "Three or more within a minute become one message, opening the best clip: " + (batch.Count > 0 ? batch[0].Title : "none"));
+            Check(batch[0].Text.IndexOf("4.2", StringComparison.Ordinal) < batch[0].Text.IndexOf("3.1", StringComparison.Ordinal) &&
+                batch[0].Text.Contains("!clip in chat") && batch[0].Text.Contains("loud moment"), "The batch lists the best first: " + batch[0].Text);
+            restarted.Sent();
+            var pair = Run("2026-12-02_220000_000 kai", Clip(1, 3.3), Clip(2, 3.4));
+            restarted.Scan(new[] { pair }, 3.0, since, now.AddMinutes(20));
+            var two = restarted.Due(now.AddMinutes(21));
+            Check(two.Count == 2, "Two clips are two messages.");
+            restarted.Sent();
+
+            // A send that fails puts the clips back, so a later scan tries again instead of losing them.
+            var retry = new ClipAlerts(Path.Combine(folder, "retry"));
+            var retryRun = Run("2026-12-02_230000_000 kai", Clip(1, 4.4));
+            retry.Scan(new[] { retryRun }, 3.0, since, now);
+            Check(retry.Due(now.AddSeconds(61)).Count == 1 && retry.WaitingCount == 0, "A due clip is handed out once.");
+            retry.Failed(now.AddSeconds(61));
+            Check(retry.WaitingCount == 1, "A failed send puts the clip back.");
+            Check(retry.Due(now.AddSeconds(90)).Count == 0, "It waits another hold before retrying.");
+            Check(retry.Due(now.AddSeconds(122)).Count == 1, "Then it is sent again.");
+            retry.Sent();
+            Check(retry.Seen(ClipAlerts.IdOf(retryRun, retryRun.Clips[0])), "A clip is only forgotten after a send succeeds.");
+
+            Directory.CreateDirectory(Path.Combine(burst.Folder, "clips"));
+            string cover = ClipLibrary.CoverPath(burst.Folder, 2);
+            File.WriteAllBytes(cover, new byte[1000]);
+            Check(string.Equals(ClipAlerts.Thumbnail(burst, burst.Clips[1]), Path.GetFullPath(cover), StringComparison.OrdinalIgnoreCase),
+                "The clip's cover is the picture.");
+            Check(ClipAlerts.Thumbnail(burst, burst.Clips[0]) == null, "No picture when the clip has none.");
+
+            var settings = new Config();
+            Check(!settings.ClipAlertsOn && !Notifier.Wanted(settings, AlertKind.ClipMade), "Clip alerts are off with no Discord or ntfy.");
+            settings.DiscordWebhook = "https://discord.com/api/webhooks/1/SECRETPART";
+            Check(settings.ClipAlertsOn && Notifier.Wanted(settings, AlertKind.ClipMade), "They switch on once Discord is set.");
+            settings.AlertOnClips = false;
+            Check(!Notifier.Wanted(settings, AlertKind.ClipMade), "The switch can turn them off.");
+            settings.AlertOnClips = true;
+            var web = Notifier.Build(settings, "Good clip: Clip 2", "Score 4.2", cover);
+            Check(web.Count == 1 && string.Equals(web[0].Attachment, Path.GetFullPath(cover), StringComparison.OrdinalIgnoreCase),
+                "Discord gets the cover as a picture.");
+            Check(!web[0].SafeUrl.Contains("SECRETPART") && !Notifier.Preview(web).Contains("SECRETPART") && Notifier.Preview(web).Contains("+ picture"),
+                "The webhook's secret part never shows: " + Notifier.Preview(web));
+            File.WriteAllText(Path.Combine(folder, "clip.mp4"), "video");
+            Check(Notifier.Build(settings, "t", "m", Path.Combine(folder, "clip.mp4"))[0].Attachment == null, "A video is never attached.");
+            string huge = Path.Combine(folder, "huge.jpg");
+            using (var file = File.Create(huge)) file.SetLength(ClipAlerts.MaxAttachmentBytes + 1);
+            Check(Notifier.Build(settings, "t", "m", huge)[0].Attachment == null, "A picture over 8 MB isn't attached.");
+            Console.WriteLine("PASS clip alerts: score bar, no repeats, batching, picture, hidden webhook");
+        }
+
+        /// The Clips page's search, filters and sort, and that Delete only reaches clips on screen.
+        static void ClipFilterChecks()
+        {
+            var now = new DateTime(2026, 12, 2, 0, 0, 30);                       // just after midnight
+            LibraryClip C(int number, string title, double? score, double seconds, DateTime made, string hook = null, string streamer = null) =>
+                new LibraryClip(number, title, seconds, score, "", new[] { new ClipVariant("", @"C:\clips\" + title + ".mp4") }, hook, null, streamer, made);
+            var running = new ClipRun(@"C:\clips\c", "Ninja live", "", now, ClipRunStatus.Running, true, Array.Empty<LibraryClip>(), "Ninja");
+            var a = new ClipRun(@"C:\clips\a", "Kai stream", "", now.AddDays(-1), ClipRunStatus.Done, true, new[]
+            {
+                C(1, "Huge clutch", 4.5, 30, now.Date, "no way"),
+                C(2, "Quiet moment", 2.0, 20, now.Date.AddSeconds(-1)),
+                C(3, "Unscored", null, 25, now.Date.AddDays(-6))
+            }, "Kai Cenat");
+            var b = new ClipRun(@"C:\clips\b", "Top clips", "", now.AddDays(-8), ClipRunStatus.Done, false, new[]
+            {
+                C(1, "Ranked win", 3.0, 45, now.Date.AddDays(-6).AddSeconds(-1), "CAFÉ moment", "xQc"),
+                C(2, "Funny fail", 2.5, 15, now.AddDays(-12), null, "Pokimane")
+            });
+            var failed = new ClipRun(@"C:\clips\d", "Broken link", "", now.AddDays(-20), ClipRunStatus.Failed, false, Array.Empty<LibraryClip>());
+            var runs = new[] { running, a, b, failed };
+            string Names(FilterResult result) => string.Join(",", result.Runs.Select(item => item.Run.Title + ":" +
+                string.Join("+", item.Clips.Select(clip => clip.Number))));
+
+            var filter = new ClipFilter();
+            var shown = filter.Apply(runs, now);
+            Check(shown.Shown == 4 && shown.Total == 5 && Names(shown) == "Ninja live:,Kai stream:1+3,Top clips:1+2,Broken link:",
+                "By default clips under 2.5 hide, unscored ones stay, and every run shows: " + Names(shown));
+            Check(string.Join(",", shown.Streamers) == "Kai Cenat,Ninja,Pokimane,xQc", "The streamer list: " + string.Join(",", shown.Streamers));
+
+            filter.Streamer = "XQC";
+            Check(Names(filter.Apply(runs, now)) == "Ninja live:,Top clips:1", "Streamer matches any case; a running run still shows: " + Names(filter.Apply(runs, now)));
+            filter.Streamer = "";
+            filter.Date = "Today";
+            Check(Names(filter.Apply(runs, now)) == "Ninja live:,Kai stream:1", "Today starts at midnight: " + Names(filter.Apply(runs, now)));
+            filter.MinScore = 0;
+            Check(Names(filter.Apply(runs, now)) == "Ninja live:,Kai stream:1", "A clip one second before midnight is yesterday's.");
+            filter.MinScore = 2.5;
+            filter.Date = "7 days";
+            Check(Names(filter.Apply(runs, now)) == "Ninja live:,Kai stream:1+3", "7 days is today and the 6 before, from midnight: " + Names(filter.Apply(runs, now)));
+            filter.Date = "All";
+            filter.Search = "cafe";
+            Check(Names(filter.Apply(runs, now)) == "Ninja live:,Top clips:1", "Search ignores case and accents, and looks in the hook: " + Names(filter.Apply(runs, now)));
+            filter.Search = "KAI";
+            Check(Names(filter.Apply(runs, now)) == "Ninja live:,Kai stream:1+3", "Search looks at the streamer: " + Names(filter.Apply(runs, now)));
+            filter.Search = "";
+
+            filter.Sort = "Score high-low";
+            Check(Names(filter.Apply(runs, now)) == "Kai stream:1+3,Top clips:1+2,Ninja live:,Broken link:",
+                "Best score first, unscored last in its run: " + Names(filter.Apply(runs, now)));
+            filter.Sort = "Longest";
+            Check(Names(filter.Apply(runs, now)).StartsWith("Top clips:1+2,Kai stream:1+3"), "Longest first: " + Names(filter.Apply(runs, now)));
+            filter.Sort = "Shortest";
+            Check(Names(filter.Apply(runs, now)).StartsWith("Top clips:2+1,Kai stream:3+1"), "Shortest first: " + Names(filter.Apply(runs, now)));
+            filter.Sort = "Oldest";
+            Check(Names(filter.Apply(runs, now)) == "Broken link:,Top clips:1+2,Kai stream:1+3,Ninja live:", "Oldest run first: " + Names(filter.Apply(runs, now)));
+            filter.Sort = "Newest";
+            var shuffled = new[] { failed, b, a, running };
+            Check(Names(filter.Apply(shuffled, now)) == "Ninja live:,Kai stream:1+3,Top clips:1+2,Broken link:",
+                "Newest sorts by run date, whatever order they were loaded in: " + Names(filter.Apply(shuffled, now)));
+
+            var messy = new ClipFilter { MinScore = 2.7, Date = "yesterday", Sort = "random" };
+            messy.Clamp();
+            Check(messy.MinScore == 2.5 && messy.Date == "All" && messy.Sort == "Newest", "Odd saved values are put right.");
+
+            var hidden = new ClipFilter { Search = "huge" }.Apply(runs, now);
+            var picked = new List<string> { @"C:\clips\Huge clutch.mp4", @"C:\clips\Ranked win.mp4", @"C:\clips\Quiet moment.mp4" };
+            var pickable = ClipFilter.Pickable(hidden);
+            picked.RemoveAll(path => !pickable.Contains(path));
+            Check(picked.Count == 1 && picked[0].EndsWith("Huge clutch.mp4"), "Delete and Combine only reach clips the filter shows: " + string.Join(",", picked));
+            Check(!ClipFilter.Pickable(new ClipFilter { Streamer = "Ninja" }.Apply(runs, now)).Any(), "A running run's clips are never picked.");
+
+            string path = Path.Combine(FreshFolder("clip-filter"), "nightshift.json");
+            var cfg = new Config { FilePath = path };
+            cfg.ClipsFilter = new ClipFilter { Search = "kai", Streamer = "xQc", Date = "7 days", MinScore = 3.5, Sort = "Oldest" };
+            cfg.Save();
+            var back = Config.Load(path).ClipsFilter;
+            Check(back.Search == "kai" && back.Streamer == "xQc" && back.Date == "7 days" && back.MinScore == 3.5 && back.Sort == "Oldest",
+                "The Clips page remembers its search and filters.");
+            Console.WriteLine("PASS clips search: filters, sort, midnight edges, hidden clips never deleted");
+        }
+
+        /// Settings > Storage: only old re-cut footage goes, never clips, running runs or staged clips.
+        static void FootageCleanupChecks()
+        {
+            string config = FreshFolder("cleanup");
+            string clips = Path.Combine(config, "clips");
+            var now = new DateTime(2026, 12, 2, 12, 0, 0);
+            void Put(string path, int daysOld, int bytes = 1000)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllBytes(path, new byte[bytes]);
+                File.SetLastWriteTime(path, now.AddDays(-daysOld));
+            }
+            string Run(string name, string clip, int daysOld)
+            {
+                string folder = Path.Combine(clips, name);
+                Put(Path.Combine(folder, "clipper-job.json"), daysOld, 10);
+                Put(Path.Combine(folder, "source.mp4"), daysOld, 5000);
+                Put(Path.Combine(folder, "moments", "01.mp4"), daysOld, 3000);
+                Put(Path.Combine(folder, "moments", "01.json"), daysOld, 10);
+                Put(Path.Combine(folder, "clips", "01 - " + clip + ".mp4"), daysOld, 2000);
+                Put(Path.Combine(folder, "clips", "01 - " + clip + ".txt"), daysOld, 10);
+                Put(Path.Combine(folder, "clips", "cover-01.jpg"), daysOld, 100);
+                Put(Path.Combine(folder, "thumbs", "01.jpg"), daysOld, 100);
+                return folder;
+            }
+            string old = Run("2026-11-01_120000_000 old", "Big win", 20);
+            string edge = Run("2026-11-17_120000_000 edge", "Edge win", 15);
+            string fresh = Run("2026-11-19_120000_000 fresh", "New win", 13);
+            string live = Run("2026-11-02_120000_000 live", "Live win", 30);
+            string staged = Run("2026-11-03_120000_000 staged", "Staged clip", 30);
+            string posted = Run("2026-11-04_120000_000 posted", "Done clip", 30);
+            string renamed = Run("2026-11-05_120000_000 renamed", "Twice", 30);
+            Put(Path.Combine(config, "to-reels", "kai - 3.25 - Staged clip.mp4"), 1);
+            Put(Path.Combine(config, "to-upload", "_done", "kai - 3.00 - Done clip.mp4"), 1);
+            Put(Path.Combine(config, "to-shorts", "kai - 3.00 - Twice (2).mp4"), 1);
+            Put(Path.Combine(clips, "not-a-run", "source.mp4"), 40);             // no clipper-job.json: not NightShift's
+            Put(Path.Combine(clips, "combined", "old.mp4"), 40);
+            Put(Path.Combine(clips, ".live-groups", "g1", "source.mp4"), 40);
+
+            var stagedTitles = FootageCleanup.StagedTitles(config);
+            Check(stagedTitles.Contains("Staged clip") && stagedTitles.Contains("Twice") && !stagedTitles.Contains("Done clip"),
+                "Waiting clips count as staged; done or posted ones don't: " + string.Join(",", stagedTitles));
+            var runningSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Path.GetFullPath(live) };
+            var plan = FootageCleanup.Plan(clips, 14, now, runningSet, stagedTitles);
+            var planned = plan.Select(file => Path.GetRelativePath(clips, file.FilePath)).OrderBy(name => name, StringComparer.Ordinal).ToList();
+            string expected = string.Join(",", new[]
+            {
+                Path.Combine("2026-11-01_120000_000 old", "moments", "01.mp4"), Path.Combine("2026-11-01_120000_000 old", "source.mp4"),
+                Path.Combine("2026-11-04_120000_000 posted", "moments", "01.mp4"), Path.Combine("2026-11-04_120000_000 posted", "source.mp4"),
+                Path.Combine("2026-11-17_120000_000 edge", "moments", "01.mp4"), Path.Combine("2026-11-17_120000_000 edge", "source.mp4")
+            }.OrderBy(name => name, StringComparer.Ordinal));
+            Check(string.Join(",", planned) == expected,
+                "Only source.mp4 and moments\\*.mp4 older than 14 days, not running or staged runs:\n  " + string.Join("\n  ", planned));
+
+            var use = FootageCleanup.Measure(clips);
+            Check(use.FootageBytes == 7 * 8000 && use.ClipBytes > 0, "Storage splits footage from clips: " + use.FootageBytes + " / " + use.ClipBytes);
+
+            File.SetLastWriteTime(Path.Combine(edge, "source.mp4"), now);       // changed since the plan was made
+            var recycled = new List<string>();
+            var (freed, failed) = FootageCleanup.Run(plan, file => { recycled.Add(file); File.Delete(file); });
+            Check(failed.Count == 0 && recycled.Count == 5 && freed == 2 * 5000 + 3 * 3000, "Each planned file goes, except one changed since: " + freed);
+            Check(File.Exists(Path.Combine(edge, "source.mp4")), "A file that changed after the plan stays.");
+            foreach (string run in new[] { old, edge, fresh, live, staged, posted, renamed })
+            {
+                Check(File.Exists(Path.Combine(run, "clips", "cover-01.jpg")) && File.Exists(Path.Combine(run, "thumbs", "01.jpg")) &&
+                    File.Exists(Path.Combine(run, "moments", "01.json")) && Directory.GetFiles(Path.Combine(run, "clips"), "*.mp4").Length == 1,
+                    "Finished clips, covers, thumbnails and cut times are never deleted: " + run);
+            }
+            Check(File.Exists(Path.Combine(fresh, "source.mp4")) && File.Exists(Path.Combine(live, "source.mp4")) &&
+                File.Exists(Path.Combine(staged, "source.mp4")) && File.Exists(Path.Combine(renamed, "source.mp4")),
+                "Newer, running and staged runs keep their footage.");
+            // Windows deletes for good, without asking, what the Recycle Bin can't take: those files must stay instead.
+            Check(FootageCleanup.RecycleBlocker(@"\\server\share\run\source.mp4", 1000) != null, "Footage on a network share is never recycled quietly.");
+            Check(FootageCleanup.RecycleBlocker(Path.Combine(Path.GetTempPath(), "source.mp4"), long.MaxValue / 2) != null,
+                "Footage bigger than the Recycle Bin is never recycled quietly (it would be deleted for good).");
+            string tooBig = Path.Combine(config, "too-big.mp4");
+            File.WriteAllBytes(tooBig, new byte[10]);
+            var (_, blocked) = FootageCleanup.Run(new[] { new FootageFile(tooBig, 10, File.GetLastWriteTime(tooBig)) },
+                file => throw new IOException(FootageCleanup.RecycleBlocker(file, long.MaxValue / 2)));
+            Check(blocked.Count == 1 && blocked[0].Contains("Recycle Bin") && File.Exists(tooBig), "A file the bin can't take is reported and kept: " + string.Join(";", blocked));
+            Check(File.Exists(Path.Combine(clips, "not-a-run", "source.mp4")) && File.Exists(Path.Combine(clips, "combined", "old.mp4")),
+                "Folders that aren't runs are never touched.");
+            Check(!new Config().CleanFootage && new Config().CleanFootageDays == 14, "Cleanup is off by default, at 14 days.");
+            string path = Path.Combine(config, "nightshift.json");
+            new Config { FilePath = path, CleanFootage = true, CleanFootageDays = 200 }.Save();
+            Check(Config.Load(path).CleanFootageDays == 90 && Config.Load(path).CleanFootage, "Days are kept between 3 and 90.");
+            Console.WriteLine("PASS storage cleanup: age cut-off, running and staged runs skipped, clips never deleted");
+        }
+
+        /// Two-POV: the card label, the re-cut nudge, an old group.json, and both sides of a moment leaving together.
+        static void TwoPovChecks()
+        {
+            var single = new LibraryClip(1, "Solo", 20, 3, "", new[] { new ClipVariant("split", "a.mp4") });
+            var stacked = single with { TwoPov = true };
+            Check(single.PovLabel == "" && stacked.PovLabel == "2 POV", "A two-POV clip is the one with the 2 POV label.");
+            Check(new ClipDialogs.RecutChoice(0, 0, "split", "auto", "").Swap == false &&
+                ClipDialogs.SnapNudge(0.14m) == 0.1 && ClipDialogs.SnapNudge(3m) == 2 && ClipDialogs.SnapNudge(-3m) == -2,
+                "Re-cut can swap the stack, and the sync nudge steps by 0.1s inside ±2.");
+            Check(!new Config().TwoPov, "Two-POV clips are off until Settings turns them on.");
+
+            string root = FreshFolder("two-pov");
+            string clips = Path.Combine(root, "clips");
+            string group = Path.Combine(clips, ".live-groups", "job");
+            Directory.CreateDirectory(group);
+            string alpha = Path.Combine(clips, "job_live_alpha");
+            string pov = Path.Combine(clips, "job_live_pov");
+            File.WriteAllText(Path.Combine(group, "group.json"),
+                "{\"channels\":[\"alpha\"],\"folders\":[" + System.Text.Json.JsonSerializer.Serialize(alpha) + "]}");
+            var before = ClipLibrary.RunningFolders(group);
+            Check(before.Count == 1 && before.Contains(alpha), "A job saved before two-POV still protects its channel folder.");
+            File.WriteAllText(Path.Combine(group, "group.json"),
+                "{\"channels\":[\"alpha\"],\"folders\":[" + System.Text.Json.JsonSerializer.Serialize(alpha) + "],\"pov\":" +
+                System.Text.Json.JsonSerializer.Serialize(pov) + "}");
+            var after = ClipLibrary.RunningFolders(group);
+            Check(after.Contains(alpha) && after.Contains(pov), "The pov folder is protected with the channel folders.");
+
+            string run = Path.Combine(clips, "2026-12-01_120000_000 pov");
+            Directory.CreateDirectory(Path.Combine(run, "moments"));
+            File.WriteAllText(Path.Combine(run, "clipper-job.json"), "{}");
+            void Old(string name)
+            {
+                string path = Path.Combine(run, "moments", name);
+                File.WriteAllBytes(path, new byte[100]);
+                File.SetLastWriteTime(path, new DateTime(2026, 11, 1));
+            }
+            Old("01-a.mp4");
+            Old("01-b.mp4");
+            Old("02-a.mp4");
+            File.WriteAllBytes(Path.Combine(run, "moments", "02-b.mp4"), new byte[100]);
+            File.SetLastWriteTime(Path.Combine(run, "moments", "02-b.mp4"), new DateTime(2026, 12, 1));
+            var plan = FootageCleanup.Plan(clips, 14, new DateTime(2026, 12, 2), new HashSet<string>(), new HashSet<string>());
+            var names = plan.Select(file => Path.GetFileName(file.FilePath)).ToList();
+            Check(names.Contains("01-a.mp4") && names.Contains("01-b.mp4") && !names.Contains("02-a.mp4"),
+                "Both sides of an old two-POV moment go together; a fresh side keeps its partner: " + string.Join(",", names));
+            Console.WriteLine("PASS two-POV card, nudge, group folder and paired footage");
+        }
+
+        /// Covers: the picker's command, its frames, the Make covers switch, and deleting a clip's cover with it.
+        static void CoverChecks()
+        {
+            string folder = FreshFolder("covers");
+            string joined = string.Join("\n", ClipDialogs.CoverArguments("ffmpeg.exe", folder, 3, 4.25, "no way he hit that"));
+            Check(joined.Contains("--cover\n" + folder) && joined.Contains("--number\n3") && joined.Contains("--at\n4.25") &&
+                joined.Contains("--hook-text=no way he hit that"), "Save cover re-draws that clip's cover: " + joined.Replace("\n", " "));
+            Check(ClipDialogs.CoverText("one two three four five six seven") == "one two three four five six", "The cover text is six words at most.");
+            File.WriteAllBytes(Path.Combine(folder, "cand-1.jpg"), new byte[10]);
+            File.WriteAllBytes(Path.Combine(folder, "cand-2.jpg"), new byte[10]);
+            File.WriteAllText(Path.Combine(folder, "candidates.json"), "{\"frames\":[{\"at\":2.5,\"file\":\"cand-1.jpg\",\"score\":0.9}," +
+                "{\"at\":6.0,\"file\":\"cand-2.jpg\"},{\"at\":7.0,\"file\":\"..\\\\evil.jpg\"},{\"at\":8.0,\"file\":\"missing.jpg\"}],\"hook\":\"NO WAY\",\"at\":6.0}");
+            var (frames, hook, at) = ClipDialogs.LoadCoverFrames(folder);
+            Check(frames.Count == 2 && frames[1].At == 6.0 && hook == "NO WAY" && at == 6.0, "Only the frames in that folder are offered.");
+
+            var cfg = Config.Load(Path.Combine(folder, "nightshift.json"));
+            var values = new Dictionary<string, string> { ["Video link"] = "https://www.youtube.com/watch?v=test_id" };
+            Check(cfg.MakeCovers && !new ClipperTemplate(cfg).Make(values)[0].Arguments.Contains("--no-covers"), "Covers are on by default.");
+            cfg.MakeCovers = false;
+            Check(new ClipperTemplate(cfg).Make(values)[0].Arguments.Contains("--no-covers"), "Make covers off tells Clipper.");
+
+            Check(ClipLibrary.CoverPath(folder, 3).EndsWith(Path.Combine("clips", "cover-03.jpg")) &&
+                ClipLibrary.CoverPath(folder, 3, "Spanish").EndsWith(Path.Combine("clips", "Spanish", "cover-03.jpg")),
+                "Covers sit next to the clips; a translated copy's in its language folder.");
+            string clipFile = Path.Combine(folder, "clips", "03 - Big win.mp4");
+            Directory.CreateDirectory(Path.GetDirectoryName(clipFile));
+            File.WriteAllText(clipFile, "x");
+            File.WriteAllText(ClipLibrary.CoverPath(folder, 3), "x");
+            var gone = new List<string>();
+            ClipLibrary.RecycleClipFiles(folder, new LibraryClip(3, "Big win", 20, 3, "", new[] { new ClipVariant("", clipFile) }), gone.Add);
+            Check(gone.Contains(ClipLibrary.CoverPath(folder, 3)) && gone.Contains(clipFile), "Deleting a clip deletes its cover too.");
+
+            var both = new LibraryClip(1, "t", 20, 3, "", new[] { new ClipVariant("split", "a.mp4"), new ClipVariant("fit", "a (fit).mp4") });
+            var layouts = ClipDialogs.CaptionEditLayouts(both, both.Variants[1], "split");
+            var renders = layouts.Select(layout => string.Join(" ", ClipDialogs.CaptionEditArguments("ffmpeg", folder, 1, layout, "fix.json"))).ToList();
+            Check(renders.Count == 2 && renders[0].Contains("--layout split") && renders[1].Contains("--layout fit"),
+                "Editing captions on a clip with both versions re-renders both: " + string.Join(" | ", renders));
+            var single = new LibraryClip(2, "t", 20, 3, "", new[] { new ClipVariant("", "b.mp4") });
+            Check(string.Join(",", ClipDialogs.CaptionEditLayouts(single, single.Variants[0], "crop")) == "crop" &&
+                string.Join(",", ClipDialogs.CaptionEditLayouts(single, single.Variants[0], null)) == "fit", "A single clip re-renders once.");
+            Console.WriteLine("PASS covers and captions on both versions");
         }
 
         static void Check(bool condition, string message)
