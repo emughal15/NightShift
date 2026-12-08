@@ -15,6 +15,10 @@ Point it at up to three channels in one job and leave it running. NightShift:
 
 NightShift also has a general job queue for long GPU work such as overnight renders. It pauses for games, keeps to set hours, rests a hot GPU, checks each job's output and sends you a morning report. The queue is described [further down](#the-job-queue).
 
+## Example: Bolt Knows
+
+[**Bolt Knows**](https://www.youtube.com/@BoltKnows) ([@BoltKnows](https://www.youtube.com/@BoltKnows)) is a YouTube Shorts channel where Bolt, a little orange robot, explains things. Its Shorts are rendered overnight in NightShift's job queue: each video is one queued job, and the morning report shows which ones finished.
+
 ## Free and Pro
 
 NightShift is open core. This repository is the free edition (MIT): the job queue, the Tonight dashboard, Clipper for YouTube videos and Twitch VODs, the Clips page, alerts, the morning report and everything else below.
